@@ -1,6 +1,6 @@
 [package]
 name = "modeltrace-health"
-version = "2.1.9"
+version = "2.1.10"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"

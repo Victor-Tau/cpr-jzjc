@@ -44,8 +44,8 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.9** |
-| CPR 宿主 | **>=3.54.0、<3.60.0** |
+| 插件版本 | **2.1.10** |
+| CPR 宿主 | **>=3.54.0**（本版按 3.59.0 验证） |
 | 平台 | **Linux x86_64 / ARM64（glibc 2.36+）、macOS ARM64（Apple 芯片）** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -71,7 +71,7 @@ GitHub Actions 验证两个 Linux 目标。macOS ARM64 使用相同的打包脚�
 
 在宿主插件管理中上传新版本包，更新并切换**现有插件实例**。同实例升级保留配置、计划、检测历史和指纹库；升级前也可在「参数配置 → 配置备份」导出配置。
 
-[2.1.9](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.9) 兼容 CPR 3.54.x 至 3.59.x。
+[2.1.10](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.10) 移除宿主兼容声明上限，清单范围为 `>=3.54.0`，本版按 CPR 3.59.0 验证。
 
 [2.1.2](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.2) 适配 CPR 3.55.3，兼容 CPR 3.54.x 和 3.55.x。
 
