@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 2.1.8 | >=3.54.0、<3.62.0 |
 | 2.1.7 | >=3.54.0、<3.60.0 |
 | 2.1.6 | >=3.54.0、<3.58.0 |
 | 2.1.5 | >=3.54.0、<3.58.0 |
@@ -45,12 +46,19 @@
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
 
+## [2.1.8](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.8) — 2026-12-03
+
+- 适配 CPR 3.61.0，清单范围扩展为 `>=3.54.0,<3.62.0`，插件 SDK 和官方打包工具同步到 CPR v3.61.0。
+- 同实例升级保留配置、计划、检测历史和指纹库。
+
+[详细说明](docs/releases/v2.1.8.md) · [验证记录](docs/verification.md)
+
 ## [2.1.7](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.7) — 2026-11-28
 
 - 适配 CPR 3.59.0，清单范围扩展为 `>=3.54.0,<3.60.0`，插件 SDK 和官方打包工具同步到 CPR v3.59.0。
 - 同实例升级保留配置、计划、检测历史和指纹库。
 
-[详细说明](docs/releases/v2.1.7.md) · [验证记录](docs/verification.md)
+[详细说明](docs/releases/v2.1.7.md) · [验证记录](https://github.com/Victor-Tau/cpr-jzjc/blob/v2.1.7/docs/verification.md)
 
 ## [2.1.6](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.6) — 2026-11-28
 
