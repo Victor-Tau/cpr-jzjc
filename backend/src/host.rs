@@ -1,4 +1,4 @@
-use crate::domain::{Account, Group, Identity, ProbeFailure};
+use crate::domain::{Account, Group, Identity, ProbeFailure, TriggerCode};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -217,8 +217,7 @@ pub struct RequestLog {
     pub account_id: Option<String>,
     pub account_name: Option<String>,
     pub account_email: Option<String>,
-    /// Every HTTP status the entry reports, upstream first.
-    pub codes: Vec<u16>,
+    pub codes: Vec<TriggerCode>,
     /// Plugin instance that issued the request, when it was a plugin model call.
     pub plugin_instance: Option<String>,
     /// Short diagnostic shown in the job report.
@@ -331,6 +330,22 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
         .filter(|kind| kind.starts_with("plugin_"))
         .and(first(item, &["subagentKind", "subagent_kind"]))
         .and_then(value_string);
+    let mut matches = Vec::new();
+    for value in [
+        &item["providerErrorCode"],
+        &item["provider_error_code"],
+        &item["errorCode"],
+        &item["error_code"],
+        &item["error"]["code"],
+        &item["upstreamError"]["code"],
+    ] {
+        if let Some(code) = value.as_str().and_then(TriggerCode::upstream)
+            && !matches.contains(&code)
+        {
+            matches.push(code);
+        }
+    }
+    matches.extend(codes.into_iter().map(TriggerCode::Http));
     Some(RequestLog {
         key: format!("{source}:{id}"),
         request_id: first(item, &["requestId", "request_id"])
@@ -345,7 +360,7 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
         account_email: first(item, &["accountEmail", "account_email"])
             .or_else(|| account.get("email"))
             .and_then(value_string),
-        codes,
+        codes: matches,
         plugin_instance,
         message: first(item, &["message", "errorMessage", "error_message"])
             .and_then(Value::as_str)
@@ -974,7 +989,14 @@ mod tests {
         let log = parse_request_log(&item).unwrap();
         assert_eq!(log.key, "model_request:req-1");
         assert_eq!(log.account_id.as_deref(), Some("acct-7"));
-        assert_eq!(log.codes, vec![503, 502]);
+        assert_eq!(
+            log.codes,
+            vec![
+                TriggerCode::Upstream("server_is_overloaded".into()),
+                TriggerCode::Http(503),
+                TriggerCode::Http(502)
+            ]
+        );
         assert_eq!(log.plugin_instance, None);
         // Intermediate failures are ops events: status only in the message.
         let event = json!({
@@ -986,7 +1008,13 @@ mod tests {
         let log = parse_request_log(&event).unwrap();
         assert_eq!(log.key, "ops_event:evt-9");
         assert_eq!(log.request_id.as_deref(), Some("req-2"));
-        assert_eq!(log.codes, vec![503]);
+        assert_eq!(
+            log.codes,
+            vec![
+                TriggerCode::Upstream("server_is_overloaded".into()),
+                TriggerCode::Http(503)
+            ]
+        );
     }
 
     #[test]
@@ -1001,11 +1029,14 @@ mod tests {
         let log = parse_request_log(&legacy).unwrap();
         assert_eq!(
             (log.account_id.as_deref(), log.codes),
-            (Some("a"), vec![503])
+            (Some("a"), vec![TriggerCode::Http(503)])
         );
         // A provider error code string is not an HTTP status.
         let text = json!({"id":"r","errorCode":"server_is_overloaded"});
-        assert!(parse_request_log(&text).unwrap().codes.is_empty());
+        assert_eq!(
+            parse_request_log(&text).unwrap().codes,
+            vec![TriggerCode::Upstream("server_is_overloaded".into())]
+        );
         assert!(parse_request_log(&json!({"accountId":"a"})).is_none());
     }
 

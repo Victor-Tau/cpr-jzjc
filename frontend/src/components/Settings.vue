@@ -11,7 +11,7 @@ import {
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { api, date, statusLabels } from '../api'
-import type { Account, Banks, Config, ErrorTrigger, Group } from '../types'
+import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
 
 const props = defineProps<{ config: Config; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
 const emit = defineEmits<{ save: [config: Config]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
@@ -30,8 +30,9 @@ function normalizeScheduleFilter(config: Config) {
 }
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
 const aliasText = (config: Config) => Object.entries(config.aliases).map(([a, b]) => `${a}=${b}`).join('\n')
-const parseCodes = (text: string) => text.split(/[,，\s]+/).filter(Boolean).map(Number)
-const uniqueCodes = (codes: number[]) => [...new Set(codes.map(Number).filter(Number.isInteger))]
+const splitCodes = (text: string) => text.split(/[,，\s]+/).filter(Boolean)
+const parseCodes = (text: string) => splitCodes(text).map(code => /^\d+$/.test(code) ? Number(code) : code)
+const uniqueCodes = (codes: TriggerCode[]) => [...new Set(codes)]
 function parseAliases(text: string): Record<string, string> | null {
   const mapping: Record<string, string> = {}
   for (const line of text.split('\n').filter(l => l.trim())) {
@@ -136,7 +137,9 @@ const toggleModel = (model: string, checked: boolean) => {
   cfg.value.degradedModels = checked ? [...cfg.value.degradedModels, model] : cfg.value.degradedModels.filter(x => x !== model)
 }
 
-const invalidCodes = computed(() => codesText.value.split(/[,，\s]+/).filter(Boolean).filter(t => !/^\d+$/.test(t) || Number(t) < 100 || Number(t) > 599))
+const invalidCodes = computed(() => splitCodes(codesText.value).filter(code => /^\d+$/.test(code)
+  ? Number(code) < 100 || Number(code) > 599
+  : !/^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$/.test(code)))
 const triggerState = computed(() => {
   const t = props.errorTrigger
   if (!t) return null
@@ -203,6 +206,7 @@ async function fetchModels() {
   try { models.value = (await api.models(cfg.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
 }
 function save() {
+  if (invalidCodes.value.length) { emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
   if (!mapping) { emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
@@ -338,15 +342,15 @@ function save() {
     <!-- 4. Request log trigger -->
     <section class="panel" :aria-labelledby="id('trigger')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>读取 CPR 请求错误日志，上游或客户端状态码（含诊断信息中的 status=503）命中后，立即为对应账户排队检测；插件自身的检测请求不会触发；同一账户在冷却时间内只触发一次。留空关闭。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中 HTTP 状态码或上游错误码时，为对应账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
       </div>
       <div class="grid">
         <div class="field">
           <label class="field-label" :for="id('codes')">触发错误码</label>
-          <input :id="id('codes')" v-model="codesText" class="control" placeholder="例如 503, 429" :aria-describedby="id('codes-help')">
-          <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger">无效错误码：{{ invalidCodes.join('、') }}（须为 100–599 的整数）</span>
-          <span v-else :id="id('codes-help')" class="help">逗号或空格分隔，100–599，最多 32 个；留空关闭。</span>
+          <input :id="id('codes')" v-model="codesText" class="control" placeholder="例如 503, server_is_overloaded" :aria-describedby="id('codes-help')">
+          <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger">无效错误码 · {{ invalidCodes.join('、') }}</span>
+          <span v-else :id="id('codes-help')" class="help">可混填 100–599 的 HTTP 状态码和上游错误码，用逗号或空格分隔，最多 32 个。留空关闭。</span>
         </div>
         <div class="field">
           <label class="field-label" :for="id('cooldown')">冷却时间（分钟）</label>

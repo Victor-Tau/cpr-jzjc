@@ -79,7 +79,7 @@ pub struct Config {
     pub normal_group_id: String,
     /// Request-log error codes that should enqueue an immediate detection.
     #[serde(default)]
-    pub trigger_error_codes: Vec<u16>,
+    pub trigger_error_codes: Vec<TriggerCode>,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -228,12 +228,9 @@ impl Config {
             return Err("请配置1至128个降级模型，别名最多64条".into());
         }
         if self.trigger_error_codes.len() > 32
-            || self
-                .trigger_error_codes
-                .iter()
-                .any(|code| !(100..=599).contains(code))
+            || self.trigger_error_codes.iter().any(|code| !code.is_valid())
         {
-            return Err("请求日志触发错误码须为100至599，最多32项".into());
+            return Err("请求日志触发支持 100–599 的 HTTP 状态码或上游错误码，最多 32 项".into());
         }
         if self.trigger_cooldown_minutes > 1440 {
             return Err("日志触发冷却时间须为0至1440分钟".into());
@@ -543,11 +540,49 @@ pub struct Job {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerSource {
-    pub code: u16,
+    pub code: TriggerCode,
     pub request_id: Option<String>,
     pub message: Option<String>,
     pub observed_at: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TriggerCode {
+    Http(u16),
+    Upstream(String),
+}
+
+impl TriggerCode {
+    pub fn upstream(code: &str) -> Option<Self> {
+        Self::valid_upstream(code).then(|| Self::Upstream(code.to_owned()))
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Http(code) => (100..=599).contains(code),
+            Self::Upstream(code) => Self::valid_upstream(code),
+        }
+    }
+
+    fn valid_upstream(code: &str) -> bool {
+        code.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && code.len() <= 96
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    }
+}
+
+impl std::fmt::Display for TriggerCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(code) => write!(f, "{code}"),
+            Self::Upstream(code) => f.write_str(code),
+        }
+    }
+}
+
 fn no_action() -> String {
     "none".into()
 }
@@ -612,6 +647,13 @@ impl Job {
     }
     pub fn active(&self) -> bool {
         ["queued", "running"].contains(&self.status.as_str())
+    }
+    pub fn waiting_for_retry(&self) -> bool {
+        self.active()
+            && self.round_attempts > 0
+            && !self.pending_probe
+            && self.pending_outcome.is_none()
+            && self.attempts.last().is_some_and(|a| a.error.is_some())
     }
     pub fn finish(&mut self, status: &str, verdict: &str, message: impl Into<String>, now: u64) {
         self.status = status.into();
@@ -776,13 +818,16 @@ mod tests {
     fn request_log_error_codes_are_bounded() {
         let mut cfg = Config::default();
         let models = vec!["gpt-5.6-luna".to_string(), "gpt-6.1-sol".to_string()];
-        cfg.trigger_error_codes = vec![503, 429];
+        cfg.trigger_error_codes =
+            serde_json::from_value(serde_json::json!([503, "server_is_overloaded"])).unwrap();
         assert!(cfg.validate(&models).is_ok());
-        cfg.trigger_error_codes = vec![99];
+        cfg.trigger_error_codes = vec![TriggerCode::Upstream("invalid code".into())];
         assert!(cfg.validate(&models).is_err());
-        cfg.trigger_error_codes = vec![600];
+        cfg.trigger_error_codes = vec![TriggerCode::Http(99)];
         assert!(cfg.validate(&models).is_err());
-        cfg.trigger_error_codes = vec![503];
+        cfg.trigger_error_codes = vec![TriggerCode::Http(600)];
+        assert!(cfg.validate(&models).is_err());
+        cfg.trigger_error_codes = vec![TriggerCode::Http(503)];
         cfg.trigger_cooldown_minutes = 1441;
         assert!(cfg.validate(&models).is_err());
         cfg.trigger_cooldown_minutes = 0;

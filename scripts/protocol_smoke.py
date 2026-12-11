@@ -639,6 +639,29 @@ class Integration(unittest.TestCase):
                 })
                 self.assertEqual(report['attempts'][0]['diagnostics']['failure'],job['failure'])
 
+    def test_overload_error_code_is_visible_while_waiting_for_retry(self):
+        self.config(failureRetries=1,retryDelaySeconds=3600)
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                raise SimulatedFault('Upstream service is unavailable.',code='upstream',details={
+                    'kind':'upstream_unavailable','code':'server_is_overloaded','retry_after_ms':360000,
+                })
+            return original(method,p,body)
+        self.host.callback=callback
+        identity=self.submit()
+        self.host.tick()
+        job=self.host.request('api/progress')['jobs'][0]
+        self.assertEqual(job['progress']['stage'],'waiting_retry')
+        self.assertEqual(job['failure']['code'],'server_is_overloaded')
+        self.assertEqual(self.host.request('api/report?id='+identity)['attempts'][-1]['diagnostics']['failure'],job['failure'])
+        state=self.host.state
+        self.host.close()
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['failure'],job['failure'])
+        self.assertEqual(len(self.host.executions),0)
+
     def test_completed_result_survives_eof_drain_timeout(self):
         self.config(lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=1)
         identity=self.submit();original=self.host.callback;reads=[]
@@ -1083,6 +1106,26 @@ class Integration(unittest.TestCase):
         self.error_log('rate-limit',upstreamStatusCode=429,message='rate limited')
         self.host.tick(2)
         self.assertEqual(len([j for j in self.host.request('api/jobs')['jobs'] if j['source']=='error_code']),1)
+    def test_request_error_log_accepts_symbolic_error_codes_and_http_statuses(self):
+        code='server_is_overloaded'
+        self.config(triggerErrorCodes=[503,code],triggerCooldownMinutes=0)
+        self.error_log('own-overload',requestKind='plugin_bound_model',subagentKind='test',message='Overloaded')
+        self.error_log('other-code',providerErrorCode='slow_down',message='Overloaded')
+        self.host.tick()
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.error_log('external-overload',message='Our servers are currently overloaded.')
+        self.host.tick()
+        job=self.host.request('api/jobs')['jobs'][0]
+        self.assertEqual(job['source'],'error_code')
+        self.assertEqual(job['triggerCode'],code)
+        self.assertEqual(self.host.request('api/report?id='+job['id'])['trigger']['code'],code)
+        status=self.host.request('api/bootstrap')['errorTrigger']
+        self.assertEqual(status['codes'],[503,code])
+        self.assertEqual(status['matchedCode'],code)
+        self.assertEqual(status['matchedTotal'],1)
+        self.host.tick()
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
     def test_request_error_log_cooldown_and_failures(self):
         self.config(triggerErrorCodes=[503,429],triggerCooldownMinutes=0,lowConfidencePercent=0,degradedPercent=100)
         self.error_log('first',upstreamStatusCode=429,message='rate limited',accountId=None,accountName=None)

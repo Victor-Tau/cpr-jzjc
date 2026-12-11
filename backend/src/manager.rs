@@ -51,7 +51,7 @@ pub struct TriggerStatus {
     pub error: Option<String>,
     pub matched_at: Option<u64>,
     pub matched_account: Option<String>,
-    pub matched_code: Option<u16>,
+    pub matched_code: Option<TriggerCode>,
     pub matched_total: u64,
 }
 
@@ -365,8 +365,8 @@ impl Manager {
     pub fn summaries(&self) -> Vec<Value> {
         self.jobs.iter().rev().map(|(j,_)| {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
-                .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed");
-            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":j.rounds.last().map(|r|&r.score.prediction),"probability":j.rounds.last().map(|r|r.score.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerCode":j.trigger.as_ref().map(|t|t.code),"failure":failure})
+                .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
+            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":j.rounds.last().map(|r|&r.score.prediction),"probability":j.rounds.last().map(|r|r.score.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -1260,7 +1260,7 @@ impl Manager {
     }
 
     /// Poll CPR's request error log and enqueue the normal detection workflow
-    /// for accounts whose configured HTTP status was observed. Failures to
+    /// for accounts whose configured status or error code was observed. Failures to
     /// read the log are recorded for the page but never stop other work.
     async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         if self.control.config.trigger_error_codes.is_empty() {
@@ -1312,8 +1312,9 @@ impl Manager {
                     .is_some_and(|id| own_requests.contains(id));
             let codes = &self.control.config.trigger_error_codes;
             let matched = (!own)
-                .then(|| record.codes.iter().copied().find(|c| codes.contains(c)))
-                .flatten();
+                .then(|| record.codes.iter().find(|c| codes.contains(c)))
+                .flatten()
+                .cloned();
             fresh.push((record, matched));
         }
         drop(own_requests);
@@ -1338,7 +1339,7 @@ impl Manager {
         };
         let cooldown = u64::from(self.control.config.trigger_cooldown_minutes) * 60_000;
         let mut candidates =
-            std::collections::BTreeMap::<String, (host::RequestLog, u16, String)>::new();
+            std::collections::BTreeMap::<String, (host::RequestLog, TriggerCode, String)>::new();
         for (record, matched) in fresh {
             self.control.error_trigger_seen.push(record.key.clone());
             let Some(code) = matched else { continue };
@@ -1399,7 +1400,7 @@ impl Manager {
                         .filter(|i| self.jobs[*i].0.trigger.is_none())
                     {
                         self.jobs[i].0.trigger = Some(TriggerSource {
-                            code,
+                            code: code.clone(),
                             request_id: record.request_id,
                             message: record.message,
                             observed_at: started,
