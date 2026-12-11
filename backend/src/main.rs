@@ -58,6 +58,7 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/retry-disable"),
         ("POST", "api/retry-group"),
         ("POST", "api/move-normal"),
+        ("POST", "api/move-degraded"),
         ("POST", "api/banks/check"),
         ("POST", "api/banks/apply"),
         ("POST", "api/banks/rollback"),
@@ -226,12 +227,14 @@ async fn handle(
             m.move_group(h, i).await?;
             Ok(json!({"ok":true}))
         }
-        ("POST", "api/move-normal") => {
+        ("POST", path @ ("api/move-normal" | "api/move-degraded")) => {
             let id = body["accountId"].as_str().unwrap_or("");
             if id.is_empty() || id.len() > 128 {
                 return Err(host::fault("账户ID无效"));
             }
-            let moved = m.move_to_normal(h, id).await?;
+            let moved = m
+                .move_account_group(h, id, path == "api/move-degraded")
+                .await?;
             Ok(json!({"moved":moved}))
         }
         ("POST", "api/banks/check") => {

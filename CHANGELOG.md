@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 2.1.11 | >=3.54.0、<3.64.0 |
 | 2.1.10 | >=3.54.0、<3.64.0 |
 | 2.1.9 | >=3.54.0、<3.63.0 |
 | 2.1.8 | >=3.54.0、<3.62.0 |
@@ -48,12 +49,19 @@
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
 
+## [2.1.11](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.11) — 2026-12-11
+
+- 账户操作新增「移入降智」。手动移入使用降智目标分组，可独立于自动移组使用。
+- 账户检测与检测历史显示错误码，报告的请求记录显示失败分类、错误信息和宿主提供的上游重试等待时间。
+
+[详细说明](docs/releases/v2.1.11.md) · [验证记录](docs/verification.md)
+
 ## [2.1.10](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.10) — 2026-12-08
 
 - 适配 CPR 3.63.0，清单范围扩展为 `>=3.54.0,<3.64.0`，插件 SDK 和官方打包工具同步到 CPR v3.63.0。
 - 同实例升级保留配置、计划、检测历史和指纹库。
 
-[详细说明](docs/releases/v2.1.10.md) · [验证记录](docs/verification.md)
+[详细说明](docs/releases/v2.1.10.md) · [验证记录](https://github.com/Victor-Tau/cpr-jzjc/blob/v2.1.10/docs/verification.md)
 
 ## [2.1.9](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.9) — 2026-12-05
 

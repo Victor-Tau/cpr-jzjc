@@ -102,8 +102,9 @@ const ruleNumbers: NumberField[] = [
 const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.name })))
 const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m })))
 const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(s => ({ value: s, label: s || '不传递' }))
-const targetOptions = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
-const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...targetOptions.value])
+const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
+const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
+const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
 const targetModel = computed(() => cfg.value.aliases?.[cfg.value.requestModel] || cfg.value.requestModel)
 const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
@@ -319,18 +320,19 @@ function save() {
             <ZCheckbox v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
             <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
           </div>
-          <div v-if="cfg.autoMoveGroup" class="option-target">
-            <span class="field-label">目标分组</span>
-            <ZSelect v-model="cfg.targetGroupId" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
-          </div>
         </div>
+      </div>
+      <div class="normal-group">
+        <span class="field-label">降智目标分组</span>
+        <ZSelect v-model="cfg.targetGroupId" class="normal-select" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
+        <span class="help">供「移入降智」按钮和自动移组使用。关闭自动移组时仍可手动移入。</span>
       </div>
       <div class="normal-group">
         <span class="field-label">正常分组</span>
         <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="normalOptions" placeholder="选择已有分组" aria-label="正常分组" />
         <span class="help">账户检测页每行“检测”右侧的“移回正常”按钮会把账户移入此分组；不改变账户调度状态。</span>
       </div>
-      <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组和移回正常都会用目标分组<b>替换</b>账户原有的全部分组，而不是追加。</span></div>
+      <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
     </section>
 
     <!-- 4. Request log trigger -->
@@ -567,9 +569,6 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .option.on { background: var(--z-color-fill-quaternary, #f6f8fb); }
 .option-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 280px; }
 .option-help { padding-left: 26px; }
-.option-target { display: flex; align-items: center; gap: 10px; flex: 0 1 340px; min-width: 0; }
-.option-target > :last-child { flex: 1; min-width: 0; }
-.option-target .field-label { white-space: nowrap; font-size: 13px; }
 .normal-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 12px; }
 .normal-group .field-label { white-space: nowrap; font-size: 13px; }
 .normal-group .normal-select { flex: 0 1 340px; min-width: 200px; }
@@ -634,6 +633,5 @@ html[data-theme='dark'] .control { color-scheme: dark; }
   .family { grid-template-columns: minmax(0, 1fr); }
   .family-name { line-height: 1.5; }
   .models { padding: 12px; }
-  .option-target { flex-basis: 100%; flex-direction: column; align-items: stretch; gap: 6px; padding-left: 26px; }
 }
 </style>

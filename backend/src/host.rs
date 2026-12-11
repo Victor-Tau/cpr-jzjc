@@ -1,4 +1,4 @@
-use crate::domain::{Account, Group, Identity};
+use crate::domain::{Account, Group, Identity, ProbeFailure};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -483,6 +483,37 @@ pub struct ExecutionResult {
     pub diagnostics: crate::domain::ProbeDiagnostics,
 }
 
+fn failure_token(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|token| {
+            !token.is_empty()
+                && token.len() <= 96
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        })
+        .map(str::to_owned)
+}
+
+fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
+    let details = error.details.as_ref().unwrap_or(&Value::Null);
+    let provider = &details["provider"];
+    let failure = ProbeFailure {
+        classification: failure_token(&details["kind"]),
+        code: failure_token(&provider["code"]).or_else(|| failure_token(&details["code"])),
+        retry_after_ms: provider["retry_after_ms"]
+            .as_u64()
+            .or_else(|| details["retry_after_ms"].as_u64()),
+        http_status: error.http_status,
+    };
+    (failure.classification.is_some()
+        || failure.code.is_some()
+        || failure.retry_after_ms.is_some()
+        || failure.http_status.is_some())
+    .then_some(failure)
+}
+
 /// Pin every probe to its submitted account. The host resolves credentials and
 /// the account's configured outbound proxy from this account ID; omitting it
 /// would allow normal account selection to choose a different route.
@@ -640,6 +671,7 @@ pub async fn execute(
             budget_ms
                 .is_none_or(|ms| u128::from(ms) >= target_window.as_millis().saturating_sub(500)),
         ),
+        failure: None,
     };
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
@@ -653,16 +685,17 @@ pub async fn execute(
             diagnostics,
         });
     }
-    let (message, typed_permanent) = match result {
+    let (message, typed_permanent, failure) = match result {
         Ok(Err(e)) => {
             let permanent = matches!(
                 e.code,
                 ErrorCode::InvalidInput | ErrorCode::PermissionDenied
             ) || matches!(e.http_status, Some(400 | 401 | 403 | 404));
-            (e.message, permanent)
+            let failure = probe_failure(&e);
+            (e.message, permanent, failure)
         }
-        Ok(Ok(())) => ("模型回答为空或缺少有效正文".into(), false),
-        _ => ("模型请求超时".into(), false),
+        Ok(Ok(())) => ("模型回答为空或缺少有效正文".into(), false, None),
+        _ => ("模型请求超时".into(), false, None),
     };
     let lower = message.to_lowercase();
     let permanent = typed_permanent
@@ -683,7 +716,7 @@ pub async fn execute(
         ]
         .iter()
         .any(|s| lower.contains(s));
-    // Host faults may contain upstream text; return categories rather than credentials or headers.
+    // Keep raw host faults, provider bodies and headers out of user-visible records.
     let kind = if timed_out && host_limited {
         "host_budget_timeout"
     } else if timed_out {
@@ -708,10 +741,20 @@ pub async fn execute(
             } else {
                 "账户认证、Key权限或模型参数被拒绝，请检查宿主日志".into()
             }
+        } else if failure.as_ref().and_then(|f| f.code.as_deref()) == Some("server_is_overloaded") {
+            "Our servers are currently overloaded. Please try again later.".into()
         } else if lower.contains("429") || lower.contains("rate_limit") {
             "上游限流".into()
         } else if lower.contains("超时") {
             "模型请求超时".into()
+        } else if failure.as_ref().is_some_and(|f| f.classification.is_some()) {
+            message
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(240)
+                .collect()
+        } else if message == "模型回答为空或缺少有效正文" {
+            message
         } else {
             "模型请求失败或未完整结束，请检查宿主请求记录".into()
         },
@@ -719,6 +762,7 @@ pub async fn execute(
         diagnostics: crate::domain::ProbeDiagnostics {
             kind: kind.into(),
             partial: false,
+            failure,
             ..diagnostics
         },
     }))
@@ -819,13 +863,29 @@ impl StreamResponse {
                 }
             }
             "response.failed" | "error" => {
-                return Err(fault(format!(
-                    "模型未完整结束 {}",
-                    value["error"]["code"]
-                        .as_str()
-                        .or(value["response"]["error"]["code"].as_str())
-                        .unwrap_or("upstream_error")
-                )));
+                let error = value
+                    .get("error")
+                    .filter(|e| e.is_object())
+                    .or_else(|| value.pointer("/response/error"))
+                    .unwrap_or(&value);
+                let code = failure_token(&error["code"]);
+                let retry_header = |name: &str| {
+                    [&error["headers"][name], &value["headers"][name]]
+                        .into_iter()
+                        .find_map(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+                };
+                let retry_after_ms = retry_header("retry-after-ms")
+                    .or_else(|| retry_header("retry-after")?.checked_mul(1000));
+                let mut failure = fault(format!(
+                    "模型返回错误 {}",
+                    code.as_deref().unwrap_or("upstream_error")
+                ));
+                failure.details = Some(json!({
+                    "kind": if code.as_deref() == Some("server_is_overloaded") { "upstream_unavailable" } else { "upstream_failure" },
+                    "code": code,
+                    "retry_after_ms": retry_after_ms,
+                }));
+                return Err(failure);
             }
             _ => {}
         }
