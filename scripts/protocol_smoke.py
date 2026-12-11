@@ -1113,7 +1113,11 @@ class Integration(unittest.TestCase):
         self.error_log('other-code',providerErrorCode='slow_down',message='Overloaded')
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['jobs'],[])
-        self.error_log('external-overload',message='Our servers are currently overloaded.')
+        ws_failure={'clientTransport':'websocket','transport':'websocket','clientStatusCode':None,
+                    'upstreamStatusCode':None,'message':'Our servers are currently overloaded.'}
+        self.error_log('overload-attempt',source='ops_event',requestId='external-overload',
+                       failureClass='upstream_capacity_unavailable',**ws_failure)
+        self.error_log('external-overload',failureClass='upstream_unavailable',**ws_failure)
         self.host.tick()
         job=self.host.request('api/jobs')['jobs'][0]
         self.assertEqual(job['source'],'error_code')
@@ -1125,6 +1129,21 @@ class Integration(unittest.TestCase):
         self.assertEqual(status['matchedTotal'],1)
         self.host.tick()
         self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
+    def test_request_error_log_uses_code_from_saved_websocket_error(self):
+        code='server_is_overloaded'
+        self.config(triggerErrorCodes=[code])
+        upstream={'type':'response.failed','response':{'error':{
+            'code':code,'type':'service_unavailable_error','message':'Our servers are currently overloaded.',
+        }}}
+        self.error_log('ws-overload-detail',providerErrorCode=None,failureClass='upstream_unavailable',
+                       result='failed',clientTransport='websocket',transport='websocket',
+                       errorDetails=json.dumps({'upstream':json.dumps(upstream)}),
+                       message='Our servers are currently overloaded.')
+        self.host.tick()
+        job=self.host.request('api/jobs')['jobs'][0]
+        self.assertEqual(job['triggerCode'],code)
+        self.assertEqual(self.host.request('api/bootstrap')['errorTrigger']['matchedCode'],code)
 
     def test_request_error_log_cooldown_and_failures(self):
         self.config(triggerErrorCodes=[503,429],triggerCooldownMinutes=0,lowConfidencePercent=0,degradedPercent=100)

@@ -10,7 +10,7 @@ use gateway_plugin_sdk::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 pub fn fault(message: impl Into<String>) -> PluginFault {
     PluginFault::new(ErrorCode::Rejected, message)
@@ -252,6 +252,13 @@ fn value_code(value: &Value) -> Option<u16> {
         .filter(|code| (100..=599).contains(code))
 }
 
+fn json_field(value: &Value) -> Cow<'_, Value> {
+    value
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .map_or(Cow::Borrowed(value), Cow::Owned)
+}
+
 /// Finds HTTP statuses embedded in diagnostics such as
 /// `OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503`.
 /// Only a standalone three-digit number directly after `status` is accepted.
@@ -330,6 +337,9 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
         .filter(|kind| kind.starts_with("plugin_"))
         .and(first(item, &["subagentKind", "subagent_kind"]))
         .and_then(value_string);
+    let details =
+        json_field(first(item, &["errorDetails", "error_details"]).unwrap_or(&Value::Null));
+    let upstream = json_field(&details["upstream"]);
     let mut matches = Vec::new();
     for value in [
         &item["providerErrorCode"],
@@ -338,6 +348,9 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
         &item["error_code"],
         &item["error"]["code"],
         &item["upstreamError"]["code"],
+        &details["error"]["code"],
+        &upstream["error"]["code"],
+        &upstream["response"]["error"]["code"],
     ] {
         if let Some(code) = value.as_str().and_then(TriggerCode::upstream)
             && !matches.contains(&code)

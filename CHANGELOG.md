@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 2.1.12 | >=3.54.0、<3.64.0 |
 | 2.1.11 | >=3.54.0、<3.64.0 |
 | 2.1.10 | >=3.54.0、<3.64.0 |
 | 2.1.9 | >=3.54.0、<3.63.0 |
@@ -49,12 +50,19 @@
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
 
+## [2.1.12](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.12) — 2026-12-11
+
+- 请求日志触发支持混填 HTTP 状态码和 `server_is_overloaded` 等上游错误码。WebSocket 失败只有字符串错误码也可触发检测。
+- 检测进入等待重试后，账户列表、检测历史和报告会显示已取得的错误码。
+
+[详细说明](docs/releases/v2.1.12.md) · [验证记录](docs/verification.md)
+
 ## [2.1.11](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.11) — 2026-12-11
 
 - 账户操作新增「移入降智」。手动移入使用降智目标分组，可独立于自动移组使用。
 - 账户检测与检测历史显示错误码，报告的请求记录显示失败分类、错误信息和宿主提供的上游重试等待时间。
 
-[详细说明](docs/releases/v2.1.11.md) · [验证记录](docs/verification.md)
+[详细说明](docs/releases/v2.1.11.md) · [验证记录](https://github.com/Victor-Tau/cpr-jzjc/blob/v2.1.11/docs/verification.md)
 
 ## [2.1.10](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.10) — 2026-12-08
 
