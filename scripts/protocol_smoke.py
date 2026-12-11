@@ -135,7 +135,7 @@ class Host:
                 delay=persistent_delay or (self.model_read_delay if is_stream else 0)
                 if is_stream and not persistent_delay:self.model_read_delay=0 if delay else self.model_read_delay
                 try:result,out=self.callback(meta['method'],data,body)
-                except SimulatedFault as e:self.send({'type':'error','id':meta['id'],'error':{'code':'rejected','message':str(e),'send_state':'not_sent'}})
+                except SimulatedFault as e:self.send({'type':'error','id':meta['id'],'error':{'code':'rejected','message':str(e),'send_state':'not_sent',**e.fields}})
                 else:
                     delay=delay or self.callback_response_delay;self.callback_response_delay=0
                     if delay:
@@ -287,7 +287,10 @@ class Host:
             except subprocess.TimeoutExpired:self.process.kill();self.process.wait()
         self.process.stdin.close();self.process.stdout.close();self.process.stderr.close()
 
-class SimulatedFault(Exception):pass
+class SimulatedFault(Exception):
+    def __init__(self,message,**fields):
+        super().__init__(message)
+        self.fields=fields
 
 class Integration(unittest.TestCase):
     def setUp(self):
@@ -601,6 +604,40 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['status'],'completed');self.assertIsNone(report['attempts'][0]['error'])
                     self.assertEqual(report['attempts'][0]['diagnostics']['kind'],'output_limit')
                     self.assertTrue(report['attempts'][0]['diagnostics']['partial'])
+
+    def test_overload_details_reach_jobs_and_reports(self):
+        self.config(failureRetries=0)
+        original=self.host.callback
+        message='Our servers are currently overloaded. Please try again later.'
+        for source in ['rpc','websocket']:
+            with self.subTest(source=source):
+                def callback(method,p,body):
+                    if method=='host.model.stream_read':
+                        if source=='rpc':
+                            raise SimulatedFault(message,code='upstream',http_status=503,details={
+                                'kind':'upstream_unavailable','code':'upstream_unavailable',
+                                'provider':{'code':'server_is_overloaded','retry_after_ms':360000,
+                                            'raw_upstream_error':'secret-do-not-display'},
+                            })
+                        return model_events({'type':'error','error':{
+                            'code':'server_is_overloaded','message':message,
+                            'headers':{'retry-after':'360','authorization':'secret-do-not-display'},
+                        }},wire_kind='web_socket',end=True)
+                    return original(method,p,body)
+                self.host.callback=callback
+                identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':source})['submitted'][0]
+                self.host.tick()
+                job=self.host.request('api/jobs')['jobs'][0]
+                report=self.host.request('api/report?id='+identity)
+                for result in [job,report]:
+                    self.assertEqual(result['status'],'failed')
+                    self.assertEqual(result['message'],message)
+                    self.assertNotIn('secret-do-not-display',json.dumps(result))
+                self.assertEqual(job['failure'],{
+                    'classification':'upstream_unavailable','code':'server_is_overloaded',
+                    'retryAfterMs':360000,'httpStatus':503 if source=='rpc' else None,
+                })
+                self.assertEqual(report['attempts'][0]['diagnostics']['failure'],job['failure'])
 
     def test_completed_result_survives_eof_drain_timeout(self):
         self.config(lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=1)
@@ -967,6 +1004,23 @@ class Integration(unittest.TestCase):
         self.host.memberships=['group-degraded'];self.submit()
         busy=self.host.request('api/move-normal',{'accountId':'acct-test'},ok=False)
         self.assertIn('正在检测',busy['error']['message']);self.assertEqual(self.host.memberships,['group-degraded'])
+    def test_manual_move_to_degraded_with_automation_disabled(self):
+        missing=self.host.request('api/move-degraded',{'accountId':'acct-test'},ok=False)
+        self.assertIn('选择降智目标分组',missing['error']['message'])
+        b=self.host.request('api/bootstrap')
+        bad=self.host.request('api/config',{'config':dict(b['config'],keyId='key-test',targetGroupId='missing-group'),
+                                           'revision':b['configRevision']},ok=False)
+        self.assertIn('降智目标分组不存在',bad['error']['message'])
+        self.config(autoMoveGroup=False,targetGroupId='group-degraded')
+        self.host.memberships=['group-test','group-other'];self.host.enabled=False
+        self.assertTrue(self.host.request('api/move-degraded',{'accountId':'acct-test'})['moved'])
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.updates[-1],{'accountIds':['acct-test'],'groupIds':['group-degraded']})
+        self.assertFalse(self.host.enabled)
+        updates=len(self.host.updates)
+        self.assertFalse(self.host.request('api/move-degraded',{'accountId':'acct-test'})['moved'])
+        self.assertEqual(len(self.host.updates),updates)
+
     def test_target_mismatch_rule(self):
         b=self.host.request('api/bootstrap');c=b['config'];c.update(keyId='key-test',degradeRule='target_mismatch',degradedModels=[])
         bad=self.host.request('api/config',{'config':c,'revision':b['configRevision']},ok=False)

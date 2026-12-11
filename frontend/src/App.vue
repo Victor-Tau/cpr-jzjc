@@ -128,7 +128,7 @@ watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.len
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
-const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',kind:'identity',minWidth:250},{key:'plan',label:'订阅',kind:'custom',width:90},{key:'groups',label:'分组',kind:'custom',minWidth:140},{key:'status',label:'账户状态',kind:'custom',width:108},{key:'result',label:'检测结果',kind:'custom',minWidth:280},{key:'time',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:212}]
+const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',kind:'identity',minWidth:250},{key:'plan',label:'订阅',kind:'custom',width:90},{key:'groups',label:'分组',kind:'custom',minWidth:140},{key:'status',label:'账户状态',kind:'custom',width:108},{key:'result',label:'检测结果',kind:'custom',minWidth:280},{key:'time',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:270}]
 const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:132}]
 
 function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.from(new Set([...selected.value,id])) : selected.value.filter(x => x !== id) }
@@ -156,11 +156,22 @@ function progressText(j: Job | Report) {
 const verdictLabels = new Set(['degraded','suspected','low_confidence','inconclusive','no_match','queued','running','failed','interrupted','cancelled','completed'].flatMap(v => [verdict(v), `已${verdict(v)}`]))
 function detailText(j: Job | Report) {
   if (isActive(j.status)) return progressText(j)
-  return (j.message || '').split('；').map(s => s.trim()).filter(s => s && !verdictLabels.has(s)).join('；')
+  const message = (j.message || '').split('；').map(s => s.trim()).filter(s => s && !verdictLabels.has(s)).join('；')
+  if (j.status !== 'failed') return message
+  const failure = 'attempts' in j ? j.attempts.at(-1)?.diagnostics?.failure : j.failure
+  const code = failure?.code ?? failure?.httpStatus
+  const reason = code != null ? `错误码 · ${code}` : failure?.classification ? `失败分类 · ${failure.classification}` : ''
+  return [reason, message].filter(Boolean).join('；')
 }
 const detailClass = (j: Job | Report) => j.status === 'failed' || /失败/.test(j.message || '') ? 'text-danger' : ''
 function diagText(d: Diagnostics) {
   return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : ''} · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
+}
+function retryWait(ms: number) {
+  const seconds = Math.ceil(ms / 1000)
+  const minutes = Math.floor(seconds / 60)
+  const remainder = seconds % 60
+  return minutes ? `${minutes} 分钟${remainder ? ` ${remainder} 秒` : ''}` : `${seconds} 秒`
 }
 
 const reportTop = computed(() => {
@@ -243,9 +254,18 @@ async function remove(id:string) { await action(async () => { await api.delete(i
 function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }) }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
-const normalGroupName = computed(() => allGroups.value.find(g => g.id === config.value?.normalGroupId)?.name || config.value?.normalGroupId || '')
-const inNormal = (a: Account) => a.groups.length === 1 && a.groups[0]!.id === config.value?.normalGroupId
-async function moveNormal(a: Account) { await action(async () => { const r=await api.moveNormal(a.id); await loadAccounts(); notice.value = r.moved ? `已将 ${a.email || a.name} 移回正常分组「${normalGroupName.value}」。` : `${a.email || a.name} 已在正常分组。` }) }
+const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
+const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
+const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
+const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
+async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
+  await action(async () => {
+    const { moved } = await api.moveAccountGroup(a.id, group)
+    await loadAccounts()
+    const name = a.email || a.name
+    notice.value = moved ? `已将 ${name} 移入「${groupName(id)}」。` : `${name} 已在「${groupName(id)}」。`
+  })
+}
 async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
 onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await load(); schedulePoll(0) })
 onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
@@ -354,7 +374,14 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             </div>
             <span v-else class="cell-empty">—</span>
           </template>
-          <template #actions="{row}"><div class="row-actions"><ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton><ZButton v-if="config?.normalGroupId" size="small" :disabled="busy || inNormal(row) || active(jobOf(row))" :title="inNormal(row) ? '已在正常分组' : `移入分组：${normalGroupName}`" @click="moveNormal(row)">移回正常</ZButton><ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton></div></template>
+          <template #actions="{row}">
+            <div class="row-actions">
+              <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
+              <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
+              <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
+              <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton>
+            </div>
+          </template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="page" v-model:page-size="pageSize" :total="filtered.length" :page-sizes="[10,20,50,100]" /></div>
       </section>
@@ -531,13 +558,19 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <details class="rpt-json"><summary>原始 JSON</summary><pre>{{ JSON.stringify({config:report.config,bankHash:report.bankHash,bankCommit:report.bankCommit,engineCommit:report.engineCommit},null,2) }}</pre></details>
             </div>
           </details>
-          <details class="rpt-fold">
+          <details class="rpt-fold" :open="report.status === 'failed'">
             <summary><ChevronRight :size="15" class="fold-caret" aria-hidden="true" /><ListChecks :size="15" aria-hidden="true" /><span>请求记录（{{ report.attempts.length }}）</span><span v-if="report.attempts.some(a=>a.error)" class="fold-meta text-danger">失败 {{ report.attempts.filter(a=>a.error).length }} 次</span></summary>
             <ol class="attempt-list fold-body">
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
                   <div class="attempt-line"><span class="attempt-result">{{ a.error || (a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div v-if="a.diagnostics?.failure" class="attempt-meta">
+                    <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
+                    <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>
+                    <span v-if="a.diagnostics.failure.httpStatus != null">HTTP · {{ a.diagnostics.failure.httpStatus }}</span>
+                    <span v-if="a.diagnostics.failure.retryAfterMs != null">上游重试等待 · {{ retryWait(a.diagnostics.failure.retryAfterMs) }}</span>
+                  </div>
                   <div class="attempt-meta"><code class="mono selectable">{{ a.requestId || '未取得请求ID' }}</code><span v-if="a.diagnostics">{{ diagText(a.diagnostics) }}</span></div>
                 </div>
               </li>

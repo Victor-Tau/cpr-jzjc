@@ -363,7 +363,11 @@ impl Manager {
         json!({"active":self.active_bank(),"previous":self.control.previous_bank.as_ref().and_then(|h|self.control.banks.iter().find(|b|&b.hash==h)),"builtin":banks::builtin(),"update":self.control.update,"engineCommit":banks::engine_commit()})
     }
     pub fn summaries(&self) -> Vec<Value> {
-        self.jobs.iter().rev().map(|(j,_)|json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":j.rounds.last().map(|r|&r.score.prediction),"probability":j.rounds.last().map(|r|r.score.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerCode":j.trigger.as_ref().map(|t|t.code)})).collect()
+        self.jobs.iter().rev().map(|(j,_)| {
+            let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
+                .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed");
+            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":j.rounds.last().map(|r|&r.score.prediction),"probability":j.rounds.last().map(|r|r.score.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerCode":j.trigger.as_ref().map(|t|t.code),"failure":failure})
+        }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
     async fn prepare_score(
@@ -831,11 +835,13 @@ impl Manager {
         Ok(ident)
     }
     async fn validate_target_group(host: &HostClient, config: &Config) -> Result<(), PluginFault> {
-        if !config.auto_move_group && config.normal_group_id.is_empty() {
+        if config.target_group_id.is_empty() && config.normal_group_id.is_empty() {
             return Ok(());
         }
         let groups = host::groups(host).await?;
-        if config.auto_move_group && !groups.iter().any(|g| g.id == config.target_group_id) {
+        if !config.target_group_id.is_empty()
+            && !groups.iter().any(|g| g.id == config.target_group_id)
+        {
             return Err(fault("降智目标分组不存在，请重新选择"));
         }
         if !config.normal_group_id.is_empty()
@@ -845,32 +851,39 @@ impl Manager {
         }
         Ok(())
     }
-    /// "移回正常": replaces the account's groups with the configured normal group. Only memberships change;
-    /// scheduling (enabled) is left as is.
-    pub async fn move_to_normal(
+    /// Replaces account group memberships without changing scheduling.
+    pub async fn move_account_group(
         &mut self,
         host: &HostClient,
         account_id: &str,
+        to_degraded: bool,
     ) -> Result<bool, PluginFault> {
-        let group = self.control.config.normal_group_id.clone();
+        let config = &self.control.config;
+        let (group, label) = if to_degraded {
+            (&config.target_group_id, "降智目标分组")
+        } else {
+            (&config.normal_group_id, "正常分组")
+        };
         if group.is_empty() {
-            return Err(fault("请先在参数配置中选择正常分组"));
+            return Err(fault(format!("请先在参数配置中选择{label}")));
         }
         if self
             .jobs
             .iter()
             .any(|(j, _)| j.account_id == account_id && (j.active() || j.actions_pending()))
         {
-            return Err(fault("该账户正在检测或处理中，请稍后再移回正常"));
+            return Err(fault("该账户正在检测或处理中，请稍后再移组"));
         }
-        let target = vec![group];
-        if host::account_groups(host, account_id).await? == target {
-            return Ok(false);
-        }
-        Self::validate_target_group(host, &self.control.config).await?;
+        let target = vec![group.clone()];
         let a = host::runtime(host, account_id).await?;
         if a.account_id != account_id || a.provider_id != "openai" {
             return Err(fault("账户不存在或提供方不受支持"));
+        }
+        if host::account_groups(host, account_id).await? == target {
+            return Ok(false);
+        }
+        if !host::groups(host).await?.iter().any(|g| g.id == *group) {
+            return Err(fault(format!("{label}不存在，请重新选择")));
         }
         host::admin(
             host,
@@ -880,7 +893,7 @@ impl Manager {
         )
         .await?;
         if host::account_groups(host, account_id).await? != target {
-            return Err(fault("移回正常分组后校验未通过"));
+            return Err(fault(format!("移入{label}后校验未通过")));
         }
         Ok(true)
     }
@@ -1694,6 +1707,7 @@ impl Manager {
             outcome.permanent = true;
             // 本地存储上限不属于请求拒绝，不能继续重试或触发账户停用。
             outcome.diagnostics.kind = "persistence_limit".into();
+            outcome.diagnostics.failure = None;
         }
         self.progress.phase(&j.id, "waiting_validation", json!({}));
         self.save_probe_job(host, i).await

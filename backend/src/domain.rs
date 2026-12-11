@@ -461,6 +461,14 @@ pub struct Attempt {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProbeFailure {
+    pub classification: Option<String>,
+    pub code: Option<String>,
+    pub retry_after_ms: Option<u64>,
+    pub http_status: Option<u16>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProbeDiagnostics {
     pub kind: String,
     pub elapsed_ms: u64,
@@ -476,6 +484,8 @@ pub struct ProbeDiagnostics {
     pub target_budget_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_window: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ProbeFailure>,
 }
 /// 收到的结果先持久化；校验和评分可以在后续回调重放，不重发模型请求。
 #[derive(Clone, Serialize, Deserialize)]
