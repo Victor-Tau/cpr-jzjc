@@ -1,6 +1,6 @@
 [package]
 name = "modeltrace-health"
-version = "2.1.13"
+version = "2.1.14"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
@@ -23,6 +23,9 @@ chrono-tz = "0.10"
 regex = "1.13.1"
 ruzstd = "0.9.1"
 getrandom = "0.4.3"
+
+[dev-dependencies]
+semver = "1.0.28"
 
 [lints.rust]
 unsafe_code = "forbid"
