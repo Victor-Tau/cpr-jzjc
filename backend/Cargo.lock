@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "modeltrace-health"
-version = "2.1.13"
+version = "2.1.14"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -484,6 +484,7 @@ dependencies = [
  "getrandom",
  "regex",
  "ruzstd",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
