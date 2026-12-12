@@ -8,7 +8,7 @@ pub const HISTORY_RETENTION_DAYS: u32 = 3;
 /// 每个账户默认保留的最近检测记录数。
 pub const DEFAULT_RETENTION_PER_ACCOUNT: u32 = 10;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Filter {
     pub plan: String,
@@ -16,9 +16,35 @@ pub struct Filter {
     pub plans: Vec<String>,
     pub status: String,
     pub group: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     pub keyword: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+// Older schedules stored one plan and one group. A populated list takes precedence.
+fn selections<'a>(values: &'a [String], legacy: &'a String) -> &'a [String] {
+    if values.is_empty() && !legacy.is_empty() {
+        std::slice::from_ref(legacy)
+    } else {
+        values
+    }
+}
+
+fn validate_scope(label: &str, plans: &[String], groups: &[String]) -> Result<(), String> {
+    if plans.len() > 100 || plans.iter().any(|p| p.trim().is_empty() || p.len() > 64) {
+        return Err(format!(
+            "{label}订阅类型最多100项，且每项不能为空或超过64字符"
+        ));
+    }
+    if groups.iter().any(|id| {
+        id.is_empty() || id.len() > 128 || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        return Err(format!("{label}分组 ID 无效"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Schedule {
     pub enabled: bool,
@@ -29,6 +55,20 @@ pub struct Schedule {
     pub scope: String,
     pub account_ids: Vec<String>,
     pub filter: Filter,
+}
+impl Schedule {
+    /// Saving a migrated or reordered selection should not postpone the next run.
+    pub fn normalized(&self) -> Self {
+        let mut schedule = self.clone();
+        let f = &mut schedule.filter;
+        for (values, legacy) in [(&mut f.plans, &mut f.plan), (&mut f.groups, &mut f.group)] {
+            *values = selections(values, legacy).to_vec();
+            legacy.clear();
+            values.sort_unstable();
+            values.dedup();
+        }
+        schedule
+    }
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -79,6 +119,8 @@ pub struct Config {
     pub normal_group_id: String,
     /// Request-log error codes that should enqueue an immediate detection.
     pub trigger_error_codes: Vec<TriggerCode>,
+    pub trigger_plans: Vec<String>,
+    pub trigger_groups: Vec<String>,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -134,6 +176,8 @@ impl Default for Config {
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
+            trigger_plans: vec![],
+            trigger_groups: vec![],
             trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
@@ -234,6 +278,7 @@ impl Config {
         if self.trigger_cooldown_minutes > 1440 {
             return Err("日志触发冷却时间须为0至1440分钟".into());
         }
+        validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
         let mut referenced = self.degraded_models.clone();
         referenced.extend(self.aliases.values().cloned());
         if let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m)) {
@@ -280,15 +325,7 @@ impl Config {
         if s.enabled && s.scope == "ids" && s.account_ids.is_empty() {
             return Err("请指定定时检测账户".into());
         }
-        if s.filter.plans.len() > 100
-            || s.filter
-                .plans
-                .iter()
-                .any(|p| p.trim().is_empty() || p.len() > 64)
-        {
-            return Err("定时订阅类型最多100项，且每项不能为空或超过64字符".into());
-        }
-        Ok(())
+        validate_scope("定时", &s.filter.plans, &s.filter.groups)
     }
     pub fn canonical<'a>(&'a self, model: &'a str) -> &'a str {
         self.aliases.get(model).map(String::as_str).unwrap_or(model)
@@ -349,26 +386,33 @@ pub struct Group {
     pub name: String,
 }
 impl Account {
+    pub fn matches_scope(&self, plans: &[String], groups: &[String]) -> bool {
+        let plan = self
+            .plan_type
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("unknown");
+        (plans.is_empty() || plans.iter().any(|p| plan.eq_ignore_ascii_case(p)))
+            && (groups.is_empty()
+                || groups.iter().any(|id| {
+                    if id == "__ungrouped__" {
+                        self.groups.is_empty()
+                    } else {
+                        self.groups.iter().any(|g| g.id == *id)
+                    }
+                }))
+    }
+
     pub fn matches(&self, f: &Filter) -> bool {
-        let plan = self.plan_type.as_deref().unwrap_or("unknown");
-        let plan_matches = if !f.plans.is_empty() {
-            f.plans.iter().any(|p| plan.eq_ignore_ascii_case(p))
-        } else {
-            f.plan.is_empty() || plan.eq_ignore_ascii_case(&f.plan)
-        };
-        plan_matches
-            && (f.status.is_empty()
-                || if f.status == "disabled" {
-                    !self.enabled
-                } else {
-                    self.enabled && self.status == f.status
-                })
-            && (f.group.is_empty()
-                || if f.group == "__ungrouped__" {
-                    self.groups.is_empty()
-                } else {
-                    self.groups.iter().any(|g| g.id == f.group)
-                })
+        self.matches_scope(
+            selections(&f.plans, &f.plan),
+            selections(&f.groups, &f.group),
+        ) && (f.status.is_empty()
+            || if f.status == "disabled" {
+                !self.enabled
+            } else {
+                self.enabled && self.status == f.status
+            })
             && (f.keyword.trim().is_empty()
                 || format!(
                     "{} {} {}",
@@ -896,6 +940,42 @@ mod tests {
         j.config.request_model = "my-luna".into();
         assert_eq!(j.classify(&score("gpt-5.6-luna", 1.0)), "no_match");
     }
+    #[test]
+    fn legacy_scope_and_reordered_selections_keep_the_same_schedule() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "schedule": {"filter": {"group": "g1", "plan": "pro"}}
+        }))
+        .unwrap();
+        assert!(cfg.trigger_plans.is_empty() && cfg.trigger_groups.is_empty());
+        let mut schedule = Schedule::default();
+        schedule.filter.groups = vec!["g1".into()];
+        schedule.filter.plans = vec!["pro".into()];
+        assert_eq!(cfg.schedule.normalized(), schedule.normalized());
+        schedule.filter.groups.push("__ungrouped__".into());
+        assert_ne!(cfg.schedule.normalized(), schedule.normalized());
+        let mut reordered = schedule.clone();
+        reordered.filter.groups.reverse();
+        assert_eq!(schedule.normalized(), reordered.normalized());
+    }
+
+    #[test]
+    fn invalid_scope_selections_are_rejected() {
+        let models = ["gpt-5.6-luna".into()];
+        let mut cfg = Config::default();
+        cfg.trigger_plans.push(" ".into());
+        assert!(
+            cfg.validate(&models)
+                .unwrap_err()
+                .contains("日志触发订阅类型")
+        );
+        cfg.trigger_plans.clear();
+        cfg.trigger_groups.push("".into());
+        assert!(cfg.validate(&models).unwrap_err().contains("日志触发分组"));
+        cfg.trigger_groups.clear();
+        cfg.schedule.filter.groups.push("g".repeat(129));
+        assert!(cfg.validate(&models).unwrap_err().contains("定时分组"));
+    }
+
     #[test]
     fn schedule_plan_filter_supports_multiple_and_legacy_plan() {
         let account = Account {

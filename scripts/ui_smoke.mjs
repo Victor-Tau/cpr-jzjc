@@ -229,12 +229,16 @@ try {
   await page.getByText('匹配 11 个',{exact:false}).waitFor()
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await page.getByRole('button',{name:'保存全部参数',exact:true}).waitFor()
-  // Scheduled subscription filtering is multi-select and keeps both chosen plans.
-  await page.getByLabel('定时订阅筛选',{exact:true}).click()
-  await page.getByRole('option',{name:'plus',exact:true}).click()
-  await page.getByRole('option',{name:'pro',exact:true}).click()
-  await page.keyboard.press('Escape')
-  await page.getByRole('listbox').waitFor({state:'hidden'})
+  async function toggleOptions(label, options) {
+    await page.getByLabel(label,{exact:true}).click()
+    for(const name of options) await page.getByRole('option',{name,exact:true}).click()
+    await page.keyboard.press('Escape')
+    await page.getByRole('listbox').waitFor({state:'hidden'})
+  }
+  await toggleOptions('日志触发订阅筛选',['team','free'])
+  await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
+  await toggleOptions('定时订阅筛选',['plus','pro'])
+  await toggleOptions('定时分组筛选',['未分组','测试组'])
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -264,6 +268,9 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.timeoutSeconds),3600)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.failureRetries),99)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.groups),['__ungrouped__','group-test'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plans),['plus','pro'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plan),'')
   await timeout.fill('0')
@@ -286,13 +293,23 @@ try {
   assert.equal(backup.format,'modeltrace-health-config')
   assert.equal(backup.config.failureRetries,0)
   assert.equal(backup.config.requestRejectedAction,'disable')
+  assert.deepEqual(backup.config.triggerPlans,['team','free'])
+  assert.deepEqual(backup.config.triggerGroups,['group-test','group-degraded'])
+  assert.deepEqual(backup.config.schedule.filter.groups,['__ungrouped__','group-test'])
   const saveCalls=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length)
+  // A legacy group appears selected and stays cleared after deselection and save.
+  delete backup.config.triggerPlans
+  delete backup.config.triggerGroups
+  delete backup.config.schedule.filter.groups
+  backup.config.schedule.filter.group='group-test'
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))})
   await page.getByText('配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。',{exact:true}).waitFor()
   assert.equal(await page.getByRole('textbox',{name:'请求模型',exact:true}).inputValue(),'restored-model')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
+  await page.getByLabel('定时分组筛选',{exact:true}).getByText('测试组',{exact:true}).waitFor()
+  await toggleOptions('定时分组筛选',['测试组'])
   await page.getByRole('button',{name:'使用默认规则',exact:true}).click()
   assert.equal(await page.getByRole('textbox',{name:'触发错误码',exact:true}).inputValue(),'server_is_overloaded')
   assert.equal(await page.getByRole('spinbutton',{name:'连续确认轮数',exact:true}).inputValue(),'1')
@@ -300,6 +317,11 @@ try {
   await page.getByLabel('请求被拒绝后的处理',{exact:true}).getByText('保留账户调度，下次继续自动检测',{exact:true}).waitFor()
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.requestModel==='restored-model')
+  const restored=await page.evaluate(()=>window.__fixture.bootstrap.config)
+  assert.equal(restored.schedule.filter.group,'')
+  assert.deepEqual(restored.schedule.filter.groups,[])
+  assert.deepEqual(restored.triggerGroups,[])
+  assert.deepEqual(restored.triggerPlans,[])
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
   await page.getByRole('button',{name:'关闭错误提示',exact:true}).click()
@@ -559,5 +581,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','scheduled subscription multi-select','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}

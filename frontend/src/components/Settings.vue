@@ -19,14 +19,15 @@ const emit = defineEmits<{ save: [config: Config]; bank: [operation: 'check' | '
 const uid = useId()
 const id = (name: string) => `${uid}-${name}`
 
-function normalizeScheduleFilter(config: Config) {
+function normalizeFilters(config: Config) {
+  config.triggerPlans ??= []
+  config.triggerGroups ??= []
   const filter = config.schedule.filter
-  if (!Array.isArray(filter.plans)) filter.plans = []
-  // Older saved configs used a single plan value; load it into the multi-select.
-  if (!filter.plans.length && filter.plan) {
-    filter.plans = [filter.plan]
-    filter.plan = ''
-  }
+  // Consume legacy values once so clearing a selection cannot restore them.
+  if (!filter.plans?.length) filter.plans = filter.plan ? [filter.plan] : []
+  if (!filter.groups?.length) filter.groups = filter.group ? [filter.group] : []
+  filter.plan = ''
+  filter.group = ''
 }
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
 const aliasText = (config: Config) => Object.entries(config.aliases).map(([a, b]) => `${a}=${b}`).join('\n')
@@ -44,7 +45,7 @@ function parseAliases(text: string): Record<string, string> | null {
 }
 
 const cfg = ref<Config>(clone(props.config))
-normalizeScheduleFilter(cfg.value)
+normalizeFilters(cfg.value)
 const aliases = ref(aliasText(cfg.value))
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
 const models = ref<string[]>([])
@@ -63,13 +64,11 @@ watch(codesText, text => { cfg.value.triggerErrorCodes = parseCodes(text) }, { f
 const stable = (value: unknown) => JSON.stringify(value, (_key, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v)
 function snapshot(config: Config, aliasMap: Record<string, string>) {
   const c = clone(config)
-  normalizeScheduleFilter(c)
+  normalizeFilters(c)
   c.aliases = aliasMap
   c.triggerErrorCodes = uniqueCodes(c.triggerErrorCodes)
-  if (c.schedule.filter.plans.length) c.schedule.filter.plan = ''
   // Order of these lists carries no meaning; ignore it for change detection.
-  c.degradedModels = [...c.degradedModels].sort()
-  c.schedule.filter.plans = [...c.schedule.filter.plans].sort()
+  for (const list of [c.degradedModels, c.triggerPlans, c.triggerGroups, c.schedule.filter.plans, c.schedule.filter.groups]) list.sort()
   return stable(c)
 }
 const savedSnapshot = computed(() => snapshot(props.config, props.config.aliases))
@@ -109,7 +108,7 @@ const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
 const targetModel = computed(() => cfg.value.aliases?.[cfg.value.requestModel] || cfg.value.requestModel)
 const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
-const groupOptions = computed(() => [{ value: '', label: '全部分组' }, { value: '__ungrouped__', label: '未分组' }, ...props.groups.map(g => ({ value: g.id, label: g.name }))])
+const groupOptions = computed(() => [{ value: '__ungrouped__', label: '未分组' }, ...groupChoices.value])
 const planOptions = computed(() => Array.from(new Set(props.accounts.map(a => a.planType || 'unknown'))).sort().map(p => ({ value: p, label: p })))
 const statusOptions = [{ value: '', label: '全部已启用状态' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]
 const kindOptions = [{ value: 'interval', label: '固定间隔' }, { value: 'daily', label: '每日时刻' }]
@@ -194,7 +193,7 @@ async function importConfig(event: Event) {
     if (wrapped && (data.format !== 'modeltrace-health-config' || data.version !== 1 || data.pluginId !== 'personal.modeltrace-health')) throw new Error('配置文件类型或版本不受支持')
     const result = await api.previewConfig(wrapped ? data.config : data)
     cfg.value = result.config
-    normalizeScheduleFilter(cfg.value)
+    normalizeFilters(cfg.value)
     aliases.value = aliasText(cfg.value)
     codesText.value = cfg.value.triggerErrorCodes.join(', ')
     fileNotice.value = '配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。'
@@ -211,7 +210,6 @@ function save() {
   if (!mapping) { emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
-  if (cfg.value.schedule.filter.plans.length) cfg.value.schedule.filter.plan = ''
   emit('save', clone(cfg.value))
 }
 </script>
@@ -342,7 +340,7 @@ function save() {
     <!-- 4. Request log trigger -->
     <section class="panel" :aria-labelledby="id('trigger')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中 HTTP 状态码或上游错误码时，为对应账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中错误码时，只为符合筛选条件的账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
       </div>
       <div class="grid">
@@ -365,6 +363,9 @@ function save() {
             <div><dt>累计触发</dt><dd class="tabular">{{ errorTrigger.matchedTotal }} 次</dd></div>
           </dl>
         </div>
+        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="日志触发订阅筛选" /></div>
+        <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
+        <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
       </div>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>
@@ -387,7 +388,7 @@ function save() {
         <template v-if="cfg.schedule.scope === 'filter'">
           <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.schedule.filter.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
           <div class="field"><span class="field-label">账户状态</span><ZSelect v-model="cfg.schedule.filter.status" :options="statusOptions" aria-label="定时状态筛选" /></div>
-          <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.schedule.filter.group" :options="groupOptions" aria-label="定时分组筛选" /></div>
+          <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.schedule.filter.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="定时分组筛选" /></div>
           <div class="field"><span class="field-label">账户关键词</span><ZInput v-model="cfg.schedule.filter.keyword" placeholder="名称、邮箱或ID" aria-label="定时关键词" /></div>
         </template>
         <div v-else class="field span-all">

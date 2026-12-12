@@ -411,9 +411,7 @@ impl Manager {
             return Err(fault("所选Key不存在或已停用"));
         }
         Self::validate_target_group(host, &config).await?;
-        let schedule_changed = serde_json::to_value(&config.schedule).unwrap()
-            != serde_json::to_value(&self.control.config.schedule).unwrap();
-        if schedule_changed {
+        if config.schedule.normalized() != self.control.config.schedule.normalized() {
             self.control.next_due = if config.schedule.enabled {
                 Some(next_due(&config.schedule, now()))
             } else {
@@ -1365,7 +1363,12 @@ impl Manager {
                         })
                     })
                 });
-            let Some(account) = account.filter(|a| a.enabled && a.supported) else {
+            let config = &self.control.config;
+            let Some(account) = account.filter(|a| {
+                a.enabled
+                    && a.supported
+                    && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+            }) else {
                 continue;
             };
             // One check per account: skip while any detection runs, and for

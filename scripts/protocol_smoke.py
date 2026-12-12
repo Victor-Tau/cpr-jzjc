@@ -1105,10 +1105,12 @@ class Integration(unittest.TestCase):
         self.host.close();state=self.host.state;state[('control','main')]['value']['nextDue']=1
         self.host=Host(state=state);self.addCleanup(self.host.close);self.host.tick(2)
         jobs=self.host.request('api/jobs')['jobs'];self.assertEqual(len(jobs),1);self.assertEqual(jobs[0]['source'],'schedule')
-    def test_schedule_filter_matches_multiple_plans(self):
+    def test_schedule_filter_matches_multiple_plans_and_groups(self):
         accounts=[{'id':'acct-pro','name':'pro','provider':'openai','enabled':True,'status':'normal','planType':'pro','groups':[]},{'id':'acct-free','name':'free','provider':'openai','enabled':True,'status':'normal','planType':'free','groups':[]}]
+        accounts.append(dict(accounts[0],id='acct-other',groups=[self.host.groups[1]]))
         self.host.additional_accounts=accounts
-        c=self.config();c['schedule'].update({'enabled':True,'filter':{'plans':['plus','pro'],'status':'normal','group':'','keyword':''}})
+        c=self.config(triggerPlans=['free'],triggerGroups=['group-degraded'])
+        c['schedule'].update(enabled=True,filter={'plans':['plus','pro'],'status':'normal','groups':['group-test','__ungrouped__']})
         b=self.host.request('api/bootstrap');self.host.request('api/config',{'config':c,'revision':b['configRevision']})
         self.host.close();state=self.host.state;state[('control','main')]['value']['nextDue']=1
         self.host=Host(state=state);self.host.additional_accounts=accounts;self.addCleanup(self.host.close);self.host.tick(2)
@@ -1120,6 +1122,24 @@ class Integration(unittest.TestCase):
                'clientStatusCode':None,'upstreamStatusCode':None,'providerErrorCode':'server_is_overloaded','requestKind':None,'subagentKind':None,
                'message':'OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503','metadata':{'source':source}}
         entry.update(fields);self.host.error_logs.append(entry);return entry
+    def test_request_log_filters_by_plan_and_group_before_queueing(self):
+        self.config(triggerErrorCodes=[503],triggerPlans=['plus','PRO'],triggerGroups=['group-test','__ungrouped__'])
+        self.host.memberships=['group-degraded','group-test']
+        pro={'id':'acct-pro','name':'pro','provider':'openai','enabled':True,'status':'normal','planType':'pro','groups':[]}
+        self.host.additional_accounts=[pro,dict(pro,id='acct-free',planType='free'),dict(pro,id='acct-other',groups=[self.host.groups[1]])]
+        for account in ['acct-test','acct-pro','acct-free','acct-other']:
+            self.error_log('log-'+account,account=account,upstreamStatusCode=503)
+        self.host.tick()
+        result=self.host.request('api/jobs')
+        self.assertEqual({j['accountId'] for j in result['jobs']},{'acct-test','acct-pro'})
+        self.assertEqual(result['errorTrigger']['matchedTotal'],2)
+        # Widening the scope does not replay excluded entries.
+        self.config(triggerPlans=[],triggerGroups=[])
+        self.host.tick()
+        self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],2)
+        self.error_log('log-new',account='acct-free',upstreamStatusCode=503)
+        self.host.tick()
+        self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],3)
     def test_request_error_log_triggers_immediate_check(self):
         # The reported case: the status exists only in the diagnostic message.
         self.config(triggerErrorCodes=[503])
