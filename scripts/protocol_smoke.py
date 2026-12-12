@@ -1005,6 +1005,40 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/report?id='+identity)['bankHash'],old['hash'])
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],old['hash'])
         self.host.fail_download=True;failed=self.host.request('api/banks/check',{});self.assertIsNotNone(failed['update']['error']);self.assertEqual(failed['active']['hash'],old['hash'])
+
+    def test_large_bank_update_preserves_rollback_on_overflow(self):
+        # Extend each float byte plane with unused, incompressible data without changing any model.
+        header,planes=split_detector(self.host.detector)
+        width=len(planes)//4
+        def candidate(extra):
+            padded=b''.join(planes[i*width:(i+1)*width]+hashlib.shake_256(bytes([i])).digest(extra)
+                            for i in range(4))
+            self.host.detector=join_detector(header,padded)
+            checked=self.host.request('api/banks/check',{})
+            self.assertIsNone(checked['update']['error'])
+            return checked['update']['available']['hash']
+
+        first=candidate(300000)
+        self.assertEqual(self.host.request('api/banks/apply',{})['active']['hash'],first)
+        second=candidate(390000)
+        active=self.host.request('api/banks/apply',{})['active']
+        self.assertEqual(active['hash'],second)
+        self.assertGreater(active['chunks'],40)
+        records={k:r['value'] for (ns,k),r in self.host.state.items() if ns=='banks'}
+        limits=next(s for s in json.loads((ROOT/'plugin.json').read_bytes())['state'] if s['namespace']=='banks')
+        for version in (first,second):
+            self.assertGreater(sum(len(v) for k,v in records.items() if k.startswith(version+'-')),40*180000)
+        self.assertLessEqual(len(records),limits['maximumRecords'])
+        self.assertLessEqual(sum(len(raw(v)) for v in records.values()),limits['maximumBytes'])
+
+        candidate(525000)
+        failed=self.host.request('api/banks/apply',{},ok=False)
+        self.assertIn('超过存储预算',failed['error']['message'])
+        banks=self.host.request('api/bootstrap')['banks']
+        self.assertEqual(banks['active']['hash'],second)
+        self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],first)
+        self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],second)
+
     def test_rejects_incompatible_bank_and_rule_conflict(self):
         self.config();old=self.host.request('api/bootstrap')['banks']['active']['hash'];b=json.loads(self.host.bank);b['schema']='unknown';self.host.bank=raw(b)
         failed=self.host.request('api/banks/check',{});self.assertIsNotNone(failed['update']['error']);self.assertEqual(failed['active']['hash'],old)
@@ -1132,7 +1166,7 @@ class Integration(unittest.TestCase):
 
     def test_request_error_log_uses_code_from_saved_websocket_error(self):
         code='server_is_overloaded'
-        self.config(triggerErrorCodes=[code])
+        self.assertEqual(self.config()['triggerErrorCodes'],[code])
         upstream={'type':'response.failed','response':{'error':{
             'code':code,'type':'service_unavailable_error','message':'Our servers are currently overloaded.',
         }}}

@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 2.1.13 | >=3.54.0、<3.65.0 |
 | 2.1.12 | >=3.54.0、<3.64.0 |
 | 2.1.11 | >=3.54.0、<3.64.0 |
 | 2.1.10 | >=3.54.0、<3.64.0 |
@@ -50,12 +51,20 @@
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
 
+## [2.1.13](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.13) — 2026-12-12
+
+- 适配 CPR 3.64.0，插件 SDK 和打包工具同步到 CPR v3.64.0。
+- 修复 [#20](https://github.com/Victor-Tau/cpr-jzjc/issues/20) 的指纹库存储预算问题，支持每库最多 43 块，超限更新保留回退库。
+- 新实例和默认规则监听 `server_is_overloaded`，升级保留已保存的触发设置。
+
+[详细说明](docs/releases/v2.1.13.md) · [验证记录](docs/verification.md)
+
 ## [2.1.12](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.12) — 2026-12-11
 
 - 请求日志触发支持混填 HTTP 状态码和 `server_is_overloaded` 等上游错误码。WebSocket 失败只有字符串错误码也可触发检测。
 - 检测进入等待重试后，账户列表、检测历史和报告会显示已取得的错误码。
 
-[详细说明](docs/releases/v2.1.12.md) · [验证记录](docs/verification.md)
+[详细说明](docs/releases/v2.1.12.md) · [验证记录](https://github.com/Victor-Tau/cpr-jzjc/blob/v2.1.12/docs/verification.md)
 
 ## [2.1.11](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.11) — 2026-12-11
 

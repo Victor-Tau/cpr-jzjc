@@ -156,9 +156,9 @@ const bankMeta = computed(() => [
 ])
 
 function useDefaults() {
-  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerErrorCodes: [], triggerCooldownMinutes: 30 })
-  codesText.value = ''
-  rulesNotice.value = '已填入默认规则（失败重试 4 次、请求拒绝后保留调度，并清空日志触发错误码、冷却恢复 30 分钟），保存后生效。'
+  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30 })
+  codesText.value = 'server_is_overloaded'
+  rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟。保存后生效。'
 }
 function exportConfig() {
   const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: props.config }
@@ -259,7 +259,7 @@ function save() {
     <section class="panel" :aria-labelledby="id('rules')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
-        <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，并清空日志触发错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
+        <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
 

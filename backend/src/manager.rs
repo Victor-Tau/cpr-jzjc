@@ -744,23 +744,23 @@ impl Manager {
             .clone()
             .ok_or_else(|| fault("请先检查更新，没有待应用版本"))?;
         self.gc_banks(host).await?;
-        // A stored lm-detector bank takes about 6 MiB of the 16 MiB namespace, so only two fit. Give up the
-        // rollback copy to make room unless an active job still scores with it.
-        let stored = |m: &Self| m.control.banks.iter().filter(|b| b.chunks > 0).count();
-        if !self.control.banks.iter().any(|b| b.hash == candidate.hash)
-            && stored(self) >= 2
-            && self.control.previous_bank.as_ref().is_some_and(|p| {
-                !self
-                    .jobs
+        let new_bank = !self.control.banks.iter().any(|b| b.hash == candidate.hash);
+        let stored = self.control.banks.iter().filter(|b| b.chunks > 0).count();
+        let replace_previous = new_bank && stored >= banks::MAX_STORED_BANKS;
+        if replace_previous {
+            let can_release = self.control.previous_bank.as_ref().is_some_and(|p| {
+                self.control
+                    .banks
                     .iter()
-                    .any(|(j, _)| j.active() && j.bank_hash.as_ref() == Some(p))
-            })
-        {
-            self.control.previous_bank = None;
-            self.gc_banks(host).await?;
-        }
-        if !self.control.banks.iter().any(|b| b.hash == candidate.hash) && stored(self) >= 2 {
-            return Err(fault("旧任务仍引用指纹库，待任务完成后再应用更新"));
+                    .any(|b| &b.hash == p && b.chunks > 0)
+                    && !self
+                        .jobs
+                        .iter()
+                        .any(|(j, _)| j.active() && j.bank_hash.as_ref() == Some(p))
+            });
+            if !can_release {
+                return Err(fault("旧任务仍引用指纹库，待任务完成后再应用更新"));
+            }
         }
         let mirror = self.control.config.mirror_prefix.clone();
         let data = tokio::time::timeout(
@@ -777,8 +777,13 @@ impl Manager {
             .config
             .validate(&bank.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .map_err(fault)?;
-        if !self.control.banks.iter().any(|b| b.hash == bank.hash) {
+        if new_bank {
             let chunks = banks::encode(&data)?;
+            // Only discard a rollback copy once we know the replacement fits.
+            if replace_previous {
+                self.control.previous_bank = None;
+                self.gc_banks(host).await?;
+            }
             bank.chunks = chunks.len();
             self.control.pending_bank = Some(bank.clone());
             self.save(host).await?;

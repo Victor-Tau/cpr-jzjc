@@ -78,7 +78,6 @@ pub struct Config {
     #[serde(default)]
     pub normal_group_id: String,
     /// Request-log error codes that should enqueue an immediate detection.
-    #[serde(default)]
     pub trigger_error_codes: Vec<TriggerCode>,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
@@ -134,7 +133,7 @@ impl Default for Config {
             degraded_models: vec!["gpt-5.6-luna".into()],
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
-            trigger_error_codes: vec![],
+            trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
             trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,

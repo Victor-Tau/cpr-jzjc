@@ -65,7 +65,7 @@ try {
   assert.match(await testedRow.locator('.cell-time').getAttribute('title'),/\d{4}\/\d{1,2}\/\d{1,2} \d{2}:\d{2}:\d{2}/)
   assert.equal(await testedRow.locator('.detection-source').innerText(),'手动')
   // Request-log trigger status follows bootstrap and every progress poll.
-  assert.match((await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' '),/日志触发 未开启/)
+  assert.deepEqual(await page.locator('.trigger-tile .code-chip').allTextContents(),['server_is_overloaded'])
   await page.evaluate(()=>{
     const f=window.__fixture
     f.bootstrap.errorTrigger={enabled:true,codes:[503,429],since:Date.now()-60000,checkedAt:Date.now()-20000,error:null,matchedAt:Date.now()-180000,matchedAccount:'user@example.com',matchedCode:503,matchedTotal:2}
@@ -294,6 +294,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
   await page.getByRole('button',{name:'使用默认规则',exact:true}).click()
+  assert.equal(await page.getByRole('textbox',{name:'触发错误码',exact:true}).inputValue(),'server_is_overloaded')
   assert.equal(await page.getByRole('spinbutton',{name:'连续确认轮数',exact:true}).inputValue(),'1')
   assert.equal(await failureRetries.inputValue(),'4')
   await page.getByLabel('请求被拒绝后的处理',{exact:true}).getByText('保留账户调度，下次继续自动检测',{exact:true}).waitFor()

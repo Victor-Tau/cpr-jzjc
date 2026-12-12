@@ -27,9 +27,13 @@ pub const DATA_URLS: &[&str] = &[
 const MAX_RAW: usize = 16 * 1024 * 1024;
 const MAX_BUNDLE: usize = 1024 * 1024;
 const MAX_PART: usize = 8 * 1024 * 1024;
-const CHUNK: usize = 180000;
-/// Base64 chunks of one stored bank; the state namespace holds at most 16 MiB in total.
-pub const MAX_CHUNKS: usize = 40;
+/// Reserve equal shares of the banks namespace for the active and rollback copies.
+pub const MAX_STORED_BANKS: usize = 2;
+const BANK_BUDGET: usize = 16 * 1024 * 1024 / MAX_STORED_BANKS;
+const CHUNK: usize = 192 * 1024;
+// Each Base64 chunk is a JSON string. Only the two quotes count as extra bytes.
+const MAX_CHUNKS: usize = BANK_BUDGET.div_ceil(CHUNK + 2);
+const MAX_ENCODED_BYTES: usize = BANK_BUDGET - 2 * MAX_CHUNKS;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
@@ -149,15 +153,14 @@ pub fn encode(data: &[u8]) -> Result<Vec<String>, PluginFault> {
     enc.write_all(data).map_err(|_| fault("指纹库压缩失败"))?;
     let bytes = enc.finish().map_err(|_| fault("指纹库压缩失败"))?;
     let text = STANDARD.encode(bytes);
-    let chunks: Vec<String> = text
+    if text.len() > MAX_ENCODED_BYTES {
+        return Err(fault("指纹库压缩后超过存储预算"));
+    }
+    Ok(text
         .as_bytes()
         .chunks(CHUNK)
         .map(|s| String::from_utf8(s.to_vec()).unwrap())
-        .collect();
-    if chunks.len() > MAX_CHUNKS {
-        return Err(fault("指纹库压缩后超过存储预算"));
-    }
-    Ok(chunks)
+        .collect())
 }
 pub async fn persist(host: &HostClient, bank: &Bank, chunks: &[String]) -> Result<(), PluginFault> {
     for (i, chunk) in chunks.iter().enumerate() {
@@ -316,6 +319,24 @@ pub async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_full_banks_fit_host_quotas() {
+        let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
+        let limits = manifest["state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["namespace"] == "banks")
+            .unwrap();
+        let chunks = MAX_ENCODED_BYTES.div_ceil(CHUNK);
+        assert_eq!(chunks, MAX_CHUNKS);
+        let value_bytes = serde_json::to_vec(&"A".repeat(CHUNK)).unwrap().len();
+        let bank_bytes = MAX_ENCODED_BYTES + chunks * (value_bytes - CHUNK);
+        assert!(value_bytes as u64 <= limits["maximumValueBytes"].as_u64().unwrap());
+        assert!((chunks * MAX_STORED_BANKS) as u64 <= limits["maximumRecords"].as_u64().unwrap());
+        assert!((bank_bytes * MAX_STORED_BANKS) as u64 <= limits["maximumBytes"].as_u64().unwrap());
+    }
+
     #[test]
     fn compressed_roundtrip_and_builtin_identity() {
         let data = builtin_bytes();
