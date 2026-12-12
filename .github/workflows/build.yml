@@ -39,14 +39,11 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: build-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'backend/Cargo.lock', 'frontend/pnpm-lock.yaml', 'requirements-dev.txt') }}
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            backend/target
-            .cache/pnpm
+          key: pnpm-v1-${{ matrix.target }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          path: .cache/pnpm
       - name: Install toolchains
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
@@ -55,6 +52,13 @@ jobs:
           npm install --global pnpm@9.12.2
           pnpm config set store-dir .cache/pnpm
           python3 -m pip install -r requirements-dev.txt
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: backend -> target
+          key: ${{ matrix.target }}
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Check release version
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
