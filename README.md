@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR: 3.64.0](https://img.shields.io/badge/CPR-3.64.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.64.0)
+[![CPR 3.66.0 RC / 正式版](https://img.shields.io/badge/CPR-3.66.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.66.0-rc.1)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。
 
@@ -44,8 +44,8 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.15** |
-| CPR 宿主 | **>=3.54.0、<3.64.1-rc0**（预留 3.64.1 的 `rc.N`；不是实测全部 RC） |
+| 插件版本 | **2.1.16** |
+| CPR 宿主 | **3.66.0-rc.N 和 3.66.0 正式版**，使用 3.66.0-rc.1 SDK 构建 |
 | 平台 | **Linux x86_64 / ARM64（aarch64），glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -69,7 +69,9 @@
 
 ### 更新现有实例
 
-在宿主插件管理中上传新版本包，更新并切换**现有插件实例**。同实例升级保留配置、计划、检测历史和指纹库；升级前也可在「参数配置 → 配置备份」导出配置。
+[2.1.16](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.16) 基于 2.1.15 适配 CPR 3.66.0 RC，清单也接受 3.66.0 正式版。检测逻辑和配置结构与 2.1.15 相同。
+
+从 2.1.15 升级时，在宿主插件管理中上传对应架构的安装包，更新并切换**现有插件实例**即可保留配置、计划、检测历史和指纹库。若原实例使用过更高版本，请先查看[切换说明](docs/releases/v2.1.16.md)。
 
 [2.1.15](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.15) 支持为请求日志触发和定时检测分别多选订阅类型与分组，升级时保留原有定时分组。
 

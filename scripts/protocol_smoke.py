@@ -617,6 +617,10 @@ class Integration(unittest.TestCase):
                             raise SimulatedFault(message,code='upstream',http_status=503,details={
                                 'kind':'upstream_unavailable','code':'upstream_unavailable',
                                 'provider':{'code':'server_is_overloaded','retry_after_ms':360000,
+                                            # CPR 3.66 stores max_retries in runtime settings.
+                                            'pre_delivery_retry':{'kind':'same_account_transient_retry',
+                                                'initial_delay_ms':500,'max_delay_ms':5000,'jitter_ms':100,
+                                                'policy':'retry_then_rotate_account'},
                                             'raw_upstream_error':'secret-do-not-display'},
                             })
                         return model_events({'type':'error','error':{
