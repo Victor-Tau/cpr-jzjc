@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **作者提示：**
+>
+> **26/12/15：** 降智号目前均路由到 **`gpt-5.6-luna`** 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 **`5.6luna`**，模型信号非常强烈。
+>
+> **26/12/14：** 目前降智账号极其容易触发 **`overloaded`**，**强烈建议开启日志触发功能！**
+
 # CPR 账号降智检测
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
@@ -6,11 +13,6 @@
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目使用 [lm-detector](https://github.com/Ikaleio/lm-detector) 的数字指纹方法与参考库
 
-### <span style="color:#D97706;">作者提示：</span>
-
-**26/12/15：** 降智号目前均路由到 <strong style="color:#D97706;">gpt-5.6-luna</strong> 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 <strong style="color:#D97706;">5.6luna</strong>，模型信号非常强烈。
-
-**26/12/14：** 目前降智账号极其容易触发 <strong style="color:#D97706;">overloaded</strong>，<strong style="color:#DC2626;">强烈建议开启日志触发功能！</strong>
 
 ## 功能
 
