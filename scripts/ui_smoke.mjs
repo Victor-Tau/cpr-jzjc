@@ -30,7 +30,7 @@ try {
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
       }
-      else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
+      else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
@@ -38,6 +38,7 @@ try {
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
+      else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
@@ -218,7 +219,8 @@ try {
   await page.getByRole('dialog',{name:'开始账户检测',exact:true}).getByText('user@example.com',{exact:true}).waitFor()
   await page.screenshot({path:resolve(shots,'confirm.png'),animations:'disabled'})
   await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测已加入后台队列，离开页面后仍会继续。').waitFor()
+  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>['api/submit','api/dispatch'].includes(c.path)).map(c=>[c.method,c.path])),[['POST','api/submit'],['POST','api/dispatch']])
   assert.equal(await page.evaluate(()=>window.__randomUuidFallback),true)
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
   await page.screenshot({path:resolve(shots,'accounts.png'),fullPage:true})
@@ -352,6 +354,18 @@ try {
   await reportDialog.getByRole('button',{name:'收起',exact:true}).click()
   await page.screenshot({path:resolve(shots,'report.png'),fullPage:true,animations:'disabled'})
   await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    f.originalReport=structuredClone(f.report)
+    f.report.config.reasoningEffort='disabled'
+    f.report.rounds[0].score=null
+    f.report.bankHash=f.report.bankCommit=null
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('旧版检测记录',{exact:true}).waitFor()
+  assert.doesNotMatch(await reportDialog.innerText(),/最高候选|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})
   await page.setViewportSize({width:430,height:932})
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -452,7 +466,7 @@ try {
   await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
   await page.getByRole('button',{name:'检测所选（1）'}).click()
   await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测已加入后台队列，离开页面后仍会继续。').waitFor()
+  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
   assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
@@ -495,6 +509,18 @@ try {
   await page.getByRole('status').filter({hasText:'宿主调用预算超时；等待重试'}).last().waitFor({timeout:2500})
   assert(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length)>reportsBeforeRetry)
   assert.match(await page.getByRole('status').filter({hasText:'宿主调用预算超时；等待重试'}).last().innerText(),/本轮已尝试 1\/5 次/)
+  // A due timer changes no job revision. Polling must still dispatch once
+  // and keep refreshing while that POST is waiting for a model.
+  const dispatchCount=await page.evaluate(()=>{
+    window.__fixture.dispatchReady=true
+    document.dispatchEvent(new Event('visibilitychange'))
+    return window.__calls.filter(c=>c.path==='api/dispatch').length
+  })
+  await page.waitForFunction(()=>!!window.finishDispatch,undefined,{timeout:2500})
+  const pendingPoll=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/progress').length)
+  await page.waitForFunction(n=>window.__calls.filter(c=>c.path==='api/progress').length>n,pendingPoll,{timeout:2500})
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/dispatch').length),dispatchCount+1)
+  await page.evaluate(()=>{window.__fixture.dispatchReady=false;window.finishDispatch()})
   await page.getByText(`请求记录（${fixture.report.attempts.length+1}）`,{exact:true}).click()
   await page.getByText('耗时 28.0 秒 · 正文 0.5 KB · 流数据 2.0 KB',{exact:false}).waitFor()
   await page.evaluate(()=>{
@@ -581,5 +607,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}

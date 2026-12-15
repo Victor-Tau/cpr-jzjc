@@ -11,6 +11,7 @@ pub struct Progress {
     state: RwLock<Snapshot>,
     cancelled: Mutex<BTreeSet<String>>,
     cancellation: Notify,
+    queue_change: Notify,
 }
 
 #[derive(Default)]
@@ -36,6 +37,7 @@ impl Progress {
             }),
             cancelled: Mutex::new(BTreeSet::new()),
             cancellation: Notify::new(),
+            queue_change: Notify::new(),
         }
     }
 
@@ -157,8 +159,17 @@ impl Progress {
         for id in ids {
             self.phase(&id, "cancelling", json!({}));
         }
-        self.cancellation.notify_one();
+        self.cancellation.notify_waiters();
+        self.wake_queue();
         Ok(())
+    }
+
+    pub fn wake_queue(&self) {
+        self.queue_change.notify_waiters();
+    }
+
+    pub async fn wait_for_queue_change(&self, delay: std::time::Duration) {
+        let _ = tokio::time::timeout(delay, self.queue_change.notified()).await;
     }
 
     pub fn is_cancelled(&self, id: &str) -> bool {

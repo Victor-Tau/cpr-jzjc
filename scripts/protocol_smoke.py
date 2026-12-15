@@ -122,11 +122,18 @@ class Host:
                 self.pending_callbacks[meta['id']]=meta['parent_id']
             return meta,json.loads(body[r:r+d]) if d else None,body[r+d:]
 
-    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
+    def start_call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
         i=self.sequence;self.sequence+=2
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
+        return i
+
+    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
+        i=self.start_call(method,params,payload,stage,timeout_ms)
+        return self.finish_call(i,method)
+
+    def finish_call(self,i,method):
         while True:
             meta,data,body=self.receive()
             if meta['type']=='callback':
@@ -155,7 +162,7 @@ class Host:
     def request(self,path,body=None,ok=True):
         path,_,query=path.partition('?');params=dict(parse_qsl(query));merged=None;previous=0
         while True:
-            data,payload=self.call('management.handle',{'method':'GET' if body is None else 'POST','path':path,'query':urlencode(params),'content_type':None if body is None else 'application/json','headers':[]},b'' if body is None else raw(body))
+            data,payload=self.call('management.handle',{'method':'GET' if body is None else 'POST','path':path,'query':urlencode(params),'content_type':None if body is None else 'application/json','headers':[]},b'' if body is None else raw(body),timeout_ms=self.call_budgets.get('management',30000))
             result=json.loads(payload)
             if ok:assert data['status']==200,result
             else:assert data['status']!=200,result
@@ -320,6 +327,57 @@ class Integration(unittest.TestCase):
         for key in saved:
             if key not in ['autoMoveGroup','targetGroupId']:self.assertEqual(loaded[key],saved[key])
         self.assertFalse(loaded['autoMoveGroup']);self.assertEqual(loaded['targetGroupId'],'')
+
+    def test_legacy_config_and_null_score_history_survive_restart(self):
+        cfg=self.config(reasoningEffort='low')
+        identity=self.submit()
+        self.host.tick(2)
+        self.host.close()
+        state=copy.deepcopy(self.host.state)
+        control=state[('control','main')]['value']
+        control['config']['detectionMode']='fingerprint'
+        history=state[('jobs',identity)]['value']
+        history['config']['detectionMode']='fingerprint'
+        expected=history['rounds'][0]['score']['prediction']
+        for status in ['completed','queued','running']:
+            record=copy.deepcopy(state[('jobs',identity)])
+            job=record['value']
+            job.update(id=status,status=status,bankHash=None,bankCommit=None)
+            job['config'].update(detectionMode='effort_injection',reasoningEffort='disabled')
+            job['rounds'][0]['score']=None
+            if status=='completed':
+                job.update(verdict='degraded',disableState='pending',groupState='pending')
+            else:
+                job.update(verdict='',finishedAt=None,rounds=[])
+            state[('jobs',status)]=record
+            control['jobIds'].append(status)
+        for _ in range(2):
+            self.host=Host(state=state);self.addCleanup(self.host.close)
+            b=self.host.request('api/bootstrap')
+            self.assertEqual(b['config'],cfg)
+            summary={j['id']:j for j in b['jobs']}
+            self.assertEqual(summary[identity]['prediction'],expected)
+            self.assertIsNone(summary['completed']['prediction'])
+            self.assertIsNone(summary['completed']['probability'])
+            self.assertEqual(summary['running']['status'],'interrupted')
+            self.assertEqual(summary['queued']['status'],'interrupted')
+            self.host.tick()
+            report=self.host.request('api/report?id=completed')
+            self.assertIsNone(report['rounds'][0]['score'])
+            self.assertEqual(report['verdict'],'degraded')
+            self.assertEqual((report['disableState'],report['groupState']),('cancelled','cancelled'))
+            self.assertFalse(self.host.executions)
+            self.assertFalse(self.host.updates)
+            self.host.close()
+            state=copy.deepcopy(self.host.state)
+
+    def test_legacy_config_import_keeps_strict_validation(self):
+        cfg=self.config()
+        for mode in ['fingerprint','effort_injection']:
+            old=dict(cfg,detectionMode=mode)
+            self.assertEqual(self.host.request('api/config/preview',{'config':old})['config'],cfg)
+        for invalid in [dict(cfg,detectionMode='other'),dict(cfg,reasoningEffort='disabled'),dict(old,extra=True)]:
+            self.host.request('api/config/preview',{'config':invalid},ok=False)
 
     def test_config_import_preview_validates_without_applying(self):
         before=self.host.request('api/bootstrap');old=copy.deepcopy(before['config'])
@@ -746,8 +804,164 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/report?id='+identity)['groupState'],'moved')
         self.assertEqual(self.host.move_calls,1);self.assertEqual(len(self.host.executions),1)
 
+    def test_dispatch_starts_without_maintenance_and_ignores_overlapping_dispatch(self):
+        self.arm_due_schedule(lowConfidencePercent=0,degradedPercent=100)
+        identity=self.submit()
+        progress=self.host.request('api/progress')
+        self.assertTrue(progress['dispatchReady'])
+        self.assertEqual(self.host.executions,[])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                self.assertFalse(self.host.request('api/progress')['dispatchReady'])
+                self.host.request('api/dispatch',{})
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.request('api/dispatch',{})
+        self.host.request('api/dispatch',{})
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/jobs')['nextDue'],1)
+        self.assertFalse(self.host.error_log_queries)
+        self.assertFalse(self.host.request('api/progress')['dispatchReady'])
+
+    def test_dispatch_retries_after_delay_in_same_call(self):
+        self.config(failureRetries=1,retryDelaySeconds=1,lowConfidencePercent=0,degradedPercent=100)
+        identity=self.submit()
+        original=self.host.callback
+        starts=[]
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                starts.append(time.monotonic())
+            if method=='host.model.stream_read' and len(starts)==1:
+                raise SimulatedFault('upstream temporarily unavailable status=503')
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.request('api/dispatch',{})
+        self.assertEqual(len(starts),2)
+        self.assertGreaterEqual(starts[1]-starts[0],0.99)
+        self.assertLess(starts[1]-starts[0],4)
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.host.tick()
+        self.assertEqual(len(starts),2)
+
+    def test_maintenance_continues_challenges_and_zero_delay_retest_fairly(self):
+        self.host.additional_accounts=[{'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]}]
+        self.config(challengesPerRound=3,maxConcurrency=1,lowConfidencePercent=100,
+                    degradedPercent=100,lowConfidenceRetries=1,retryDelaySeconds=0)
+        ids=['acct-test','acct-two']
+        self.host.request('api/submit',{'accountIds':ids,'requestId':'three'})
+        self.host.tick(budget_ms=self.host.call_budgets['maintenance'])
+        self.assertEqual([req['account_id'] for req,_ in self.host.executions],ids*6)
+        for job in self.host.request('api/jobs')['jobs']:
+            self.assertEqual((job['status'],job['roundCount']),('completed',2))
+        self.assertEqual(len(self.host.error_log_queries),1)
+
+    def test_dispatch_cancelled_by_host_does_not_replay_uncertain_request(self):
+        self.config(maxConcurrency=1,lowConfidencePercent=0,degradedPercent=100)
+        self.host.additional_accounts=[{'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]}]
+        ids=self.host.request('api/submit',{'accountIds':['acct-test','acct-two'],'requestId':'disconnect'})['submitted']
+        call=self.host.start_call('management.handle',{'method':'POST','path':'api/dispatch','query':'',
+            'content_type':'application/json','headers':[]},raw({}),timeout_ms=self.host.call_budgets['management'])
+        while True:
+            meta,data,body=self.host.receive()
+            self.assertEqual(meta['type'],'callback')
+            if meta['method']=='host.model.stream_read':
+                self.host.send({'type':'cancel','id':call})
+                break
+            result,out=self.host.callback(meta['method'],data,body)
+            self.host.send({'type':'result','id':meta['id']},result,out)
+        meta,_,_=self.host.receive()
+        self.assertEqual((meta['type'],meta['id']),('cancelled',call))
+        self.host.tick(budget_ms=self.host.call_budgets['maintenance'])
+        self.assertEqual([self.host.request('api/report?id='+i)['status'] for i in ids],['interrupted','completed'])
+        self.assertEqual([req['account_id'] for req,_ in self.host.executions],['acct-test','acct-two'])
+
+    def test_dispatch_refills_idle_slot_before_slow_peer_finishes(self):
+        ids=['acct-test','acct-two','acct-three']
+        self.host.additional_accounts=[{'id':i,'name':i,'provider':'openai','enabled':True,'status':'normal','groups':[]} for i in ids[1:]]
+        self.config(maxConcurrency=2,lowConfidencePercent=0,degradedPercent=100)
+        self.host.request('api/submit',{'accountIds':ids,'requestId':'refill'})
+        original=self.host.callback
+        delayed=False
+        def callback(method,p,body):
+            nonlocal delayed
+            if method=='host.model.execute_stream' and not delayed:
+                delayed=True
+                self.host.callback_response_delay=1.5
+            if method=='host.model.execute_stream' and p['account_id']=='acct-three':
+                self.assertTrue(self.host.timers[0].is_alive())
+                jobs=[j['value'] for (ns,_),j in self.host.state.items() if ns=='jobs']
+                self.assertEqual(sum(j['pendingProbe'] for j in jobs),2)
+                self.assertEqual(sum(j['status']=='completed' for j in jobs),1)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.request('api/dispatch',{})
+        self.assertEqual(len(self.host.executions),3)
+        self.assertTrue(all(j['status']=='completed' for j in self.host.request('api/jobs')['jobs']))
+
+    def test_retry_due_without_snapshot_change_allows_fresh_dispatch(self):
+        self.config(retryDelaySeconds=1,failureRetries=1,lowConfidencePercent=0,degradedPercent=100)
+        identity=self.submit()
+        self.host.fail_model=True
+        self.host.tick(budget_ms=30000)
+        waiting=self.host.request('api/progress')
+        self.assertFalse(waiting['dispatchReady'])
+        self.assertEqual(len(self.host.executions),1)
+        time.sleep(1.1)
+        ready=self.host.request('api/progress?since='+waiting['revision'])
+        self.assertFalse(ready['changed'])
+        self.assertTrue(ready['dispatchReady'])
+        self.host.fail_model=False
+        self.host.request('api/dispatch',{})
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.assertEqual(len(self.host.executions),2)
+
+    def test_maintenance_waits_for_accounts_lock_instead_of_skipping(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100)
+        identity=self.submit()
+        original=self.host.callback
+        overlapping=[]
+        def callback(method,p,body):
+            if not overlapping:
+                self.assertEqual(method,'host.http.dispatch')
+                overlapping.append(self.host.start_call('plugin.reconcile',stage='maintenance',timeout_ms=180000))
+                self.host.callback_response_delay=0.1
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.request('api/accounts')
+        self.host.finish_call(overlapping[0],'plugin.reconcile')
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_retry_sleep_releases_lock_and_cancel_wakes_maintenance(self):
+        self.config(failureRetries=1,retryDelaySeconds=10)
+        identity=self.submit()
+        self.host.fail_model=True
+        call=self.host.start_call('plugin.reconcile',stage='maintenance',timeout_ms=180000)
+        while True:
+            meta,data,body=self.host.receive()
+            self.assertEqual(meta['type'],'callback')
+            try:
+                result,out=self.host.callback(meta['method'],data,body)
+            except SimulatedFault as e:
+                self.host.send({'type':'error','id':meta['id'],'error':{'code':'rejected','message':str(e),'send_state':'not_sent'}})
+                continue
+            self.host.send({'type':'result','id':meta['id']},result,out)
+            if meta['method']=='host.state.put' and data['value'].get('nextAt',0)>0:
+                break
+        self.assertEqual(self.host.request('api/progress')['jobs'][0]['progress']['stage'],'waiting_retry')
+        started=time.monotonic()
+        self.host.request('api/accounts')
+        self.host.request('api/cancel',{'id':identity})
+        self.host.finish_call(call,'plugin.reconcile')
+        self.assertLess(time.monotonic()-started,3)
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'cancelled')
+
     def test_registration_and_queries(self):
         _,payload=self.host.call('management.register',stage='registration',timeout_ms=5000);registration=json.loads(payload);self.assertIn('api/report',[r['path'] for r in registration['routes']])
+        self.assertIn(('POST','api/dispatch'),[(r['method'],r['path']) for r in registration['routes']])
         self.assertEqual(self.host.request('api/accounts')['accounts'][0]['groups'][0]['id'],'group-test')
         self.assertIn('gpt-6.1-sol',self.host.request('api/models?keyId=key-test')['models'])
     def test_batch_delete_history_skips_active_and_keeps_legacy_id(self):
@@ -876,7 +1090,7 @@ class Integration(unittest.TestCase):
 
     def test_declared_budget_allows_parallel_responses_after_thirty_seconds(self):
         self.assertEqual(self.host.protocol_version,7)
-        self.assertEqual(self.host.call_budgets,{'maintenance':180000})
+        self.assertEqual(self.host.call_budgets,{'maintenance':180000,'management':170000})
         self.config(lowConfidencePercent=0,degradedPercent=100,maxConcurrency=4)
         ids=['acct-test',*[f'acct-long-{i}' for i in range(3)]]
         self.host.additional_accounts=[{'id':i,'name':i,'provider':'openai','enabled':True,'status':'normal','groups':[]} for i in ids[1:]]
@@ -982,7 +1196,7 @@ class Integration(unittest.TestCase):
         self.host.close();self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
         self.assertEqual(self.host.request('api/bootstrap')['config']['timeoutSeconds'],2**64-1)
     def test_custom_short_timeout_closes_stream(self):
-        self.config(timeoutSeconds=1);self.host.model_read_delay=2
+        self.config(timeoutSeconds=1,failureRetries=0);self.host.model_read_delay=2
         identity=self.submit();self.host.tick();report=self.host.request('api/report?id='+identity)
         self.assertIn('超时',report['attempts'][0]['error']);self.assertEqual(self.host.closes,1)
         self.assertEqual(self.host.disable_calls,0)

@@ -9,13 +9,17 @@ mod progress;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
-    client::{Empty, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply, methods},
+    client::{
+        Empty, HostClient, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply,
+        methods,
+    },
 };
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// Marks persisted state as authoritative when the host cancels a maintenance
@@ -53,6 +57,7 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/config"),
         ("POST", "api/config/preview"),
         ("POST", "api/submit"),
+        ("POST", "api/dispatch"),
         ("POST", "api/cancel"),
         ("POST", "api/delete"),
         ("POST", "api/retry-disable"),
@@ -166,8 +171,10 @@ async fn handle(
             Ok(json!({"revision":m.control.config_revision,"config":m.control.config}))
         }
         ("POST", "api/config/preview") => {
-            let cfg: domain::Config = serde_json::from_value(body["config"].clone())
-                .map_err(|_| host::fault("配置字段格式无效"))?;
+            let mut config = body["config"].clone();
+            domain::Config::strip_legacy_mode(&mut config);
+            let cfg: domain::Config =
+                serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
             cfg.validate(
                 &m.active_bank()
                     .models
@@ -256,6 +263,66 @@ async fn handle(
         _ => Err(host::fault("管理接口不存在")),
     }
 }
+/// All model calls stay inside the owning RPC. New submissions are durable
+/// before the UI requests dispatch. Overlapping callers share one queue.
+async fn run_queue(
+    manager: &Mutex<manager::Manager>,
+    host: &HostClient,
+    instance_id: &str,
+    maintenance: bool,
+) -> Result<(), PluginFault> {
+    let remaining = || {
+        host.remaining_budget()
+            .ok_or_else(|| host::fault("调用预算不可用"))
+    };
+    let window = remaining()?;
+    let mut first = true;
+    loop {
+        let mut m = if maintenance {
+            // Queue behind brief management calls instead of silently losing
+            // an entire maintenance interval. A fault asks CPR to retry.
+            let wait = remaining()?.saturating_sub(Duration::from_secs(6));
+            tokio::time::timeout(wait, manager.lock())
+                .await
+                .map_err(|_| host::fault("队列仍在处理其他请求，请稍后重试"))?
+        } else {
+            let Ok(m) = manager.try_lock() else {
+                return Ok(());
+            };
+            m
+        };
+        let budget = remaining()?;
+        if budget < Duration::from_secs(6) {
+            return Ok(());
+        }
+        let mut guard = ReloadOnCancel {
+            flag: m.reload_flag(),
+            armed: true,
+        };
+        m.instance_id = instance_id.to_owned();
+        let result = m.tick(host, budget, window, maintenance && first).await;
+        first = false;
+        guard.armed = false;
+        let delay = match result {
+            Ok(Some(delay)) => delay,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                m.loaded = false;
+                return Err(err);
+            }
+        };
+        // Cancellation, new submissions and other management operations
+        // must be able to take the lock throughout a retry countdown.
+        let progress = m.progress.clone();
+        drop(m);
+        if delay.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            progress.wait_for_queue_change(delay).await;
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = PluginSession::accept(
@@ -271,14 +338,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("插件握手身份不匹配".into());
     }
     // 默认模型请求需要完整的 120 秒，另留准备、并行结果保存和评分时间。
-    session.set_call_budgets(CallBudgets::from([(Stage::Maintenance, 180_000)]))?;
+    // CPR 的管理页面在 180 秒超时，给响应传输留出余量。
+    session.set_call_budgets(CallBudgets::from([
+        (Stage::Maintenance, 180_000),
+        (Stage::Management, 170_000),
+    ]))?;
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
-    let reload_signal = manager.reload_flag();
+    let management_reload = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
     let background = manager.clone();
     let shutdown = manager.clone();
-    let management_reload = reload_signal.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .management(registration(), move |call| {
             let manager = manager.clone();
@@ -293,18 +363,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|(_, v)| v.into_owned())
                         .unwrap_or_default()
                 };
-                let cached = if call.request.method == "GET" {
-                    match call.request.path.as_str() {
-                        "api/progress" => progress.read(Some(query("since").as_str()), true),
-                        "api/jobs" => progress.read(None, false),
-                        "api/report" => progress.report(&query("id")),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let cached =
+                    if call.request.method == "GET" {
+                        match call.request.path.as_str() {
+                            "api/progress" => progress
+                                .read(Some(query("since").as_str()), true)
+                                .map(|mut value| {
+                                    // Computed on every poll, even if only time changed.
+                                    value["dispatchReady"] =
+                                        json!(manager.try_lock().is_ok_and(|m| m.has_due_jobs()));
+                                    value
+                                }),
+                            "api/jobs" => progress.read(None, false),
+                            "api/report" => progress.report(&query("id")),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                 let result = if let Some(value) = cached {
                     Ok(value)
+                } else if method == "POST" && call.request.path == "api/dispatch" {
+                    run_queue(&manager, &call.host, &call.context.instance_id, false)
+                        .await
+                        .map(|()| json!({"ok":true}))
                 } else if call.request.method == "POST" && call.request.path == "api/cancel" {
                     match serde_json::from_slice::<Value>(&call.payload) {
                         Ok(body) => match cancel_source(&body).and_then(|source| {
@@ -352,25 +434,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?
         .on(methods::RECONCILE, move |call| {
             let manager = background.clone();
-            let reload_signal = reload_signal.clone();
             async move {
-                if let Ok(mut m) = manager.try_lock() {
-                    let mut guard = ReloadOnCancel {
-                        flag: reload_signal,
-                        armed: true,
-                    };
-                    let budget = call
-                        .host
-                        .remaining_budget()
-                        .ok_or_else(|| host::fault("维护预算不可用"))?;
-                    m.instance_id.clone_from(&call.context.instance_id);
-                    let result = m.tick(&call.host, budget).await;
-                    guard.armed = false;
-                    if let Err(e) = result {
-                        m.loaded = false;
-                        return Err(e);
-                    }
-                }
+                run_queue(&manager, &call.host, &call.context.instance_id, true).await?;
                 Ok(TypedReply::new(Empty {}))
             }
         })?

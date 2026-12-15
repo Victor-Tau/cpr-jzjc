@@ -138,11 +138,15 @@ function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.m
 async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
 function progressText(j: Job | Report) {
   const p=j.progress
+  if (j.status==='queued' && !p) return `${j.message} · 已排队 ${Math.max(0,Math.floor((clock.value-(j.createdAt ?? clock.value))/1000))} 秒`
   if (!p || !active(j as Job)) return j.message
-  const labels: Record<string,string>={preparing:'正在准备挑战',requesting:'正在发送请求',waiting_response:'等待模型响应',receiving:'正在接收回答',waiting_validation:'已保存回答，等待校验',validating:'正在校验样本',waiting_score:'已获得有效样本，等待评分',scoring:'正在分析结果',waiting_retry:'等待重试',waiting_retest:'等待复测',cancelling:'正在取消检测',waiting_request:'准备完成，等待发起请求'}
+  const labels: Record<string,string>={preparing:'正在准备挑战',requesting:'正在发送请求',waiting_response:'等待模型响应',receiving:'正在接收回答',waiting_validation:'已保存回答，等待校验',validating:'正在校验样本',waiting_score:'已获得有效样本，等待评分',scoring:'正在分析结果',waiting_retry:'等待重试',waiting_retest:'等待复测',cancelling:'正在取消检测',waiting_request:'本次调用剩余时间不足，等待下一次执行',next_challenge:j.message}
   const remaining=p.detail.nextAt ? Math.max(0,Math.ceil((p.detail.nextAt-clock.value)/1000)) : 0
   const attemptLimit='config' in j ? j.config.failureRetries+1 : j.attemptLimit ?? 5
-  if (p.stage==='waiting_retry' || p.stage==='waiting_retest') return `${j.message || labels[p.stage]}${j.roundAttempts ? `（本轮已尝试 ${j.roundAttempts}/${attemptLimit} 次）` : ''} · ${remaining>0 ? `${remaining} 秒后可执行` : '等待调度'}`
+  if (p.stage==='waiting_retry' || p.stage==='waiting_retest') {
+    const overdue=Math.max(0,Math.floor((clock.value-(p.detail.nextAt ?? clock.value))/1000))
+    return `${j.message || labels[p.stage]}${j.roundAttempts ? `（本轮已尝试 ${j.roundAttempts}/${attemptLimit} 次）` : ''} · ${remaining>0 ? `${remaining} 秒后可执行` : `已到执行时间，排队 ${overdue} 秒`}`
+  }
   const stale=Math.max(0,Math.floor((clock.value-(p.updatedAt || p.stageStartedAt))/1000))
   if (p.stage==='receiving' && stale>=8) return `进度已过期（${stale} 秒未更新），等待后台恢复`
   if (stale>=90) return `进度长时间未更新（${stale} 秒），等待后台恢复`
@@ -179,18 +183,18 @@ function retryWait(ms: number) {
 const reportTop = computed(() => {
   const s = report.value?.rounds.at(-1)?.score
   if (!s) return undefined
-  return { label: s.results.find(r => r.model === s.prediction)?.label || s.prediction, probability: s.probability }
+  return { model: s.prediction, label: s.results.find(r => r.model === s.prediction)?.label || s.prediction, probability: s.probability }
 })
 const thresholdShown = computed(() => { const p = report.value?.config?.degradedPercent ?? 0; return p > 0 && p < 100 })
 const reportDegraded = computed(() => new Set(report.value?.config?.degradedModels ?? []))
-const sortedResults = computed(() => [...(currentRound.value?.score.results ?? [])].sort((a, b) => (b.probability ?? b.score ?? 0) - (a.probability ?? a.score ?? 0)))
+const sortedResults = computed(() => [...(currentRound.value?.score?.results ?? [])].sort((a, b) => (b.probability ?? b.score ?? 0) - (a.probability ?? a.score ?? 0)))
 // Ranking-only rounds have no probability: scale the bar by ranking score relative to the top candidate.
 const barWidth = (r: { probability: number | null; score?: number }) => {
   if (r.probability != null) return r.probability * 100
   const scores = sortedResults.value.map(x => x.score ?? 0), max = Math.max(...scores), min = Math.min(...scores)
   return max > min ? ((r.score ?? 0) - min) / (max - min) * 100 : 0
 }
-const rankingOnly = computed(() => currentRound.value != null && currentRound.value.score.probability == null)
+const rankingOnly = computed(() => currentRound.value?.score != null && currentRound.value.score.probability == null)
 const TOP_MODELS = 8
 const shownResults = computed(() => showAllModels.value ? sortedResults.value : sortedResults.value.filter((r, i) => i < TOP_MODELS || reportDegraded.value.has(r.model)))
 const hiddenModels = computed(() => sortedResults.value.length - sortedResults.value.filter((r, i) => i < TOP_MODELS || reportDegraded.value.has(r.model)).length)
@@ -207,10 +211,27 @@ const snapshot = computed(() => {
 const confirmAccounts = computed(() => confirmIds.value.map(id => accounts.value.find(a => a.id === id)).map(a => a ? a.email || a.name : ''))
 const keyName = computed(() => keys.value.find(k => k.id === config.value?.keyId)?.name || config.value?.keyId || '—')
 
+// A separate POST owns the model streams. Never block submit, progress or
+// cancellation on it. CPR maintenance remains available without an open page.
+let dispatching=false, dispatchAfter=0
+async function dispatchQueue() {
+  if (disposed || dispatching || Date.now()<dispatchAfter) return
+  dispatching=true
+  try {
+    await api.dispatch()
+  } catch (e) {
+    dispatchAfter=Date.now()+10000
+    if (!disposed) error.value=`即时调度未完成，后台将检查队列。${(e as Error).message}`
+  } finally {
+    dispatching=false
+  }
+}
+
 async function refreshProgress() {
   const r=await api.progress(progressRevision)
   if (disposed) return
   progressRevision=r.revision; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
+  if (r.dispatchReady) void dispatchQueue()
   if (!r.changed || !r.jobs) return
   const previousActions=new Map(jobs.value.map(j=>[j.id,`${j.disableState}:${j.groupState}`]))
   jobs.value=r.jobs
@@ -247,7 +268,21 @@ async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
 async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
 function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
-async function submit() { await action(async () => { const signature=[...confirmIds.value].sort().join(','); let id=requestIds.get(signature); if(!id) { id=createRequestId();requestIds.set(signature,id) } await api.submit(confirmIds.value,id); requestIds.delete(signature); confirmOpen.value=false; selected.value=selected.value.filter(id => !confirmIds.value.includes(id)); await refreshJobs(); notice.value='检测已加入后台队列，离开页面后仍会继续。' }) }
+async function submit() {
+  await action(async () => {
+    const signature=[...confirmIds.value].sort().join(',')
+    let id=requestIds.get(signature)
+    if (!id) { id=createRequestId(); requestIds.set(signature,id) }
+    await api.submit(confirmIds.value,id)
+    requestIds.delete(signature)
+    dispatchAfter=0
+    void dispatchQueue()
+    confirmOpen.value=false
+    selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
+    await refreshJobs()
+    notice.value='检测任务已保存，已请求立即执行。'
+  })
+}
 async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }) }
 async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }) }
@@ -466,7 +501,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </dl>
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
-        <ul class="dlg-notes"><li>每轮只检测一次，失败时最多尝试五次；确认与低置信度复测会追加轮次。</li><li>任务在后台排队执行，离开页面后仍会继续。</li></ul>
+        <ul class="dlg-notes"><li>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ config?.failureRetries ?? 4 }} 次。</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
@@ -500,7 +535,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             </div>
             <div v-if="reportTop" class="rpt-metric">
               <span class="rpt-caption">最高候选</span>
-              <strong class="mono" :class="{ 'text-danger': reportDegraded.has(report.rounds.at(-1)!.score.prediction) }">{{ reportTop.label }}</strong>
+              <strong class="mono" :class="{ 'text-danger': reportDegraded.has(reportTop.model) }">{{ reportTop.label }}</strong>
             </div>
             <div v-if="reportTop" class="rpt-metric">
               <span class="rpt-caption">置信度</span>
@@ -530,11 +565,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 
         <section class="rpt-section">
           <div class="rpt-section-head">
-            <h3>{{ rankingOnly ? '模型排名' : '模型概率' }}</h3>
-            <span v-if="currentRound" class="rpt-families"><span v-for="f in currentRound.score.families" :key="f.family" class="pill tone-neutral">{{ f.display_name }} <b class="tabular">{{ percent(f.probability) }}</b></span></span>
+            <h3>{{ currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
+            <span v-if="currentRound?.score" class="rpt-families"><span v-for="f in currentRound.score.families" :key="f.family" class="pill tone-neutral">{{ f.display_name }} <b class="tabular">{{ percent(f.probability) }}</b></span></span>
             <ZSelect v-if="report.rounds.length" v-model="roundIndex" class="rpt-round" :options="report.rounds.map((r,i)=>({value:i,label:`第${r.number}轮 · ${verdict(r.verdict)} · ${date(r.finishedAt)}`}))" aria-label="报告轮次" />
           </div>
-          <template v-if="currentRound">
+          <template v-if="currentRound?.score">
             <div class="prob-list">
               <div v-for="(r,i) in shownResults" :key="r.model" class="prob-row" :class="{ top: i===0, degraded: reportDegraded.has(r.model) }">
                 <span class="prob-name"><span class="mono" :title="r.model">{{ r.label }}</span><span v-if="reportDegraded.has(r.model)" class="pill sm tone-danger">降智模型</span></span>
@@ -543,10 +578,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               </div>
             </div>
             <div class="prob-foot">
-              <span class="help">标红为配置的降智模型<template v-if="rankingOnly">；本轮少于 3 个有效回答，显示 lm-detector 排名分（{{ currentRound!.score.reason || '无校准置信度' }}）</template><template v-else-if="thresholdShown">，竖线为降智判定阈值 {{ report.config.degradedPercent }}%</template>。</span>
+              <span class="help">标红为配置的降智模型<template v-if="rankingOnly">；本轮少于 3 个有效回答，显示 lm-detector 排名分（{{ currentRound.score.reason || '无校准置信度' }}）</template><template v-else-if="thresholdShown">，竖线为降智判定阈值 {{ report.config.degradedPercent }}%</template>。</span>
               <button v-if="hiddenModels > 0" type="button" class="link-button" :aria-expanded="showAllModels" @click="showAllModels=!showAllModels">{{ showAllModels ? '收起' : `显示全部 ${sortedResults.length} 个模型` }}</button>
             </div>
           </template>
+          <div v-else-if="currentRound" class="rpt-empty">此轮没有模型指纹评分，请重新检测以获取当前结果。</div>
           <div v-else class="rpt-empty">尚无完整轮次结果。</div>
         </section>
 
@@ -566,7 +602,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
-                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
                   <div v-if="a.diagnostics?.failure" class="attempt-meta">
                     <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
                     <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>

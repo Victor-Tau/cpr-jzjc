@@ -202,6 +202,20 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// Only persisted state and imported backups may contain the retired selector.
+    pub fn strip_legacy_mode(value: &mut serde_json::Value) -> bool {
+        let Some(fields) = value.as_object_mut() else {
+            return false;
+        };
+        let retired = match fields.get("detectionMode").and_then(|v| v.as_str()) {
+            Some("fingerprint") => false,
+            Some("effort_injection") => true,
+            _ => return false,
+        };
+        fields.remove("detectionMode");
+        retired
+    }
+
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
@@ -487,7 +501,8 @@ pub struct Score {
 pub struct Round {
     pub number: u32,
     pub verdict: String,
-    pub score: Score,
+    // Archived non-fingerprint rounds have no ranking.
+    pub score: Option<Score>,
     pub finished_at: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -630,6 +645,33 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn from_stored(mut value: serde_json::Value, now: u64) -> serde_json::Result<Self> {
+        let retired = value
+            .get_mut("config")
+            .is_some_and(Config::strip_legacy_mode);
+        let mut job: Self = serde_json::from_value(value)?;
+        if retired || job.config.reasoning_effort == "disabled" {
+            if job.active() {
+                job.finish(
+                    "interrupted",
+                    "inconclusive",
+                    "旧版检测已停止，请重新进行模型指纹检测",
+                    now,
+                );
+            }
+            if job.actions_pending() {
+                for state in [&mut job.disable_state, &mut job.group_state] {
+                    if matches!(state.as_str(), "pending" | "attempting") {
+                        *state = "cancelled".into();
+                    }
+                }
+                job.action_message();
+                job.message.push_str("；旧版检测的待处理操作已取消");
+            }
+        }
+        Ok(job)
+    }
+
     pub fn can_disable(&self) -> bool {
         self.verdict == "degraded"
             || (self.status == "failed"
