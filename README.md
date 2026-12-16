@@ -48,7 +48,7 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.17** |
+| 插件版本 | **2.1.18** |
 | CPR 宿主 | **3.66.0-rc.N 和 3.66.0 正式版**，使用 3.66.0-rc.1 SDK 构建 |
 | 平台 | **Linux x86_64 / ARM64（aarch64），glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
@@ -72,6 +72,8 @@
 评分在插件进程内完成：参考库首次使用时解码约 30 ms，之后每轮评分为毫秒级，不再解压运行时、不再启动子进程。
 
 ### 更新现有实例
+
+[2.1.18](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.18) 新增日志触发检测前移组，默认关闭。参数页可按分区导航，手机上可直接查看检测结果和操作账户。详见[发行说明](docs/releases/v2.1.18.md)。
 
 [2.1.17](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.17) 支持提交后立即请求检测、连续采样和到期重试。详见[发行说明](docs/releases/v2.1.17.md)和[候选版调度验证](docs/verification-dispatch.md)。
 

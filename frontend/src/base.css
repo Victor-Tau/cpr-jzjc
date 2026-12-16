@@ -1,6 +1,37 @@
-/* Shared design primitives for every plugin page. Colours always come from
-   the host theme tokens so light/dark switching needs no page-specific CSS. */
-:root{font-family:var(--z-font-family,system-ui,sans-serif);color:var(--z-color-text,#0e1726);font-size:13px;line-height:1.5;background:transparent}
+/* Host colours provide the text and semantic states in both appearances. */
+:root {
+  --surface: var(--z-card-bg, #fff);
+  --canvas: #f2f2f7;
+  --surface-fill: color-mix(in srgb, var(--z-color-text, #111) 5%, var(--surface));
+  --separator: color-mix(in srgb, var(--z-color-text, #111) 11%, transparent);
+  --panel-shadow: 0 1px 3px #1524350a, 0 4px 16px #15243504;
+  --accent: #006bd6;
+  --system-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font: 14px/1.5 var(--system-font);
+  color: var(--z-color-text, #17171b);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --canvas: #101012;
+  --surface: var(--z-card-bg, #1c1c1e);
+  --surface-fill: color-mix(in srgb, white 7%, var(--surface));
+  --accent: #64afff;
+  --panel-shadow: 0 0 0 1px #ffffff0c;
+}
+body {
+  --z-font-family: var(--system-font);
+  --z-table-header-bg: var(--surface-fill);
+  --z-input-bg: var(--surface-fill);
+  --z-border-radius: 10px;
+  --z-border-radius-lg: 16px;
+}
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+[role=dialog] { border-radius: 20px; }
+@media (prefers-reduced-motion: reduce) {
+  .app *, [role=dialog] * { transition-duration: 0s !important; animation-duration: 0s !important; }
+}
 *{box-sizing:border-box}
 body{margin:0;min-width:0;background:transparent}
 h1,h2,h3,h4,p,dl,dd{margin:0}
@@ -11,20 +42,20 @@ button,input,textarea,select{font:inherit}
 .muted{color:var(--z-color-text-tertiary,#535b67)}
 
 /* Panel: one card per topic. */
-.panel{background:var(--z-card-bg,#fff);border:1px solid var(--z-color-border,#d8e0ea);border-radius:var(--z-border-radius-lg,12px);box-shadow:var(--z-card-shadow,none);padding:20px;min-width:0}
+.panel{background:var(--surface);border-radius:18px;box-shadow:var(--panel-shadow);padding:22px;min-width:0}
 .panel+.panel{margin-top:16px}
 .panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin-bottom:18px}
 .panel-head:last-child{margin-bottom:0}
 .panel-title{display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1 1 260px}
 .panel-icon{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:var(--z-border-radius,8px);background:var(--z-color-primary-container,#f0f4fe);color:var(--z-color-primary-on-container,#4261b5)}
-.panel-title h2,.panel-title h3{font-size:15px;font-weight:600;line-height:1.45;color:var(--z-color-text,#0e1726)}
-.panel-title p{margin-top:2px;font-size:12px;line-height:1.6;color:var(--z-color-text-secondary,#414b5a)}
+.panel-title h2,.panel-title h3{font-size:17px;font-weight:650;line-height:1.4;color:var(--z-color-text,#0e1726)}
+.panel-title p{margin-top:2px;font-size:13px;line-height:1.55;color:var(--z-color-text-secondary,#414b5a)}
 .panel-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* Form field: label, control, optional help text. */
 .field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:13px}
 .field-label{font-weight:500;color:var(--z-color-text,#0e1726)}
-.help{font-size:12px;line-height:1.6;color:var(--z-color-text-tertiary,#535b67)}
+.help{font-size:13px;line-height:1.55;color:var(--z-color-text-tertiary,#535b67)}
 
 /* Pill: compact status badge; add .dot for a leading status dot. */
 .pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:999px;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;background:var(--z-color-fill-tertiary,#f1f5f9);color:var(--z-color-text-secondary,#414b5a)}

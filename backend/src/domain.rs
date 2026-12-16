@@ -121,6 +121,8 @@ pub struct Config {
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
     pub trigger_groups: Vec<String>,
+    /// Empty keeps the original memberships for log-triggered probes.
+    pub trigger_pending_group_id: String,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -178,6 +180,7 @@ impl Default for Config {
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
             trigger_plans: vec![],
             trigger_groups: vec![],
+            trigger_pending_group_id: String::new(),
             trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
@@ -223,6 +226,14 @@ impl Config {
             || (self.auto_move_group && self.target_group_id.is_empty())
         {
             return Err("开启降智移组前请选择目标分组".into());
+        }
+        if self.trigger_pending_group_id.len() > 128
+            || self
+                .trigger_pending_group_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("待测试分组无效".into());
         }
         if self.normal_group_id.len() > 128
             || self
@@ -591,6 +602,8 @@ pub struct Job {
     pub group_state: String,
     #[serde(default)]
     pub group_error: Option<String>,
+    #[serde(default)]
+    pub trigger_group_verified: bool,
     /// Request-log entry that enqueued this job (source `error_code`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,

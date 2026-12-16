@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
-import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
@@ -18,6 +17,37 @@ const emit = defineEmits<{ save: [config: Config]; bank: [operation: 'check' | '
 
 const uid = useId()
 const id = (name: string) => `${uid}-${name}`
+
+const sections = [
+  { key: 'request', label: '检测请求', icon: SlidersHorizontal },
+  { key: 'rules', label: '判定与复测', icon: ShieldAlert },
+  { key: 'actions', label: '降智处理', icon: UserX },
+  { key: 'trigger', label: '日志触发', icon: BellRing },
+  { key: 'schedule', label: '定时检测', icon: CalendarClock },
+  { key: 'bank', label: '指纹库', icon: Fingerprint },
+  { key: 'backup', label: '配置备份', icon: DatabaseBackup },
+]
+const bottomUp = [...sections].reverse()
+const currentSection = ref('request')
+const savebar = ref<HTMLElement>()
+const sectionElement = (key: string) => document.getElementById(id(key))?.closest('section')
+function trackSection() {
+  const edge = (savebar.value?.offsetHeight ?? 0) + 36
+  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2
+  currentSection.value = atEnd ? 'backup' : bottomUp.find(item =>
+    (sectionElement(item.key)?.getBoundingClientRect().top ?? Infinity) <= edge
+  )?.key ?? 'request'
+}
+function showSection(key: string) {
+  const panel = sectionElement(key)
+  panel?.focus({ preventScroll: true })
+  panel?.scrollIntoView({ block: 'start' })
+}
+onMounted(() => {
+  trackSection()
+  window.addEventListener('scroll', trackSection, { passive: true })
+})
+onUnmounted(() => window.removeEventListener('scroll', trackSection))
 
 function normalizeFilters(config: Config) {
   config.triggerPlans ??= []
@@ -103,6 +133,7 @@ const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.n
 const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m })))
 const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(s => ({ value: s, label: s || '不传递' }))
 const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
+const pendingOptions = computed(() => [{ value: '', label: '不移组（默认）' }, ...groupChoices.value])
 const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
 const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
@@ -155,9 +186,9 @@ const bankMeta = computed(() => [
 ])
 
 function useDefaults() {
-  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30 })
+  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '' })
   codesText.value = 'server_is_overloaded'
-  rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟。保存后生效。'
+  rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟、检测前不移组。保存后生效。'
 }
 function exportConfig() {
   const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: props.config }
@@ -216,7 +247,7 @@ function save() {
 
 <template>
   <form class="settings" @submit.prevent="save">
-    <header class="savebar" :class="{ floating: dirty }">
+    <header ref="savebar" class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
         <p>手动与定时检测共用；保存后用于新任务，运行中的任务沿用原配置。</p>
@@ -227,8 +258,16 @@ function save() {
       </div>
     </header>
 
+    <nav class="section-nav" aria-label="参数分区">
+      <button v-for="item in sections" :key="item.key" type="button" :class="item.key"
+        :aria-current="currentSection === item.key ? 'location' : undefined"
+        @click="showSection(item.key)">
+        <span class="panel-icon"><component :is="item.icon" :size="15" aria-hidden="true" /></span>{{ item.label }}
+      </button>
+    </nav>
+    <div class="section-list">
     <!-- 1. Request -->
-    <section class="panel" :aria-labelledby="id('request')">
+    <section class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
       </div>
@@ -254,7 +293,7 @@ function save() {
     </section>
 
     <!-- 2. Verdict rules -->
-    <section class="panel" :aria-labelledby="id('rules')">
+    <section class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
@@ -306,20 +345,20 @@ function save() {
     </section>
 
     <!-- 3. Actions after confirmation -->
-    <section class="panel" :aria-labelledby="id('actions')">
+    <section class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>达到确认轮数后自动执行；两项可同时开启，分别执行。</p></div></div>
       </div>
       <div class="options">
         <div class="option" :class="{ on: cfg.autoDisable }">
           <div class="option-main">
-            <ZCheckbox v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
+            <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
             <span class="help option-help">账户停止接收调度，需由管理员在宿主中手动恢复。</span>
           </div>
         </div>
         <div class="option" :class="{ on: cfg.autoMoveGroup }">
           <div class="option-main">
-            <ZCheckbox v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
+            <ZSwitch v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
             <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
           </div>
         </div>
@@ -338,7 +377,7 @@ function save() {
     </section>
 
     <!-- 4. Request log trigger -->
-    <section class="panel" :aria-labelledby="id('trigger')">
+    <section class="panel trigger" tabindex="-1" :aria-labelledby="id('trigger')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中错误码时，只为符合筛选条件的账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
@@ -367,11 +406,17 @@ function save() {
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
         <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
       </div>
+      <div class="field pending-group">
+        <span class="field-label">检测前移入待测试分组</span>
+        <ZSelect v-model="cfg.triggerPendingGroupId" class="normal-select" :options="pendingOptions" placeholder="不移组（默认）" aria-label="检测前移入待测试分组" />
+        <span class="help">仅对通过上述筛选和冷却检查的日志触发任务生效。移组校验失败时停止本次检测，原因见检测历史。</span>
+      </div>
+      <div v-if="cfg.triggerPendingGroupId" class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。确认降智后按降智规则处理，其他结果保留在待测试组，可手动移回正常。</span></div>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>
 
     <!-- 5. Schedule -->
-    <section class="panel" :aria-labelledby="id('schedule')">
+    <section class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div><h3 :id="id('schedule')">自动定时检测</h3><p>按计划自动检测匹配范围内已启用的 OpenAI 账户。</p></div></div>
         <div class="panel-actions"><ZSwitch v-model="cfg.schedule.enabled" label="开启定时检测" /></div>
@@ -405,7 +450,7 @@ function save() {
     </section>
 
     <!-- 6. Fingerprint bank -->
-    <section class="panel" :aria-labelledby="id('bank')">
+    <section class="panel bank" tabindex="-1" :aria-labelledby="id('bank')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div><h3 :id="id('bank')">lm-detector 指纹库</h3><p>来源 <span class="mono source">https://lm.ikale.io/data/</span>（lm-detector 参考库与检测器）；下载经兼容性与离线评分校验后应用，进行中的检测继续使用原版本。</p></div></div>
         <div class="panel-actions"><ZButton :loading="busy" @click="emit('bank', 'check')"><template #icon><RefreshCw :size="14" /></template>检查更新</ZButton></div>
@@ -446,7 +491,7 @@ function save() {
     </section>
 
     <!-- 7. Backup -->
-    <section class="panel" :aria-labelledby="id('backup')">
+    <section class="panel backup" tabindex="-1" :aria-labelledby="id('backup')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><DatabaseBackup :size="17" /></span><div><h3 :id="id('backup')">配置备份</h3><p>导出已保存参数（不含 API 密钥或账号凭据），重装或迁移后导入；导入后需核对并保存才生效。</p></div></div>
         <div class="panel-actions">
@@ -465,23 +510,60 @@ function save() {
       </div>
       <span v-else-if="!fileNotice" class="help">参数保存在宿主中，更新同一插件实例会自动沿用。</span>
     </section>
+    </div>
   </form>
 </template>
 
 <style scoped>
-.settings { display: block; min-width: 0; }
+.settings {
+  display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: 16px 22px;
+  align-items: start; min-width: 0; max-width: 1400px; margin: auto;
+}
+.request { --icon-color: #087cf1; }
+.rules { --icon-color: #8656d8; }
+.actions { --icon-color: #e44b52; }
+.trigger { --icon-color: #eb8614; }
+.schedule { --icon-color: #199e72; }
+.bank { --icon-color: #5965cf; }
+.backup { --icon-color: #788594; }
+.panel-icon { background: var(--icon-color); color: white; border-radius: 9px; }
+.section-nav { position: sticky; top: 104px; display: grid; gap: 3px; max-height: calc(100dvh - 120px); overflow: auto; }
+.section-nav button {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: none;
+  background: transparent; border-radius: 11px; font-size: 14px; font-weight: 500;
+  color: inherit; cursor: pointer; white-space: nowrap;
+}
+.section-nav .panel-icon { width: 24px; height: 24px; border-radius: 7px; }
+.section-nav button:hover { background: var(--surface-fill); }
+.section-nav button[aria-current] { background: var(--surface); box-shadow: var(--panel-shadow); font-weight: 600; }
+.section-nav button:focus-visible { outline-offset: -2px; }
+.section-list { min-width: 0; }
+.section-list .panel { scroll-margin-top: 106px; }
+.section-list .panel:focus { outline: none; }
+.section-list .panel:focus-visible { outline: 2px solid var(--accent); }
+.pending-group { margin-top: 18px; border-top: 1px solid var(--separator); padding-top: 18px; }
+.pending-group .normal-select { max-width: 420px; }
+@media(max-width: 1050px) {
+  .settings { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .section-nav { position: static; display: flex; flex-wrap: wrap; max-height: none; overflow: visible; }
+  .section-nav button { padding: 8px; gap: 6px; font-size: 13px; }
+}
+@media(max-width: 600px) {
+  .section-nav { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); }
+  .section-nav button { flex-direction: column; padding: 7px 0; font-size: 12px; }
+  .section-list .panel { scroll-margin-top: 120px; }
+}
 
 /* Save bar: sits at the top and follows the scroll while there are unsaved edits. */
 .savebar {
-  position: relative; z-index: 20;
+  grid-column: 1/-1; position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
-  margin-bottom: 16px; padding: 12px 16px 12px 20px;
-  background: var(--z-card-bg, #fff);
-  border: 1px solid var(--z-color-border, #d8e0ea);
-  border-radius: var(--z-border-radius-lg, 12px);
-  box-shadow: var(--z-box-shadow-tertiary, none);
+  padding: 12px 16px 12px 20px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(20px) saturate(160%);
+  border-radius: 16px; box-shadow: var(--panel-shadow);
 }
-.savebar.floating { position: sticky; top: 0; box-shadow: var(--z-box-shadow, 0 8px 24px -12px rgba(0,0,0,.25)); }
+.savebar.floating { box-shadow: var(--z-box-shadow, 0 8px 24px -12px rgba(0,0,0,.25)); }
 .savebar-text { flex: 1 1 260px; min-width: 0; }
 .savebar h2 { font-size: 16px; font-weight: 600; line-height: 1.4; color: var(--z-color-text, #0e1726); }
 .savebar p { margin-top: 2px; font-size: 12px; line-height: 1.5; }
@@ -573,7 +655,8 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .option + .option { border-top: 1px solid var(--z-color-border, #d8e0ea); }
 .option.on { background: var(--z-color-fill-quaternary, #f6f8fb); }
 .option-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 280px; }
-.option-help { padding-left: 26px; }
+.option-main :deep(label) { flex-direction: row-reverse; justify-content: space-between; min-height: 32px; }
+.option-main :deep(label > span:last-child) { white-space: normal; line-height: 1.5; }
 .normal-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 12px; }
 .normal-group .field-label { white-space: nowrap; font-size: 13px; }
 .normal-group .normal-select { flex: 0 1 340px; min-width: 200px; }
@@ -627,7 +710,7 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 @media (min-width: 600px) {
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (min-width: 950px) {
+@media (min-width: 1200px) {
   .grid, .meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 599px) {

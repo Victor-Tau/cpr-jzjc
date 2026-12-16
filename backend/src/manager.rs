@@ -380,7 +380,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -424,7 +424,7 @@ impl Manager {
         {
             return Err(fault("所选Key不存在或已停用"));
         }
-        Self::validate_target_group(host, &config).await?;
+        Self::validate_target_group(host, &config, true).await?;
         if config.schedule.normalized() != self.control.config.schedule.normalized() {
             self.control.next_due = if config.schedule.enabled {
                 Some(next_due(&config.schedule, now()))
@@ -475,7 +475,7 @@ impl Manager {
         if cfg.key_id.is_empty() {
             return Err(fault("请先在参数配置页选择计量Key"));
         }
-        Self::validate_target_group(host, &cfg).await?;
+        Self::validate_target_group(host, &cfg, false).await?;
         let rows = host::accounts(host).await?;
         let mut selected = vec![];
         for id in &ids {
@@ -556,6 +556,7 @@ impl Manager {
                 disable_error: None,
                 group_state: "none".into(),
                 group_error: None,
+                trigger_group_verified: false,
                 trigger: None,
             };
             // A deterministic key makes replay after an interrupted submission idempotent.
@@ -853,11 +854,24 @@ impl Manager {
         }
         Ok(ident)
     }
-    async fn validate_target_group(host: &HostClient, config: &Config) -> Result<(), PluginFault> {
-        if config.target_group_id.is_empty() && config.normal_group_id.is_empty() {
+    async fn validate_target_group(
+        host: &HostClient,
+        config: &Config,
+        include_trigger: bool,
+    ) -> Result<(), PluginFault> {
+        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
+        if !check_pending && config.target_group_id.is_empty() && config.normal_group_id.is_empty()
+        {
             return Ok(());
         }
         let groups = host::groups(host).await?;
+        if check_pending
+            && !groups
+                .iter()
+                .any(|g| g.id == config.trigger_pending_group_id)
+        {
+            return Err(fault("待测试分组不存在，请重新选择"));
+        }
         if !config.target_group_id.is_empty()
             && !groups.iter().any(|g| g.id == config.target_group_id)
         {
@@ -893,11 +907,19 @@ impl Manager {
         {
             return Err(fault("该账户正在检测或处理中，请稍后再移组"));
         }
-        let target = vec![group.clone()];
         let a = host::runtime(host, account_id).await?;
         if a.account_id != account_id || a.provider_id != "openai" {
             return Err(fault("账户不存在或提供方不受支持"));
         }
+        Self::replace_group(host, account_id, group, label).await
+    }
+    async fn replace_group(
+        host: &HostClient,
+        account_id: &str,
+        group: &str,
+        label: &str,
+    ) -> Result<bool, PluginFault> {
+        let target = [group];
         if host::account_groups(host, account_id).await? == target {
             return Ok(false);
         }
@@ -1012,7 +1034,7 @@ impl Manager {
             if host::account_groups(host, &j.account_id).await? == target {
                 return Ok(());
             }
-            Self::validate_target_group(host, &j.config).await?;
+            Self::validate_target_group(host, &j.config, false).await?;
             Self::action_account(host, j).await?;
             // Replace memberships without changing enabled or other account settings.
             host::admin(
@@ -1051,6 +1073,51 @@ impl Manager {
             }
         }
         self.jobs[i].0.action_message();
+        self.save_job(host, i).await
+    }
+    async fn prepare_trigger_group(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+    ) -> Result<(), PluginFault> {
+        let deadline = self.deadline.unwrap() - Duration::from_millis(500);
+        let action = async {
+            let identity = self.check_identity(host, i).await?;
+            if self.jobs[i].0.identity.is_none() {
+                let j = &mut self.jobs[i].0;
+                j.identity = Some(identity);
+                j.message = "检测前正在移入待测试分组".into();
+                self.save_job(host, i).await?;
+            }
+            let j = &self.jobs[i].0;
+            Self::replace_group(
+                host,
+                &j.account_id,
+                &j.config.trigger_pending_group_id,
+                "待测试分组",
+            )
+            .await?;
+            self.check_identity(host, i).await
+        };
+        match tokio::time::timeout_at(deadline, action).await {
+            // A state write or membership change may have committed.
+            Err(_) => {
+                self.loaded = false;
+                return Err(fault("检测前移组超时，下次调度将重新核验"));
+            }
+            Ok(Err(e)) if !self.loaded => return Err(e),
+            Ok(Err(e)) => self.jobs[i].0.finish(
+                "failed",
+                "inconclusive",
+                format!("检测前移组失败，已停止检测：{}", e.message),
+                now(),
+            ),
+            Ok(Ok(_)) => {
+                let j = &mut self.jobs[i].0;
+                j.trigger_group_verified = true;
+                j.message = "已移入待测试分组，等待检测".into();
+            }
+        }
         self.save_job(host, i).await
     }
     pub fn has_due_jobs(&self) -> bool {
@@ -1165,6 +1232,16 @@ impl Manager {
             }
             if self.remaining() < std::time::Duration::from_secs(6) {
                 break;
+            }
+            // Isolate all eligible accounts before spending the callback on probes.
+            if let Some(i) = self.jobs.iter().position(|(j, _)| {
+                j.source == "error_code"
+                    && j.status == "queued"
+                    && !j.config.trigger_pending_group_id.is_empty()
+                    && !j.trigger_group_verified
+            }) {
+                self.prepare_trigger_group(host, i).await?;
+                continue;
             }
             if deferred {
                 break;

@@ -1340,6 +1340,45 @@ class Integration(unittest.TestCase):
                'clientStatusCode':None,'upstreamStatusCode':None,'providerErrorCode':'server_is_overloaded','requestKind':None,'subagentKind':None,
                'message':'OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503','metadata':{'source':source}}
         entry.update(fields);self.host.error_logs.append(entry);return entry
+    def test_request_log_moves_before_probe_and_then_applies_degraded_rule(self):
+        self.host.groups.append({'id':'pending','name':'待测试'})
+        self.confirmed_config(triggerPendingGroupId='pending',triggerGroups=['group-test'],
+                              autoMoveGroup=True,targetGroupId='group-degraded')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                self.assertEqual(self.host.memberships,['pending'])
+            return original(method,p,body)
+        self.host.callback=callback
+        self.error_log('overload')
+        self.host.tick(2)
+        job=self.host.request('api/jobs')['jobs'][0]
+        self.assertTrue(job['triggerGroupVerified'])
+        self.assertEqual(job['groupState'],'moved')
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-degraded']])
+        self.assertTrue(self.host.enabled)
+    def test_request_log_failed_group_verification_blocks_probe(self):
+        self.config(triggerErrorCodes=[503],triggerPendingGroupId='group-degraded')
+        self.host.ignore_move=True
+        self.error_log('failed-move',upstreamStatusCode=503)
+        self.host.tick(2)
+        job=self.host.request('api/jobs')['jobs'][0]
+        self.assertEqual(job['status'],'failed')
+        self.assertIn('检测前移组失败',job['message'])
+        self.assertFalse(job['triggerGroupVerified'])
+        self.assertEqual(self.host.executions,[])
+        self.assertEqual(self.host.move_calls,1)
+    def test_request_log_pending_group_validation_and_manual_scope(self):
+        b=self.host.request('api/bootstrap')
+        self.assertEqual(b['config']['triggerPendingGroupId'],'')
+        b['config']['triggerPendingGroupId']='missing'
+        bad=self.host.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
+        self.assertIn('待测试分组不存在',bad['error']['message'])
+        self.config(triggerPendingGroupId='group-degraded')
+        self.submit()
+        self.host.tick()
+        self.assertTrue(self.host.executions)
+        self.assertEqual(self.host.move_calls,0)
     def test_request_log_filters_by_plan_and_group_before_queueing(self):
         self.config(triggerErrorCodes=[503],triggerPlans=['plus','PRO'],triggerGroups=['group-test','__ungrouped__'])
         self.host.memberships=['group-degraded','group-test']
