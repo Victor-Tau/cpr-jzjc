@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, Fingerprint, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
+import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZCheckbox } from '@codex-proxy/ui/checkbox'
-import { ZTable, type TableColumn } from '@codex-proxy/ui/table'
+import { ZTable, type TableColumn, type TableSort } from '@codex-proxy/ui/table'
 import { ZPagination } from '@codex-proxy/ui/pagination'
 import { ZDialog } from '@codex-proxy/ui/dialog'
+import { planLabel, planStyle } from './plans'
 import Settings from './components/Settings.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
@@ -20,6 +21,7 @@ const tab = ref('accounts'), loading = ref(true), busy = ref(false), error = ref
 const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }]
 const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
+const settingsSection = ref('request')
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
 const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
@@ -50,7 +52,32 @@ const filtered = computed(() => accounts.value.filter(a => {
     && (!queueOnly.value || jobs.value.some(j => j.accountId === a.id && active(j)))
     && (!resultFilter.value || (a.supported ? resultCategory(j) : 'other') === resultFilter.value)
 }))
-const visible = computed(() => filtered.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
+const accountSort = ref<TableSort>()
+const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+const statusOrder = ['normal', 'rate_limited', 'quota_exhausted', 'quota_paused', 'error']
+function accountSortValue(a: Account, key: string) {
+  switch (key) {
+    case 'identity': return a.name || a.email || a.id
+    case 'plan': return planLabel(a.planType)
+    case 'groups': return a.groups.map(g => g.name).sort(collator.compare).join('、')
+    case 'status': return !a.enabled ? 6 : statusOrder.includes(a.status) ? statusOrder.indexOf(a.status) : 5
+    case 'time': return jobOf(a)?.finishedAt || jobOf(a)?.createdAt || 0
+    case 'result': {
+      const job = jobOf(a)
+      return !a.supported ? '暂不支持' : job ? verdict(shownVerdict(job)) : '尚未检测'
+    }
+    default: return ''
+  }
+}
+const sortedAccounts = computed(() => {
+  const sort = accountSort.value
+  if (!sort) return filtered.value
+  const direction = sort.direction === 'asc' ? 1 : -1
+  return filtered.value.map(row => ({ row, value: accountSortValue(row, sort.key) }))
+    .sort((a,b) => direction * collator.compare(String(a.value), String(b.value)))
+    .map(item => item.row)
+})
+const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
 const pageCandidates = computed(() => visible.value.filter(canDetect))
 const chosen = computed(() => accounts.value.filter(a => selected.value.includes(a.id) && canDetect(a)))
 const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selected.value.includes(a.id)))
@@ -122,13 +149,20 @@ const selectedHistory = computed(() => jobs.value.filter(j => historySelected.va
 const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => historySelected.value.includes(j.id)))
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
-watch([search,plan,state,group,resultFilter,queueOnly,pageSize], () => { page.value=1 })
+watch([search,plan,state,group,resultFilter,queueOnly,pageSize,accountSort], () => { page.value=1 })
 watch([historySearch,historyVerdict,historySize], () => { historyPage.value=1 })
 watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.length/pageSize.value))) })
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
-const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',kind:'identity',minWidth:250},{key:'plan',label:'订阅',kind:'custom',width:90},{key:'groups',label:'分组',kind:'custom',minWidth:140},{key:'status',label:'账户状态',kind:'custom',width:108},{key:'result',label:'检测结果',kind:'custom',minWidth:280},{key:'time',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:270}]
+const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:250},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:90},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:140},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:128},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:280},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:270}]
+const mobileSortOptions = [{value:'',label:'默认排序'}, ...columns.filter(c => c.sortable).flatMap(c => [
+  { value:c.key, label:c.label + '升序' }, { value:'-' + c.key, label:c.label + '降序' },
+])]
+const mobileSort = computed({
+  get: () => accountSort.value ? (accountSort.value.direction === 'desc' ? '-' : '') + accountSort.value.key : '',
+  set: (key: string) => { accountSort.value = key ? {key:key.replace(/^-/, ''), direction:key.startsWith('-') ? 'desc' : 'asc'} : undefined },
+})
 const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:132}]
 
 function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.from(new Set([...selected.value,id])) : selected.value.filter(x => x !== id) }
@@ -316,7 +350,6 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 <template>
   <main class="app">
     <header class="topbar">
-      <h1 class="app-title"><span class="app-mark"><Fingerprint :size="25" aria-hidden="true" /></span>账号降智检测</h1>
       <nav class="nav-tabs" aria-label="检测插件导航">
         <button v-for="t in tabs" :key="t.key" type="button" class="nav-tab" :class="{ active: tab===t.key }" :aria-current="tab===t.key ? 'page' : undefined" @click="tab=t.key"><component :is="t.icon" :size="16" aria-hidden="true" /><span>{{ t.label }}</span></button>
       </nav>
@@ -393,10 +426,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
-        <ZTable class="account-table" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
+        <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
+        <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
           <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
-          <template #plan="{row}"><span class="pill plan-pill">{{ row.planType || '未知' }}</span></template>
+          <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
           <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span></template>
           <template #result="{row}">
@@ -430,7 +464,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       </section>
     </template>
 
-    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
 
     <template v-if="tab==='history'">
       <section class="overview overview-history" aria-label="检测记录概览">
@@ -562,6 +596,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
           <dl class="rpt-kv">
             <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupName(report.config.normalGroupId) }}</dd></div>
             <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
             <div v-if="report.trigger.message"><dt>错误信息</dt><dd>{{ report.trigger.message }}</dd></div>
           </dl>

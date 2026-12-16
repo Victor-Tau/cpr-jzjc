@@ -123,6 +123,7 @@ pub struct Config {
     pub trigger_groups: Vec<String>,
     /// Empty keeps the original memberships for log-triggered probes.
     pub trigger_pending_group_id: String,
+    pub trigger_auto_restore: bool,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -181,6 +182,7 @@ impl Default for Config {
             trigger_plans: vec![],
             trigger_groups: vec![],
             trigger_pending_group_id: String::new(),
+            trigger_auto_restore: false,
             trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
@@ -234,6 +236,16 @@ impl Config {
                 .any(|c| c.is_whitespace() || c.is_control())
         {
             return Err("待测试分组无效".into());
+        }
+        if self.trigger_auto_restore
+            && (self.trigger_pending_group_id.is_empty()
+                || self.normal_group_id.is_empty()
+                || self.normal_group_id == self.trigger_pending_group_id
+                || self.normal_group_id == self.target_group_id)
+        {
+            return Err(
+                "自动移回需要选择待测试分组和正常分组，正常分组须与待测试、降智目标分组不同".into(),
+            );
         }
         if self.normal_group_id.len() > 128
             || self
@@ -703,7 +715,15 @@ impl Job {
             .iter()
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
+    pub fn should_restore_group(&self) -> bool {
+        self.source == "error_code"
+            && self.trigger_group_verified
+            && self.status == "completed"
+            && self.verdict == "no_match"
+            && self.config.trigger_auto_restore
+    }
     pub fn action_message(&mut self) {
+        let restore = self.should_restore_group();
         let mut parts = vec![if self.status == "failed" {
             format!(
                 "检测失败：{}",
@@ -712,6 +732,8 @@ impl Job {
                     .and_then(|a| a.error.as_deref())
                     .unwrap_or("请求被拒绝")
             )
+        } else if restore {
+            "未降智".to_string()
         } else {
             "已确认降智".to_string()
         }];
@@ -725,9 +747,21 @@ impl Job {
             ),
             (
                 &self.group_state,
-                "等待移入指定分组",
-                "已移入指定分组",
-                "移组失败",
+                if restore {
+                    "等待移回正常分组"
+                } else {
+                    "等待移入指定分组"
+                },
+                if restore {
+                    "已移回正常分组"
+                } else {
+                    "已移入指定分组"
+                },
+                if restore {
+                    "移回正常分组失败"
+                } else {
+                    "移组失败"
+                },
                 &self.group_error,
             ),
         ] {

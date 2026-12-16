@@ -1343,6 +1343,7 @@ class Integration(unittest.TestCase):
     def test_request_log_moves_before_probe_and_then_applies_degraded_rule(self):
         self.host.groups.append({'id':'pending','name':'待测试'})
         self.confirmed_config(triggerPendingGroupId='pending',triggerGroups=['group-test'],
+                              triggerAutoRestore=True,normalGroupId='group-test',
                               autoMoveGroup=True,targetGroupId='group-degraded')
         original=self.host.callback
         def callback(method,p,body):
@@ -1357,6 +1358,51 @@ class Integration(unittest.TestCase):
         self.assertEqual(job['groupState'],'moved')
         self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-degraded']])
         self.assertTrue(self.host.enabled)
+    def run_restore_check(self, on_probe=None, **options):
+        self.host.groups.append({'id':'pending','name':'待测试'})
+        cfg=dict(triggerPendingGroupId='pending',normalGroupId='group-test',triggerAutoRestore=True,
+                 requestModel='gpt-5.6-luna',degradedModels=['gpt-5.6-luna'])
+        self.config(**(cfg | options))
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.execute_stream' and on_probe:
+                on_probe()
+            return original(method,p,body)
+        self.host.callback=callback
+        self.error_log('restore')
+        self.host.tick(2)
+        return self.host.request('api/jobs')['jobs'][0]
+    def test_request_log_restore_normal(self):
+        job=self.run_restore_check()
+        self.assertEqual(job['verdict'],'no_match')
+        self.assertEqual(job['message'],'未降智；已移回正常分组')
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-test']])
+    def test_request_log_restore_inconclusive(self):
+        job=self.run_restore_check(lowConfidencePercent=100,degradedPercent=100,lowConfidenceRetries=0)
+        self.assertEqual(job['verdict'],'inconclusive')
+        self.assertEqual(self.host.memberships,['pending'])
+    def test_request_log_restore_off(self):
+        job=self.run_restore_check(triggerAutoRestore=False)
+        self.assertEqual(job['verdict'],'no_match')
+        self.assertEqual(self.host.memberships,['pending'])
+    def test_request_log_restore_external_change(self):
+        job=self.run_restore_check(lambda: setattr(self.host,'memberships',['group-degraded']))
+        self.assertEqual(job['groupState'],'failed')
+        self.assertEqual(self.host.memberships,['group-degraded'])
+    def test_request_log_restore_retry(self):
+        job=self.run_restore_check(lambda: setattr(self.host,'ignore_move',True))
+        self.assertEqual(job['groupState'],'failed')
+        self.assertEqual(self.host.memberships,['pending'])
+        self.host.ignore_move=False
+        self.host.request('api/retry-group',{'id':job['id']})
+        self.assertEqual(self.host.memberships,['group-test'])
+        self.assertEqual(len(self.host.executions),1)
+    def test_request_log_restore_validation(self):
+        b=self.host.request('api/bootstrap')
+        self.assertFalse(b['config']['triggerAutoRestore'])
+        b['config'].update(triggerPendingGroupId='group-test',normalGroupId='group-test',triggerAutoRestore=True)
+        bad=self.host.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
+        self.assertIn('自动移回',bad['error']['message'])
     def test_request_log_failed_group_verification_blocks_probe(self):
         self.config(triggerErrorCodes=[503],triggerPendingGroupId='group-degraded')
         self.host.ignore_move=True

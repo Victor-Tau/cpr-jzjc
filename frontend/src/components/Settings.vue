@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
@@ -27,27 +27,17 @@ const sections = [
   { key: 'bank', label: '指纹库', icon: Fingerprint },
   { key: 'backup', label: '配置备份', icon: DatabaseBackup },
 ]
-const bottomUp = [...sections].reverse()
-const currentSection = ref('request')
+const currentSection = defineModel<string>('section', { required: true })
 const savebar = ref<HTMLElement>()
-const sectionElement = (key: string) => document.getElementById(id(key))?.closest('section')
-function trackSection() {
-  const edge = (savebar.value?.offsetHeight ?? 0) + 36
-  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2
-  currentSection.value = atEnd ? 'backup' : bottomUp.find(item =>
-    (sectionElement(item.key)?.getBoundingClientRect().top ?? Infinity) <= edge
-  )?.key ?? 'request'
+const panel = ref<HTMLElement>()
+async function showSection(key: string) {
+  currentSection.value = key
+  await nextTick()
+  panel.value?.focus({ preventScroll: true })
+  if (panel.value && savebar.value && panel.value.getBoundingClientRect().top < savebar.value.getBoundingClientRect().bottom) {
+    panel.value.scrollIntoView({ block: 'start' })
+  }
 }
-function showSection(key: string) {
-  const panel = sectionElement(key)
-  panel?.focus({ preventScroll: true })
-  panel?.scrollIntoView({ block: 'start' })
-}
-onMounted(() => {
-  trackSection()
-  window.addEventListener('scroll', trackSection, { passive: true })
-})
-onUnmounted(() => window.removeEventListener('scroll', trackSection))
 
 function normalizeFilters(config: Config) {
   config.triggerPlans ??= []
@@ -167,6 +157,16 @@ const toggleModel = (model: string, checked: boolean) => {
   cfg.value.degradedModels = checked ? [...cfg.value.degradedModels, model] : cfg.value.degradedModels.filter(x => x !== model)
 }
 
+watch(() => cfg.value.triggerPendingGroupId, group => {
+  if (!group) cfg.value.triggerAutoRestore = false
+})
+const restoreError = computed(() => {
+  const c = cfg.value
+  if (!c.triggerAutoRestore) return ''
+  if (!c.normalGroupId) return '请选择未降智后移回的正常分组'
+  if ([c.triggerPendingGroupId, c.targetGroupId].includes(c.normalGroupId)) return '正常分组须与待测试、降智目标分组不同'
+  return ''
+})
 const invalidCodes = computed(() => splitCodes(codesText.value).filter(code => /^\d+$/.test(code)
   ? Number(code) < 100 || Number(code) > 599
   : !/^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$/.test(code)))
@@ -186,7 +186,7 @@ const bankMeta = computed(() => [
 ])
 
 function useDefaults() {
-  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '' })
+  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '', triggerAutoRestore: false })
   codesText.value = 'server_is_overloaded'
   rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟、检测前不移组。保存后生效。'
 }
@@ -236,9 +236,10 @@ async function fetchModels() {
   try { models.value = (await api.models(cfg.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
 }
 function save() {
-  if (invalidCodes.value.length) { emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
+  if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
+  if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
-  if (!mapping) { emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
+  if (!mapping) { showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
   emit('save', clone(cfg.value))
@@ -260,14 +261,15 @@ function save() {
 
     <nav class="section-nav" aria-label="参数分区">
       <button v-for="item in sections" :key="item.key" type="button" :class="item.key"
+        :aria-controls="id('panel')"
         :aria-current="currentSection === item.key ? 'location' : undefined"
         @click="showSection(item.key)">
         <span class="panel-icon"><component :is="item.icon" :size="15" aria-hidden="true" /></span>{{ item.label }}
       </button>
     </nav>
-    <div class="section-list">
+    <div :id="id('panel')" class="section-list">
     <!-- 1. Request -->
-    <section class="panel request" tabindex="-1" :aria-labelledby="id('request')">
+    <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
       </div>
@@ -293,7 +295,7 @@ function save() {
     </section>
 
     <!-- 2. Verdict rules -->
-    <section class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
+    <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
@@ -345,7 +347,7 @@ function save() {
     </section>
 
     <!-- 3. Actions after confirmation -->
-    <section class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
+    <section v-if="currentSection === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>达到确认轮数后自动执行；两项可同时开启，分别执行。</p></div></div>
       </div>
@@ -371,13 +373,13 @@ function save() {
       <div class="normal-group">
         <span class="field-label">正常分组</span>
         <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="normalOptions" placeholder="选择已有分组" aria-label="正常分组" />
-        <span class="help">账户检测页每行“检测”右侧的“移回正常”按钮会把账户移入此分组；不改变账户调度状态。</span>
+        <span class="help">手动“移回正常”和日志触发的自动移回共用此分组。移组不改变账户调度状态。</span>
       </div>
       <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
     </section>
 
     <!-- 4. Request log trigger -->
-    <section class="panel trigger" tabindex="-1" :aria-labelledby="id('trigger')">
+    <section v-if="currentSection === 'trigger'" ref="panel" class="panel trigger" tabindex="-1" :aria-labelledby="id('trigger')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中错误码时，只为符合筛选条件的账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
@@ -411,12 +413,24 @@ function save() {
         <ZSelect v-model="cfg.triggerPendingGroupId" class="normal-select" :options="pendingOptions" placeholder="不移组（默认）" aria-label="检测前移入待测试分组" />
         <span class="help">仅对通过上述筛选和冷却检查的日志触发任务生效。移组校验失败时停止本次检测，原因见检测历史。</span>
       </div>
-      <div v-if="cfg.triggerPendingGroupId" class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。确认降智后按降智规则处理，其他结果保留在待测试组，可手动移回正常。</span></div>
+      <template v-if="cfg.triggerPendingGroupId">
+        <div class="normal-group">
+          <ZSwitch v-model="cfg.triggerAutoRestore" label="未降智时自动移回正常分组" />
+          <span class="help">仅在本次日志检测明确判定为“未降智”时移回。证据不足、检测失败或取消时保留在待测试组。</span>
+        </div>
+        <div v-if="cfg.triggerAutoRestore" class="normal-group">
+          <span class="field-label">正常分组</span>
+          <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="groupChoices" placeholder="选择正常分组" aria-label="正常分组" />
+          <span class="help">与账户列表的“移回正常”共用。确认降智时按“降智处理”设置执行。</span>
+          <span v-if="restoreError" class="help text-danger">{{ restoreError }}</span>
+        </div>
+        <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。移回时只加入指定的正常分组。</span></div>
+      </template>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>
 
     <!-- 5. Schedule -->
-    <section class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
+    <section v-if="currentSection === 'schedule'" ref="panel" class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div><h3 :id="id('schedule')">自动定时检测</h3><p>按计划自动检测匹配范围内已启用的 OpenAI 账户。</p></div></div>
         <div class="panel-actions"><ZSwitch v-model="cfg.schedule.enabled" label="开启定时检测" /></div>
@@ -450,7 +464,7 @@ function save() {
     </section>
 
     <!-- 6. Fingerprint bank -->
-    <section class="panel bank" tabindex="-1" :aria-labelledby="id('bank')">
+    <section v-if="currentSection === 'bank'" ref="panel" class="panel bank" tabindex="-1" :aria-labelledby="id('bank')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div><h3 :id="id('bank')">lm-detector 指纹库</h3><p>来源 <span class="mono source">https://lm.ikale.io/data/</span>（lm-detector 参考库与检测器）；下载经兼容性与离线评分校验后应用，进行中的检测继续使用原版本。</p></div></div>
         <div class="panel-actions"><ZButton :loading="busy" @click="emit('bank', 'check')"><template #icon><RefreshCw :size="14" /></template>检查更新</ZButton></div>
@@ -491,7 +505,7 @@ function save() {
     </section>
 
     <!-- 7. Backup -->
-    <section class="panel backup" tabindex="-1" :aria-labelledby="id('backup')">
+    <section v-if="currentSection === 'backup'" ref="panel" class="panel backup" tabindex="-1" :aria-labelledby="id('backup')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><DatabaseBackup :size="17" /></span><div><h3 :id="id('backup')">配置备份</h3><p>导出已保存参数（不含 API 密钥或账号凭据），重装或迁移后导入；导入后需核对并保存才生效。</p></div></div>
         <div class="panel-actions">

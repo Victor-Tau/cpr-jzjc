@@ -1018,8 +1018,10 @@ impl Manager {
         i: usize,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), PluginFault> {
-        if self.jobs[i].0.verdict != "degraded" || !self.jobs[i].0.config.auto_move_group {
-            return Err(fault("只有已确认降智且开启移组的任务可执行移组"));
+        let job = &self.jobs[i].0;
+        let restore = job.should_restore_group();
+        if !restore && (job.verdict != "degraded" || !job.config.auto_move_group) {
+            return Err(fault("任务未满足已配置的移组条件"));
         }
         self.jobs[i].0.group_state = "attempting".into();
         self.jobs[i].0.group_error = None;
@@ -1027,15 +1029,45 @@ impl Manager {
         self.save_job(host, i).await?;
         let action = async {
             let j = &self.jobs[i].0;
-            let target = vec![j.config.target_group_id.clone()];
+            if restore {
+                // A retry must never release an account isolated by a newer check.
+                if self.jobs.iter().any(|(other, _)| {
+                    other.account_id == j.account_id
+                        && other.id != j.id
+                        && other.created_at >= j.created_at
+                }) {
+                    return Err(fault("账户已有更新的检测任务，请核对结果后手动移回"));
+                }
+                Self::action_account(host, j).await?;
+            }
+            let target = [if restore {
+                &j.config.normal_group_id
+            } else {
+                &j.config.target_group_id
+            }
+            .as_str()];
             // Re-detection of an account that already sits in the target group
             // is a no-op. Check membership first so a late callback does not
             // spend its remaining budget on redundant identity/update calls.
-            if host::account_groups(host, &j.account_id).await? == target {
+            let current = host::account_groups(host, &j.account_id).await?;
+            if current == target {
                 return Ok(());
             }
-            Self::validate_target_group(host, &j.config, false).await?;
-            Self::action_account(host, j).await?;
+            if restore {
+                if current != [j.config.trigger_pending_group_id.as_str()] {
+                    return Err(fault("账户分组已变化，已停止自动移回"));
+                }
+                if !host::groups(host)
+                    .await?
+                    .iter()
+                    .any(|g| g.id == j.config.normal_group_id)
+                {
+                    return Err(fault("正常分组不存在，请重新选择"));
+                }
+            } else {
+                Self::validate_target_group(host, &j.config, false).await?;
+                Self::action_account(host, j).await?;
+            }
             // Replace memberships without changing enabled or other account settings.
             host::admin(
                 host,
@@ -1733,7 +1765,13 @@ impl Manager {
                     j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
                 }
             }
-            "no_match" => j.finish("completed", "no_match", "未降智", now()),
+            "no_match" => {
+                j.finish("completed", "no_match", "未降智", now());
+                if j.should_restore_group() {
+                    j.group_state = "pending".into();
+                    j.action_message();
+                }
+            }
             _ => j.finish(
                 "completed",
                 "inconclusive",
