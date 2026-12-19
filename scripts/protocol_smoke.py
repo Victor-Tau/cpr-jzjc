@@ -1035,6 +1035,26 @@ class Integration(unittest.TestCase):
         self.assertEqual(json.loads(payload)['error']['code'],'pagination_changed')
         self.assertEqual(len(self.host.request('api/jobs')['jobs']),1200)
 
+    def test_accounts_dispatch_timeout_and_http_errors(self):
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                self.assertEqual(p['timeout_ms'],15000)
+                return {'status':status,'version':'HTTP/1.1','headers':[],
+                        'body':{'kind':'handle','handle':self.host.stream(payload)},
+                        'response':None,'session':False},b''
+            return original(method,p,body)
+        self.host.callback=callback
+        for status,payload,message in (
+            (408,b'','宿主管理接口超时（HTTP 408）'),
+            (504,b'<html>timeout</html>','宿主管理接口超时（HTTP 504）'),
+            (503,b'','宿主管理接口失败（HTTP 503）'),
+            (200,b'not json','宿主管理接口格式无效'),
+        ):
+            with self.subTest(status=status):
+                error=self.host.request('api/accounts',ok=False)['error']
+                self.assertEqual(error['message'],message)
+
     def test_large_account_page_stays_within_host_limit(self):
         self.host.additional_accounts=[{'id':f'large-account-{i:04d}','name':'长账户名称'*200,
             'provider':'openai','enabled':True,'status':'normal','planType':'plus','groups':[]}
