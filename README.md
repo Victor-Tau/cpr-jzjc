@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.67.0 RC / 正式版](https://img.shields.io/badge/CPR-3.67.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.67.0)
+[![CPR 3.68.0 RC / 正式版](https://img.shields.io/badge/CPR-3.68.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.68.0-rc.1)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目使用 [lm-detector](https://github.com/Ikaleio/lm-detector) 的数字指纹方法与参考库
 
@@ -48,9 +48,9 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.20** |
-| CPR 宿主 | **3.67.0-rc.N 和 3.67.0 正式版**，使用 3.67.0 SDK 构建 |
-| 平台 | **Linux x86_64 和 ARM64，glibc 2.36+** |
+| 插件版本 | **2.1.21** |
+| CPR 宿主 | **3.68.0-rc.N 和 3.68.0 正式版**，使用 3.68.0-rc.1 SDK 构建 |
+| 平台 | **Linux x86_64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
 
@@ -58,7 +58,7 @@
 
 ### 首次安装
 
-1. 从 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases/latest) 按宿主架构下载文件名以 `x86_64-unknown-linux-gnu.tar.gz` 或 `aarch64-unknown-linux-gnu.tar.gz` 结尾的安装包，可同时下载 `.sha256` 校验文件。
+1. 从 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases/latest) 下载文件名以 `x86_64-unknown-linux-gnu.tar.gz` 结尾的安装包，可同时下载 `.sha256` 校验文件。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
@@ -71,6 +71,8 @@
 评分在插件进程内完成：参考库首次使用时解码约 30 ms，之后每轮评分为毫秒级，不再解压运行时、不再启动子进程。
 
 ### 更新现有实例
+
+[2.1.21](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.21) 适配 CPR 3.68.0 正式版和 `3.68.0-rc.N`，仅提供 Linux x86_64 安装包。管理接口单次请求超时延长至 15 秒，超时提示会显示 HTTP 状态码。详见[发行说明](docs/releases/v2.1.21.md)。
 
 [2.1.20](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.20) 适配 CPR 3.67.0 正式版和 `3.67.0-rc.N`，提供 Linux x86_64 和 ARM64 安装包。详见[发行说明](docs/releases/v2.1.20.md)。
 
