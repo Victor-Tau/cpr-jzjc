@@ -131,10 +131,18 @@ pub async fn admin(
                 name: "content-type".into(),
                 value: b"application/json".to_vec(),
             }],
-            timeout_ms: Some(5000),
+            timeout_ms: Some(15_000),
             body,
         })
         .await?;
+    // CPR 超时可能只返回 408，先保留状态码，避免空响应被误报为格式错误
+    if !(200..300).contains(&r.status) {
+        let _ = r.body.close().await;
+        return Err(fault(match r.status {
+            408 | 504 => format!("宿主管理接口超时（HTTP {}）", r.status),
+            _ => format!("宿主管理接口失败（HTTP {}）", r.status),
+        }));
+    }
     let mut bytes = vec![];
     while let Some(frame) = r.body.read().await? {
         if let HttpFrame::Data(c) = frame {
@@ -146,7 +154,7 @@ pub async fn admin(
         }
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| fault("宿主管理接口格式无效"))?;
-    if !(200..300).contains(&r.status) || v["code"] != 200 {
+    if v["code"] != 200 {
         return Err(fault(format!("宿主管理接口失败（HTTP {}）", r.status)));
     }
     Ok(v["data"].clone())
