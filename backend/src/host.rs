@@ -1,4 +1,6 @@
-use crate::domain::{Account, Group, Identity, ProbeFailure, TriggerCode};
+use crate::domain::{
+    Account, AudioSignal, DetectionMethod, Group, Identity, ProbeFailure, TriggerCode,
+};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -514,8 +516,8 @@ pub struct ExecutionError {
 }
 
 pub struct ExecutionResult {
-    pub request_id: String,
-    pub text: String,
+    pub request_id: Option<String>,
+    pub text: Option<String>,
     pub diagnostics: crate::domain::ProbeDiagnostics,
 }
 
@@ -565,6 +567,68 @@ fn model_execute_request(account_id: &str, cfg: &crate::domain::Config) -> Model
     }
 }
 
+// The repository's deterministic 10 ms, 8 kHz mono sample.
+const AUDIO_PROBE_WAV: &str = "UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAAB0aImYkIaSjX2gcWh/cJyRY4N4jGRza45qZY1xkWFpk5tzlZqNe315f51pmXWEk4eenZZri2hxZJJ0n5hyeW+HimGGgImAnoZzhHVtbHWXmg==";
+
+// A generic invalid_value can refer to any parameter. Only match the model's
+// explicit modality rejection or the specific short-clip validation result.
+fn audio_error(code: Option<&str>, message: &str) -> Option<AudioSignal> {
+    let message = message.trim().trim_end_matches('.');
+    if code == Some("audio_too_short")
+        || message.eq_ignore_ascii_case("The audio input is too short")
+    {
+        Some(AudioSignal::TooShort)
+    } else if message.eq_ignore_ascii_case("Audio input is not supported by this model")
+        || code == Some("audio_input_not_supported")
+    {
+        Some(AudioSignal::Unsupported)
+    } else {
+        None
+    }
+}
+
+fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
+    if e.http_status
+        .is_some_and(|status| !matches!(status, 200 | 400 | 422))
+    {
+        return None;
+    }
+    let details = e.details.as_ref().unwrap_or(&Value::Null);
+    let provider = &details["provider"];
+    let code = provider["code"]
+        .as_str()
+        .or_else(|| details["code"].as_str());
+    if let Some(signal) = audio_error(code, &e.message) {
+        return Some(signal);
+    }
+    // CPR 3.68 keeps provider errors as JSON strings, or response bytes.
+    let body = &provider["response"]["body"];
+    let bytes = body.as_array().and_then(|items| {
+        items
+            .iter()
+            .map(|v| u8::try_from(v.as_u64()?).ok())
+            .collect::<Option<Vec<_>>>()
+    });
+    let parsed = bytes.and_then(|data| serde_json::from_slice(&data).ok());
+    for raw in [
+        &provider["raw_upstream_error"],
+        parsed.as_ref().unwrap_or(body),
+    ] {
+        let data = json_field(raw);
+        let error = data
+            .get("error")
+            .or_else(|| data.pointer("/response/error"))
+            .unwrap_or(&data);
+        if let Some(signal) = audio_error(
+            error["code"].as_str(),
+            error["message"].as_str().unwrap_or_default(),
+        ) {
+            return Some(signal);
+        }
+    }
+    None
+}
+
 pub async fn execute(
     host: &HostClient,
     job: &crate::domain::Job,
@@ -574,13 +638,27 @@ pub async fn execute(
     progress: std::sync::Arc<crate::progress::Progress>,
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
-    let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
-    if let Some(t) = cfg.temperature {
-        body["temperature"] = json!(t);
-    }
-    if !cfg.reasoning_effort.is_empty() {
-        body["reasoning"] = json!({"effort":cfg.reasoning_effort});
-    }
+    let body = if cfg.detection_method == DetectionMethod::Audio {
+        json!({
+            "model": cfg.request_model,
+            "input": [{"role":"user","content":[
+                {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{AUDIO_PROBE_WAV}")},
+                {"type":"input_text","text":prompt}
+            ]}],
+            "instructions": "Answer concisely.",
+            "stream": true,
+            "store": false
+        })
+    } else {
+        let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
+        if let Some(t) = cfg.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !cfg.reasoning_effort.is_empty() {
+            body["reasoning"] = json!({"effort":cfg.reasoning_effort});
+        }
+        body
+    };
     let mut stream = None;
     let mut request_id = None;
     let started = tokio::time::Instant::now();
@@ -695,6 +773,7 @@ pub async fn execute(
         response.terminal.unwrap_or("stream_ended")
     };
     let diagnostics = crate::domain::ProbeDiagnostics {
+        audio: None,
         kind: kind.into(),
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         received_bytes: response.received_bytes,
@@ -709,15 +788,42 @@ pub async fn execute(
         ),
         failure: None,
     };
+    if cfg.detection_method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
+        let signal = match &result {
+            Ok(Err(e)) => response.audio.or_else(|| audio_fault(e)),
+            Ok(Ok(()))
+                if kind == "completed"
+                    && response
+                        .text()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("AUDIO")) =>
+            {
+                Some(AudioSignal::Accepted)
+            }
+            _ => None,
+        };
+        if let Some(signal) = signal {
+            return Ok(ExecutionResult {
+                request_id,
+                text: None,
+                diagnostics: crate::domain::ProbeDiagnostics {
+                    audio: Some(signal),
+                    kind: "audio".into(),
+                    partial: false,
+                    ..diagnostics
+                },
+            });
+        }
+    }
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
-    if (response.terminal.is_some() || timed_out || matches!(&result, Ok(Ok(()))))
+    if cfg.detection_method == DetectionMethod::Fingerprint
+        && (response.terminal.is_some() || timed_out || matches!(&result, Ok(Ok(()))))
         && !progress.is_cancelled(&job.id)
         && let Some(text) = response.text()
     {
         return Ok(ExecutionResult {
-            request_id: request_id.unwrap_or_default(),
-            text,
+            request_id,
+            text: Some(text),
             diagnostics,
         });
     }
@@ -790,7 +896,11 @@ pub async fn execute(
                 .take(240)
                 .collect()
         } else if message == "模型回答为空或缺少有效正文" {
-            message
+            if cfg.detection_method == DetectionMethod::Audio {
+                "未收到明确的音频检测信号".into()
+            } else {
+                message
+            }
         } else {
             "模型请求失败或未完整结束，请检查宿主请求记录".into()
         },
@@ -807,6 +917,7 @@ pub async fn execute(
 /// Terminal snapshots replace deltas so retransmitted text is not counted twice.
 #[derive(Default)]
 struct StreamResponse {
+    audio: Option<AudioSignal>,
     received_bytes: usize,
     pending: Vec<u8>,
     delta: String,
@@ -905,6 +1016,10 @@ impl StreamResponse {
                     .or_else(|| value.pointer("/response/error"))
                     .unwrap_or(&value);
                 let code = failure_token(&error["code"]);
+                self.audio = audio_error(
+                    code.as_deref(),
+                    error["message"].as_str().unwrap_or_default(),
+                );
                 let retry_header = |name: &str| {
                     [&error["headers"][name], &value["headers"][name]]
                         .into_iter()
@@ -1059,6 +1174,35 @@ mod tests {
             vec![TriggerCode::Upstream("server_is_overloaded".into())]
         );
         assert!(parse_request_log(&json!({"accountId":"a"})).is_none());
+    }
+
+    #[test]
+    fn audio_fault_requires_specific_evidence() {
+        let mut error = fault("Invalid upstream request.");
+        error.http_status = Some(400);
+        error.details = Some(json!({"provider":{"code":"invalid_value"}}));
+        assert_eq!(audio_fault(&error), None);
+        let bytes = br#"{"error":{"code":"invalid_value","message":"Audio input is not supported by this model."}}"#;
+        error.details = Some(json!({"provider":{"response":{"body":bytes.as_slice()}}}));
+        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
+        error.http_status = Some(403);
+        assert_eq!(audio_fault(&error), None);
+        error.http_status = None;
+        error.details = Some(json!({"provider":{"code":"audio_too_short"}}));
+        assert_eq!(audio_fault(&error), Some(AudioSignal::TooShort));
+    }
+
+    #[test]
+    fn audio_errors_survive_fragmented_sse_without_exposing_content() {
+        let mut response = StreamResponse::default();
+        response
+            .sse(br#"data: {"type":"error","error":{"code":"invalid_value","message":"Audio "#)
+            .unwrap();
+        let error = response
+            .sse(b"input is not supported by this model.\"}}\n\n")
+            .unwrap_err();
+        assert_eq!(response.audio, Some(AudioSignal::Unsupported));
+        assert!(!error.message.contains("Audio input"));
     }
 
     #[test]

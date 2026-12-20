@@ -12,7 +12,7 @@ import { planLabel, planStyle } from './plans'
 import Settings from './components/Settings.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
-import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report, TriggerCode } from './types'
+import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, TriggerCode } from './types'
 
 type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
 type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
@@ -232,11 +232,22 @@ const rankingOnly = computed(() => currentRound.value?.score != null && currentR
 const TOP_MODELS = 8
 const shownResults = computed(() => showAllModels.value ? sortedResults.value : sortedResults.value.filter((r, i) => i < TOP_MODELS || reportDegraded.value.has(r.model)))
 const hiddenModels = computed(() => sortedResults.value.length - sortedResults.value.filter((r, i) => i < TOP_MODELS || reportDegraded.value.has(r.model)).length)
+const audioLabels: Record<AudioSignal, string> = {
+  unsupported: '模型明确拒绝音频输入，计入降智确认轮数。',
+  too_short: '上游返回 audio_too_short（音频太短），判为未降智。',
+  accepted: '上游完整回复 AUDIO，判为未降智。',
+}
+const audioReport = computed(() => report.value?.config.detectionMethod === 'audio')
 const snapshot = computed(() => {
   const r = report.value, c = r?.config
   if (!r || !c) return []
+  if (audioReport.value) return [
+    ['检查方法', '音频检测'], ['请求模型', c.requestModel], ['音频样本', 'demo.wav · 10 ms'],
+    ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
+    ['单次请求超时', `${c.timeoutSeconds} 秒`], ['请求被拒绝后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
+  ] as [string, string][]
   return [
-    ['请求模型', c.requestModel], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
+    ['请求模型', c.requestModel], ['检查方法', '指纹检测'], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
     ['失败后重试', `${c.failureRetries} 次`], ['请求被拒绝后', c.requestRejectedAction==='disable' ? '停止账户调度' : '保留调度，下次继续检测'],
     ['单次请求超时', `${c.timeoutSeconds} 秒`], ['降智判定阈值', `${c.degradedPercent}%`], ['低置信度阈值', `${c.lowConfidencePercent}%`], ['连续确认轮数', `${c.confirmationRounds} 轮`],
     ['低置信度复测', `${c.lowConfidenceRetries} 次`], ['每轮挑战数', `${c.challengesPerRound ?? 1} 个`], ['判定规则', c.degradeRule === 'target_mismatch' ? '与目标模型不匹配' : '出现降级模型'], ['降智模型', c.degradedModels?.join('、') || '—'], ['检测器版本', r.bankCommit?.slice(0,12) || '—'], ['lm-detector 提交', r.engineCommit?.slice(0,12) || '—'],
@@ -438,6 +449,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
+                <span v-if="jobOf(row)!.detectionMethod === 'audio'" class="src-pill">音频检测</span>
                 <span v-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
@@ -513,7 +525,8 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             </div>
           </template>
           <template #model="{row}">
-            <div v-if="row.prediction" class="cand" :class="{ 'is-degraded': degradedModels.has(row.prediction) }">
+            <span v-if="row.detectionMethod === 'audio'" class="src-pill">音频检测</span>
+            <div v-else-if="row.prediction" class="cand" :class="{ 'is-degraded': degradedModels.has(row.prediction) }">
               <span class="cand-name mono" :title="row.prediction">{{ row.prediction }}</span>
               <span class="cand-meter"><span class="meter" aria-hidden="true"><i :style="{ width: `${(row.probability ?? 0) * 100}%` }" /></span><b class="tabular">{{ row.probability == null ? '仅排名' : percent(row.probability) }}</b></span>
             </div>
@@ -536,12 +549,12 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div class="dlg-summary">
           <div class="dlg-count"><b class="tabular">{{ confirmIds.length }}</b><span>个账户</span></div>
           <dl class="dlg-facts">
-            <div><dt>请求模型</dt><dd class="mono">{{ config?.requestModel || '—' }}</dd></div>
+            <div><dt>请求模型</dt><dd class="mono">{{ config?.detectionMethod === 'audio' ? 'gpt-6.3-astra' : config?.requestModel || '—' }}</dd></div>
             <div><dt>计量 Key</dt><dd>{{ keyName }}</dd></div>
           </dl>
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
-        <ul class="dlg-notes"><li>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ config?.failureRetries ?? 4 }} 次。</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
+        <ul class="dlg-notes"><li v-if="config?.detectionMethod === 'audio'">音频检测每轮发送一次 10 ms WAV，失败后最多重试 {{ config.failureRetries }} 次。</li><li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ config?.failureRetries ?? 4 }} 次。</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
@@ -585,9 +598,10 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </div>
           <dl class="rpt-facts">
             <div><dt>请求模型</dt><dd class="mono" :title="report.config.requestModel">{{ report.config.requestModel }}</dd></div>
+            <div><dt>检查方法</dt><dd>{{ report.config.detectionMethod === 'audio' ? '音频检测' : '指纹检测' }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
-            <div><dt>指纹库</dt><dd class="mono" :title="report.bankHash">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
+            <div v-if="!audioReport"><dt>指纹库</dt><dd class="mono" :title="report.bankHash ?? undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
             <div><dt>{{ report.finishedAt ? '完成时间' : '创建时间' }}</dt><dd class="tabular" :title="date(report.finishedAt || report.createdAt)">{{ when(report.finishedAt || report.createdAt) }}</dd></div>
           </dl>
         </section>
@@ -607,7 +621,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 
         <section class="rpt-section">
           <div class="rpt-section-head">
-            <h3>{{ currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
+            <h3>{{ audioReport ? '音频检测依据' : currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
             <span v-if="currentRound?.score" class="rpt-families"><span v-for="f in currentRound.score.families" :key="f.family" class="pill tone-neutral">{{ f.display_name }} <b class="tabular">{{ percent(f.probability) }}</b></span></span>
             <ZSelect v-if="report.rounds.length" v-model="roundIndex" class="rpt-round" :options="report.rounds.map((r,i)=>({value:i,label:`第${r.number}轮 · ${verdict(r.verdict)} · ${date(r.finishedAt)}`}))" aria-label="报告轮次" />
           </div>
@@ -624,6 +638,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <button v-if="hiddenModels > 0" type="button" class="link-button" :aria-expanded="showAllModels" @click="showAllModels=!showAllModels">{{ showAllModels ? '收起' : `显示全部 ${sortedResults.length} 个模型` }}</button>
             </div>
           </template>
+          <div v-else-if="currentRound?.audio" class="rpt-empty">{{ audioLabels[currentRound.audio] }}</div>
           <div v-else-if="currentRound" class="rpt-empty">此轮没有模型指纹评分，请重新检测以获取当前结果。</div>
           <div v-else class="rpt-empty">尚无完整轮次结果。</div>
         </section>
@@ -644,7 +659,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
-                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (a.diagnostics?.audio ? audioLabels[a.diagnostics.audio] : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
                   <div v-if="a.diagnostics?.failure" class="attempt-meta">
                     <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
                     <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>

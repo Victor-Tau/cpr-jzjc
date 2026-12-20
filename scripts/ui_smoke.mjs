@@ -291,6 +291,22 @@ try {
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
+  const method=page.getByRole('group',{name:'检查方法'})
+  const audio=method.getByRole('button',{name:'音频检测'})
+  const fingerprint=method.getByRole('button',{name:'指纹检测'})
+  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
+  await audio.click()
+  assert.equal(await audio.getAttribute('aria-pressed'),'true')
+  assert.equal(await audio.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(196, 41, 52)')
+  assert.equal(await page.getByText('降智判定规则',{exact:true}).count(),0)
+  assert.equal(await page.getByText('低置信度额外复测次数',{exact:true}).count(),0)
+  await page.getByText('连续确认轮数',{exact:true}).waitFor()
+  await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
+  await selectSection('request')
+  await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
+  assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
+  await selectSection('rules')
+  await fingerprint.click()
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -432,6 +448,18 @@ try {
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
   await reportDialog.getByText('旧版检测记录',{exact:true}).waitFor()
   assert.doesNotMatch(await reportDialog.innerText(),/最高候选|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const r=window.__fixture.report
+    r.config={...window.__fixture.originalReport.config,detectionMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds[0].audio='too_short'
+    r.attempts=[{requestId:'req-audio',at:Date.now(),error:null,diagnostics:{audio:'too_short',kind:'audio',receivedBytes:161,elapsedMs:200}}]
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  await reportDialog.getByText('配置快照与版本',{exact:true}).click()
+  assert.match(await reportDialog.innerText(),/audio_too_short/)
+  assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
   await page.keyboard.press('Escape')
   await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})

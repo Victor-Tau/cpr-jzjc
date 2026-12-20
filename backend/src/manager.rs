@@ -380,7 +380,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"detectionMethod":j.config.detection_method,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -462,7 +462,11 @@ impl Manager {
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
         }
-        let cfg = self.control.config.clone();
+        let mut cfg = self.control.config.clone();
+        // Only the job snapshot uses Astra. Keep the saved fingerprint model intact.
+        if cfg.detection_method == DetectionMethod::Audio {
+            cfg.request_model = "gpt-6.3-astra".into();
+        }
         cfg.validate(
             &self
                 .active_bank()
@@ -1715,12 +1719,25 @@ impl Manager {
             }
         };
         let j = &mut self.jobs[i].0;
-        let score_unranked = score.results.is_empty();
         let verdict = j.classify(&score);
+        self.finish_round(host, i, verdict, Some(score), None).await
+    }
+
+    async fn finish_round(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+        verdict: &str,
+        score: Option<Score>,
+        audio: Option<AudioSignal>,
+    ) -> Result<(), PluginFault> {
+        let j = &mut self.jobs[i].0;
+        let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
         j.rounds.push(Round {
             number: j.rounds.len() as u32 + 1,
             verdict: verdict.into(),
-            score: Some(score),
+            score,
+            audio,
             finished_at: now(),
         });
         j.samples.clear();
@@ -1813,10 +1830,12 @@ impl Manager {
         }
         if self.jobs[i].0.status == "queued" {
             let ident = self.check_identity(host, i).await?;
-            let bank = self.active_bank();
             self.jobs[i].0.identity = Some(ident);
-            self.jobs[i].0.bank_hash = Some(bank.hash);
-            self.jobs[i].0.bank_commit = Some(bank.commit);
+            if self.jobs[i].0.config.detection_method == DetectionMethod::Fingerprint {
+                let bank = self.active_bank();
+                self.jobs[i].0.bank_hash = Some(bank.hash);
+                self.jobs[i].0.bank_commit = Some(bank.commit);
+            }
             self.jobs[i].0.status = "running".into();
             self.jobs[i].0.message = "准备第一轮挑战".into();
             self.save_job(host, i).await?;
@@ -1824,9 +1843,19 @@ impl Manager {
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            self.jobs[i].0.challenges =
-                crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
-            self.prepare_score(host, i).await?;
+            if self.jobs[i].0.config.detection_method == DetectionMethod::Audio {
+                self.jobs[i].0.challenges = vec![Challenge {
+                    id: format!("audio-probe-{}", uuid::Uuid::new_v4()),
+                    prompt:
+                        "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
+                            .into(),
+                    expected_count: 0,
+                }];
+            } else {
+                self.jobs[i].0.challenges =
+                    crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
+                self.prepare_score(host, i).await?;
+            }
             self.save_job(host, i).await?;
         }
         // 每一波都比较扣除收尾后的实际窗口，顺延不消耗采样尝试。
@@ -1873,8 +1902,8 @@ impl Manager {
         let challenge = &j.challenges[j.samples.len()];
         let (request_id, text, error, permanent, diagnostics) = match result {
             Ok(result) => (
-                Some(result.request_id),
-                Some(result.text),
+                result.request_id,
+                result.text,
                 None,
                 false,
                 result.diagnostics,
@@ -1914,6 +1943,7 @@ impl Manager {
             outcome.permanent = true;
             // 本地存储上限不属于请求拒绝，不能继续重试或触发账户停用。
             outcome.diagnostics.kind = "persistence_limit".into();
+            outcome.diagnostics.audio = None;
             outcome.diagnostics.failure = None;
         }
         self.progress.phase(&j.id, "waiting_validation", json!({}));
@@ -1951,7 +1981,10 @@ impl Manager {
         }
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
-        let (numbers, error) = if let Some(text) = &outcome.text {
+        let audio = outcome.diagnostics.audio;
+        let (numbers, error) = if j.config.detection_method == DetectionMethod::Audio {
+            (None, outcome.error)
+        } else if let Some(text) = &outcome.text {
             match crate::engine::sample(text, outcome.expected_count, outcome.diagnostics.partial) {
                 Ok(numbers) => (Some(numbers), None),
                 Err(error) => (
@@ -1977,6 +2010,13 @@ impl Manager {
             error: error.clone(),
             diagnostics: Some(outcome.diagnostics),
         });
+        if j.config.detection_method == DetectionMethod::Audio
+            && let Some(signal) = audio
+        {
+            let verdict = j.confirm_hit(signal == AudioSignal::Unsupported);
+            self.finish_round(host, i, verdict, None, audio).await?;
+            return Ok(false);
+        }
         let sampled;
         if let Some(numbers) = numbers {
             j.samples.push(Sample {

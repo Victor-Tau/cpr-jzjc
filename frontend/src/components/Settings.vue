@@ -6,7 +6,7 @@ import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
-  ArchiveRestore, BellRing, CalendarClock, Check, ChevronDown, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
+  ArchiveRestore, AudioLines, BellRing, CalendarClock, Check, ChevronDown, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { api, date, statusLabels } from '../api'
@@ -40,6 +40,7 @@ async function showSection(key: string) {
 }
 
 function normalizeFilters(config: Config) {
+  config.detectionMethod ??= 'fingerprint'
   config.triggerPlans ??= []
   config.triggerGroups ??= []
   const filter = config.schedule.filter
@@ -66,6 +67,7 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
+const audioMode = computed(() => cfg.value.detectionMethod === 'audio')
 const aliases = ref(aliasText(cfg.value))
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
 const models = ref<string[]>([])
@@ -118,6 +120,8 @@ const ruleNumbers: NumberField[] = [
   { key: 'retentionPerAccount', label: '每账号保留检测记录数', min: 1, max: 100, help: '每个账户只保留最近 N 条检测记录（1–100），超出的旧记录在提交检测、保存参数和后台维护时清理。' },
   { key: 'retryDelaySeconds', label: '复测与失败重试间隔（秒）', min: 0, max: 3600, help: '最短间隔为 0–3600 秒。设为 0 时，时间预算充足即可连续执行。' },
 ]
+const audioRuleNumbers = ruleNumbers.filter(f => !['lowConfidencePercent', 'degradedPercent', 'lowConfidenceRetries'].includes(f.key))
+const audioRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency'].includes(f.key))
 
 const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.name })))
 const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m })))
@@ -239,7 +243,7 @@ function save() {
   if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
-  if (!mapping) { showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
+  if (!mapping) { cfg.value.detectionMethod = 'fingerprint'; showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
   emit('save', clone(cfg.value))
@@ -275,18 +279,25 @@ function save() {
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
-        <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
-        <div class="field">
-          <span class="field-label">从模型目录选择</span>
-          <div class="inline-control"><ZSelect v-model="cfg.requestModel" :options="modelOptions" placeholder="先读取，或直接手动输入" aria-label="模型目录" /><ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取</ZButton></div>
+        <div v-if="audioMode" class="field">
+          <span class="field-label">请求模型</span>
+          <strong class="mono">gpt-6.3-astra</strong>
+          <span class="help">音频检测固定使用此模型。切回指纹检测可继续使用原模型和生成参数。</span>
         </div>
-        <div class="field">
-          <label class="field-label" :for="id('temperature')">temperature</label>
-          <input :id="id('temperature')" class="control" :value="cfg.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="cfg.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
-          <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
-        </div>
-        <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
-        <div v-for="f in requestNumbers" :key="f.key" class="field">
+        <template v-else>
+          <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
+          <div class="field">
+            <span class="field-label">从模型目录选择</span>
+            <div class="inline-control"><ZSelect v-model="cfg.requestModel" :options="modelOptions" placeholder="先读取，或直接手动输入" aria-label="模型目录" /><ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取</ZButton></div>
+          </div>
+          <div class="field">
+            <label class="field-label" :for="id('temperature')">temperature</label>
+            <input :id="id('temperature')" class="control" :value="cfg.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="cfg.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
+            <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
+          </div>
+          <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
+        </template>
+        <div v-for="f in (audioMode ? audioRequestNumbers : requestNumbers)" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
@@ -297,12 +308,25 @@ function save() {
     <!-- 2. Verdict rules -->
     <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>{{ audioMode ? '每轮发送一次短音频，连续命中指定轮数后确认降智。' : '按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。' }}</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
 
-      <div class="field rule-field">
+      <div class="field rule-field detection-method-field">
+        <span :id="id('method')" class="field-label">检查方法</span>
+        <div class="method-toggle" role="group" :aria-labelledby="id('method')">
+          <button type="button" :aria-pressed="!audioMode" @click="cfg.detectionMethod = 'fingerprint'"><Fingerprint :size="16" />指纹检测</button>
+          <button type="button" :aria-pressed="audioMode" @click="cfg.detectionMethod = 'audio'"><AudioLines :size="16" />音频检测</button>
+        </div>
+        <div v-if="audioMode" class="help">
+          <p>固定向 <b class="mono">gpt-6.3-astra</b> 发送 10 ms 的 demo.wav。请确认账户和计量 Key 有权使用该模型。</p>
+          <p>模型明确不支持音频时计入降智。返回「音频太短」或完整回复 AUDIO 时判为未降智。其他错误按失败重试。</p>
+        </div>
+        <span v-else class="help">发送数字挑战并使用当前指纹库分析模型输出。</span>
+      </div>
+
+      <div v-if="!audioMode" class="field rule-field">
         <span :id="id('rule')" class="field-label">降智判定规则</span>
         <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
         <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选出现在下方降级模型名单中即视为降智；请求模型本身在名单内时不判定。</span>
@@ -310,7 +334,7 @@ function save() {
           <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
       </div>
 
-      <div v-if="cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
+      <div v-if="!audioMode && cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
         <div class="models-head">
           <span :id="id('models')" class="field-label">降级模型名单</span>
           <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
@@ -328,7 +352,7 @@ function save() {
       </div>
 
       <div class="grid">
-        <div v-for="f in ruleNumbers" :key="f.key" class="field">
+        <div v-for="f in (audioMode ? audioRuleNumbers : ruleNumbers)" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
@@ -338,7 +362,7 @@ function save() {
           <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
           <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
-        <div class="field span-all">
+        <div v-if="!audioMode" class="field span-all">
           <label class="field-label" :for="id('aliases')">模型别名</label>
           <textarea :id="id('aliases')" v-model="aliases" class="control mono" rows="3" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
           <span :id="id('aliases-help')" class="help">每行一条：请求名称=指纹库模型ID，用于自定义请求模型名映射到指纹库模型。</span>
@@ -676,6 +700,20 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .normal-group .normal-select { flex: 0 1 340px; min-width: 200px; }
 .normal-group .help { flex-basis: 100%; }
 .rule-field { margin-bottom: 14px; }
+.detection-method-field { gap: 8px; margin-bottom: 20px; }
+.method-toggle {
+  display: inline-grid; grid-template-columns: 1fr 1fr; align-self: start; width: min(100%, 300px);
+  gap: 4px; padding: 3px; border: 1px solid #dc4046; border-radius: 10px;
+  color: var(--z-color-error-text, #b42328);
+}
+.method-toggle button {
+  display: flex; justify-content: center; align-items: center; gap: 7px;
+  min-height: 36px; padding: 0 6px; border: 0; border-radius: 7px;
+  background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
+}
+.method-toggle button:hover { background: color-mix(in srgb, #dc4046 10%, transparent); }
+.method-toggle button[aria-pressed="true"] { background: #c42934; color: white; }
+.method-toggle button:focus-visible { outline: 2px solid #dc4046; outline-offset: 3px; }
 
 /* Trigger status */
 .stats { display: grid; gap: 6px; padding: 10px 14px; border-radius: var(--z-border-radius, 8px); background: var(--z-color-fill-quaternary, #f6f8fb); font-size: 12px; }

@@ -1,6 +1,7 @@
 """Exercise the real plugin process against a deterministic mock RS host. No live accounts."""
 from __future__ import annotations
 import argparse
+import base64
 import copy
 import hashlib
 import json
@@ -662,6 +663,91 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['status'],'completed');self.assertIsNone(report['attempts'][0]['error'])
                     self.assertEqual(report['attempts'][0]['diagnostics']['kind'],'output_limit')
                     self.assertTrue(report['attempts'][0]['diagnostics']['partial'])
+
+    def test_audio_unsupported_requires_confirmation_and_preserves_fingerprint_settings(self):
+        self.config(detectionMethod='audio',confirmationRounds=2,requestModel='my-fingerprint',
+                    challengesPerRound=3,temperature=0.7,autoMoveGroup=True,targetGroupId='group-degraded',
+                    requestRejectedAction='disable')
+        identity=self.submit()
+        self.config(detectionMethod='fingerprint')
+        original=self.host.callback
+        rejection={'error':{'message':'Audio input is not supported by this model.',
+                            'code':'invalid_value','param':'input','type':'invalid_request_error'}}
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                if len(self.host.executions)==1:
+                    raise SimulatedFault('Invalid upstream request.',http_status=400,details={
+                        'kind':'invalid_request','provider':{'code':'invalid_value',
+                        'raw_upstream_error':json.dumps(rejection),'request_id':'secret-do-not-display'}})
+                return model_events({'type':'response.failed','response':rejection},wire_kind='web_socket',end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        first=self.host.request('api/report?id='+identity)
+        self.assertEqual(first['verdict'],'suspected')
+        self.assertEqual(self.host.move_calls+self.host.disable_calls,0)
+        self.host.tick(2)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['verdict'],'degraded')
+        self.assertEqual([r['audio'] for r in report['rounds']],['unsupported','unsupported'])
+        self.assertTrue(all(a['error'] is None for a in report['attempts']))
+        self.assertEqual(self.host.move_calls,1)
+        self.assertEqual(self.host.disable_calls,0)
+        self.assertNotIn('secret-do-not-display',json.dumps(report))
+        self.assertEqual(len(self.host.executions),2)
+        self.assertIsNone(report['bankHash'])
+        self.assertEqual(report['config']['requestModel'],'gpt-6.3-astra')
+        self.assertEqual(self.host.request('api/bootstrap')['config']['requestModel'],'my-fingerprint')
+        for params,body in self.host.executions:
+            self.assertEqual(params['model'],'gpt-6.3-astra')
+            self.assertEqual(params['account_id'],'acct-test')
+            self.assertFalse({'reasoning','temperature','max_output_tokens'} & body.keys())
+            part=body['input'][0]['content'][0]
+            self.assertEqual(part['type'],'input_audio')
+            prefix='data:audio/wav;base64,'
+            self.assertTrue(part['audio_url'].startswith(prefix))
+            wav=base64.b64decode(part['audio_url'][len(prefix):],validate=True)
+            # SHA-256 of the original 124-byte demo.wav.
+            self.assertEqual(hashlib.sha256(wav).hexdigest(),'6b2e33a9dfbdd7519a7e02e5604da59d227bb8749e55f3a9928f0aa28b3d30af')
+
+    def test_audio_short_success_and_unrelated_errors(self):
+        self.config(detectionMethod='audio',failureRetries=1,autoDisable=True,autoMoveGroup=True,
+                    targetGroupId='group-degraded',requestRejectedAction='disable')
+        original=self.host.callback
+        for case,signal in [('short','too_short'),('accepted','accepted'),('timeout',None),
+                            ('partial',None),('invalid',None),('denied',None)]:
+            with self.subTest(case=case):
+                def callback(method,p,body):
+                    if method!='host.model.stream_read':return original(method,p,body)
+                    if case=='short':
+                        return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+                    if case=='accepted':
+                        return model_events({'type':'response.completed','response':{'output':[
+                            {'content':[{'type':'output_text','text':'AUDIO'}]}]}},end=True)
+                    if case=='partial':
+                        return model_events({'type':'response.output_text.delta','delta':'AUDIO'},end=True)
+                    if case=='invalid':
+                        return model_events({'type':'error','error':{'code':'invalid_value',
+                            'message':'Unsupported audio format. File too short.'}},end=True)
+                    if case=='denied':
+                        raise SimulatedFault('Model unavailable',http_status=400,details={'provider':{'code':'model_not_found'}})
+                    raise SimulatedFault('timeout')
+                self.host.callback=callback
+                if not signal:self.config(requestRejectedAction='continue')
+                identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':case})['submitted'][0]
+                self.host.tick(2)
+                report=self.host.request('api/report?id='+identity)
+                self.assertEqual(self.host.disable_calls+self.host.move_calls,0)
+                if signal:
+                    self.assertEqual(report['verdict'],'no_match')
+                    self.assertEqual(report['rounds'][0]['audio'],signal)
+                    self.assertIsNone(report['rounds'][0]['score'])
+                    self.assertEqual(len(report['attempts']),1)
+                    self.assertIsNone(report['attempts'][0]['error'])
+                else:
+                    self.assertEqual(report['status'],'failed')
+                    self.assertEqual(report['rounds'],[])
+                    self.assertEqual(len(report['attempts']),2)
 
     def test_overload_details_reach_jobs_and_reports(self):
         self.config(failureRetries=0)
