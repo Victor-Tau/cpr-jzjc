@@ -18,6 +18,7 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
   await page.addInitScript(f=>{
     f.revision=1
+    if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     window.__calls=[];window.__fixture=f
     // RS plugin pages may run outside a secure context where randomUUID is absent.
     try { Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable:true, value:undefined }) } catch {}
@@ -40,6 +41,12 @@ try {
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
+      else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
+        const {accountIds,targetGroupId}=JSON.parse(input.body)
+        if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
+        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=[b.groups.find(g=>g.id===targetGroupId)]
+        result={movedIds:accountIds}
+      }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
@@ -712,6 +719,50 @@ try {
   await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'))})
   await page.waitForFunction(count=>window.__calls.filter(c=>c.path==='api/progress').length>count,paused,{timeout:1500})
   const paths=await page.evaluate(()=>window.__calls.map(c=>c.path))
+  // Batch moves use the selection across pages, including disabled accounts.
+  await page.goto('http://plugin.test/?batch')
+  const batchButton=name=>page.getByRole('button',{name,exact:true})
+  const batchDialog=page.getByRole('dialog',{name:'确认批量移组'})
+  const selectAccount=i=>page.getByLabel(`选择 account-${i}@example.com`,{exact:true}).locator('..').click()
+  const moveCalls=()=>page.evaluate(()=>window.__calls.filter(c=>c.path.startsWith('api/move-')).map(c=>[c.path,JSON.parse(c.body)]))
+  await page.getByLabel('每页条数',{exact:true}).click()
+  await page.getByRole('option',{name:'10 条/页',exact:true}).click()
+  await selectAccount(0)
+  assert.equal(await batchButton('全部移回正常').count(),0)
+  await batchButton('下一页').click()
+  await selectAccount(12)
+  await batchButton('检测所选（1）').waitFor()
+  assert.deepEqual((await page.locator('.list-actions button').allTextContents()).slice(0,3).map(s=>s.trim()),['全部移回正常','全部移入降智','刷新账户'])
+  await page.screenshot({path:resolve(shots,'batch-move.png'),animations:'disabled'})
+  await batchButton('全部移回正常').click()
+  await batchDialog.getByText('测试组',{exact:true}).waitFor()
+  assert.match(await batchDialog.innerText(),/account-0@example.com/)
+  await batchDialog.getByRole('button',{name:'取消',exact:true}).click()
+  assert.deepEqual(await moveCalls(),[])
+  await page.setViewportSize({width:375,height:812})
+  await checkMobileWidth()
+  await batchButton('全部移入降智').click()
+  await batchDialog.getByText('降智隔离组',{exact:true}).waitFor()
+  await batchButton('确认移组').click()
+  await page.getByText('已将 2 个账户移入「降智隔离组」。',{exact:true}).waitFor()
+  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupId:'group-degraded'}]])
+  assert.equal(await batchButton('全部移入降智').count(),0)
+  await page.setViewportSize({width:1440,height:1050})
+  await selectAccount(12)
+  await selectAccount(13)
+  await batchButton('全部移入降智').click()
+  await batchDialog.getByText(/另有 1 个账户/).waitFor()
+  await batchDialog.getByRole('button',{name:'取消',exact:true}).click()
+  await page.evaluate(()=>{window.__fixture.failMove=true})
+  await batchButton('全部移回正常').click()
+  await batchButton('确认移组').click()
+  await page.getByRole('alert').filter({hasText:'模拟移组失败'}).waitFor()
+  await page.evaluate(()=>{window.__fixture.failMove=false})
+  await batchButton('全部移回正常').click()
+  await batchButton('确认移组').click()
+  await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
+  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupId:'group-test'}])
+  assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')

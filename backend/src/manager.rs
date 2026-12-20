@@ -888,13 +888,7 @@ impl Manager {
         }
         Ok(())
     }
-    /// Replaces account group memberships without changing scheduling.
-    pub async fn move_account_group(
-        &mut self,
-        host: &HostClient,
-        account_id: &str,
-        to_degraded: bool,
-    ) -> Result<bool, PluginFault> {
+    fn manual_group(&self, to_degraded: bool) -> Result<(&str, &'static str), PluginFault> {
         let config = &self.control.config;
         let (group, label) = if to_degraded {
             (&config.target_group_id, "降智目标分组")
@@ -904,6 +898,61 @@ impl Manager {
         if group.is_empty() {
             return Err(fault(format!("请先在参数配置中选择{label}")));
         }
+        Ok((group, label))
+    }
+
+    /// Keep one CPR transaction per batch. Never accept a client-supplied
+    /// destination if another administrator has changed the saved group.
+    pub async fn move_accounts(
+        &self,
+        host: &HostClient,
+        ids: &[String],
+        to_degraded: bool,
+        expected_group: &str,
+    ) -> Result<Vec<String>, PluginFault> {
+        let (group, label) = self.manual_group(to_degraded)?;
+        if group != expected_group {
+            return Err(fault("目标分组已改变，请刷新页面后重新确认"));
+        }
+        let selected: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        if !(1..=1000).contains(&ids.len())
+            || selected.len() != ids.len()
+            || ids.iter().any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(fault("每批须提供 1 至 1000 个不重复的有效账户 ID"));
+        }
+        let processing: BTreeSet<_> = self
+            .jobs
+            .iter()
+            .filter(|(j, _)| j.active() || j.actions_pending())
+            .map(|(j, _)| j.account_id.as_str())
+            .collect();
+        let eligible: Vec<_> = host::accounts(host)
+            .await?
+            .into_iter()
+            .filter(|a| {
+                selected.contains(a.id.as_str())
+                    && a.supported
+                    && !processing.contains(a.id.as_str())
+                    && !(a.groups.len() == 1 && a.groups[0].id == group)
+            })
+            .map(|a| a.id)
+            .collect();
+        if eligible.is_empty() {
+            return Ok(eligible);
+        }
+        Self::write_groups(host, &eligible, group, label).await?;
+        Ok(eligible)
+    }
+
+    /// Replaces account group memberships without changing scheduling.
+    pub async fn move_account_group(
+        &self,
+        host: &HostClient,
+        account_id: &str,
+        to_degraded: bool,
+    ) -> Result<bool, PluginFault> {
+        let (group, label) = self.manual_group(to_degraded)?;
         if self
             .jobs
             .iter()
@@ -927,6 +976,18 @@ impl Manager {
         if host::account_groups(host, account_id).await? == target {
             return Ok(false);
         }
+        Self::write_groups(host, &[account_id.to_owned()], group, label).await?;
+        if host::account_groups(host, account_id).await? != target {
+            return Err(fault(format!("移入{label}后校验未通过")));
+        }
+        Ok(true)
+    }
+    async fn write_groups(
+        host: &HostClient,
+        ids: &[String],
+        group: &str,
+        label: &str,
+    ) -> Result<(), PluginFault> {
         if !host::groups(host).await?.iter().any(|g| g.id == *group) {
             return Err(fault(format!("{label}不存在，请重新选择")));
         }
@@ -934,13 +995,10 @@ impl Manager {
             host,
             "POST",
             "/api/admin/accounts/batch-update",
-            Some(json!({"accountIds":[account_id],"groupIds":target})),
+            Some(json!({"accountIds":ids,"groupIds":[group]})),
         )
         .await?;
-        if host::account_groups(host, account_id).await? != target {
-            return Err(fault(format!("移入{label}后校验未通过")));
-        }
-        Ok(true)
+        Ok(())
     }
     // Disabled accounts remain eligible for moving: both actions can be enabled.
     async fn action_account(host: &HostClient, job: &Job) -> Result<bool, PluginFault> {

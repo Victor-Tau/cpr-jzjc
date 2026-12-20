@@ -68,6 +68,7 @@ export const api = {
   retryDisable: (id: string) => request('POST', 'api/retry-disable', { id }),
   retryGroup: (id: string) => request('POST', 'api/retry-group', { id }),
   moveAccountGroup: (accountId: string, group: 'normal' | 'degraded') => request<{ moved: boolean }>('POST', `api/move-${group}`, { accountId }),
+  moveAccounts: (accountIds: string[], group: 'normal' | 'degraded', targetGroupId: string) => request<{ movedIds: string[] }>('POST', `api/move-${group}`, { accountIds, targetGroupId }),
   bank: (operation: 'check' | 'apply' | 'rollback' | 'builtin') => request<Banks>('POST', `api/banks/${operation}`, {}),
 }
 export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'

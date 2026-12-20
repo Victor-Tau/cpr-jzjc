@@ -235,13 +235,24 @@ async fn handle(
             Ok(json!({"ok":true}))
         }
         ("POST", path @ ("api/move-normal" | "api/move-degraded")) => {
+            let to_degraded = path == "api/move-degraded";
+            if let Some(ids) = body.get("accountIds") {
+                if body.get("accountId").is_some() {
+                    return Err(host::fault("请仅提交一个账户列表"));
+                }
+                let ids: Vec<String> = serde_json::from_value(ids.clone())
+                    .map_err(|_| host::fault("账户列表格式错误"))?;
+                let target = body["targetGroupId"]
+                    .as_str()
+                    .ok_or_else(|| host::fault("缺少目标分组"))?;
+                let moved = m.move_accounts(h, &ids, to_degraded, target).await?;
+                return Ok(json!({"movedIds":moved}));
+            }
             let id = body["accountId"].as_str().unwrap_or("");
             if id.is_empty() || id.len() > 128 {
                 return Err(host::fault("账户ID无效"));
             }
-            let moved = m
-                .move_account_group(h, id, path == "api/move-degraded")
-                .await?;
+            let moved = m.move_account_group(h, id, to_degraded).await?;
             Ok(json!({"moved":moved}))
         }
         ("POST", "api/banks/check") => {

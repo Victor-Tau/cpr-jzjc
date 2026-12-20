@@ -1368,6 +1368,51 @@ class Integration(unittest.TestCase):
         failed=self.host.request('api/banks/check',{});self.assertIsNotNone(failed['update']['error']);self.assertEqual(failed['active']['hash'],old)
         self.host.bank=(LMFPD/"bundle.json").read_bytes();mutate_bank(self.host,rename=('gpt-5.6-luna','gpt-5.6-luna-renamed'));self.host.request('api/banks/check',{})
         conflict=self.host.request('api/banks/apply',{},ok=False);self.assertIn('gpt-5.6-luna',conflict['error']['message']);self.assertEqual(self.host.request('api/bootstrap')['banks']['active']['hash'],old)
+    def test_batch_group_moves_only_eligible_selected_accounts(self):
+        self.config(normalGroupId='group-test',targetGroupId='group-degraded')
+        self.submit()  # acct-test is busy
+        self.host.additional_accounts=[
+            {'id':'disabled','provider':'openai','enabled':False,'groups':[]},
+            {'id':'multiple','provider':'openai','enabled':True,'groups':self.host.groups},
+            {'id':'already','provider':'openai','enabled':True,'groups':[self.host.groups[1]]},
+            {'id':'other','provider':'other','enabled':True,'groups':[]},
+            {'id':'unselected','provider':'openai','enabled':True,'groups':[]},
+        ]
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri']=='/api/admin/accounts/batch-update':
+                self.host.updates.append(json.loads(body))
+                return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle',
+                        'handle':self.host.stream(raw({'code':200,'data':{'accountIds':json.loads(body)['accountIds']}}))},
+                        'response':None,'session':False},b''
+            return original(method,p,body)
+        self.host.callback=callback
+        ids=['acct-test','disabled','multiple','already','other','missing']
+        result=self.host.request('api/move-degraded',{'accountIds':ids,'targetGroupId':'group-degraded'})
+        self.assertEqual(result['movedIds'],['disabled','multiple'])
+        self.assertEqual(self.host.updates,[{'accountIds':['disabled','multiple'],'groupIds':['group-degraded']}])
+        skipped=self.host.request('api/move-degraded',{'accountIds':['acct-test','already'],'targetGroupId':'group-degraded'})
+        self.assertEqual(skipped['movedIds'],[])
+        self.assertEqual(len(self.host.updates),1)
+        normal=self.host.request('api/move-normal',{'accountIds':['disabled','already'],'targetGroupId':'group-test'})
+        self.assertEqual(normal['movedIds'],['disabled','already'])
+        self.assertEqual(self.host.updates[1],{'accountIds':['disabled','already'],'groupIds':['group-test']})
+
+    def test_batch_group_rejects_invalid_input_stale_target_and_host_failure(self):
+        self.config(normalGroupId='group-test')
+        move={'accountIds':['acct-test'],'targetGroupId':'group-test'}
+        self.host.request('api/move-degraded',move,ok=False)
+        for ids in [None,[],[''],['acct-test','acct-test'],[str(i) for i in range(1001)]]:
+            self.host.request('api/move-normal',dict(move,accountIds=ids),ok=False)
+        self.host.request('api/move-normal',dict(move,accountId='acct-test'),ok=False)
+        self.host.request('api/move-normal',dict(move,targetGroupId='group-degraded'),ok=False)
+        self.assertEqual(self.host.updates,[])
+        self.host.memberships=['group-degraded']
+        self.host.fail_move=True
+        self.host.request('api/move-normal',move,ok=False)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertTrue(self.host.enabled)
+
     def test_move_normal_replaces_groups_without_touching_scheduling(self):
         self.host.request('api/move-normal',{'accountId':'acct-test'},ok=False)  # no normal group configured
         b=self.host.request('api/bootstrap');c=b['config'];c.update(keyId='key-test',normalGroupId='missing-group')

@@ -78,8 +78,13 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-const pageCandidates = computed(() => visible.value.filter(canDetect))
-const chosen = computed(() => accounts.value.filter(a => selected.value.includes(a.id) && canDetect(a)))
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(config.value?.normalGroupId || config.value?.targetGroupId))
+const pageCandidates = computed(() => visible.value.filter(canSelect))
+const selectedAccounts = computed(() => {
+  const ids = new Set(selected.value)
+  return accounts.value.filter(a => ids.has(a.id))
+})
+const chosen = computed(() => selectedAccounts.value.filter(canDetect))
 const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selected.value.includes(a.id)))
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
@@ -345,6 +350,60 @@ const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name |
 const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
 const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
+type MoveGroup = 'normal' | 'degraded'
+const moveOpen = ref(false)
+const pendingMove = ref<{ group: MoveGroup; target: string; rows: Account[]; skipped: number }>()
+const moveOptions = computed(() => ([
+  { group: 'normal', label: '全部移回正常', target: config.value?.normalGroupId, setting: '正常分组' },
+  { group: 'degraded', label: '全部移入降智', target: config.value?.targetGroupId, setting: '降智目标分组' },
+] as const).map(option => {
+  const target = option.target || ''
+  const rows = target ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
+  return {
+    ...option, target, rows,
+    hint: !target ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupName(target)}」` : '所选账户已在目标分组或暂不可移组',
+  }
+}))
+function openMove(group: MoveGroup, target: string, rows: Account[]) {
+  pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
+  moveOpen.value = true
+}
+async function moveSelected() {
+  const move = pendingMove.value
+  if (!move) return
+  await action(async () => {
+    const ids = move.rows.map(a => a.id)
+    const updated = new Set<string>()
+    let submitted = 0
+    let failure = ''
+    try {
+      // CPR accepts at most 1000 distinct accounts in one transaction.
+      while (submitted < ids.length) {
+        const batch = ids.slice(submitted, submitted + 1000)
+        const result = await api.moveAccounts(batch, move.group, move.target)
+        for (const id of result.movedIds) updated.add(id)
+        submitted += batch.length
+      }
+    } catch (e) {
+      failure = (e as Error).message
+    }
+    moveOpen.value = false
+    try {
+      await loadAccounts()
+    } catch (e) {
+      throw new Error(`${failure} 无法核对移组结果，请刷新账户后确认。${(e as Error).message}`)
+    }
+    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroup(a, move.target)).map(a => a.id))
+    selected.value = selected.value.filter(id => !verified.has(id))
+    const skipped = move.skipped + submitted - updated.size
+    const summary = `已将 ${verified.size} 个账户移入「${groupName(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
+    if (failure || updated.size !== verified.size) {
+      error.value = `${summary}${ids.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
+    } else {
+      notice.value = summary
+    }
+  })
+}
 async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
   await action(async () => {
     const { moved } = await api.moveAccountGroup(a.id, group)
@@ -419,6 +478,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <ZSelect v-model="resultFilter" class="list-filter" :options="resultOptions" aria-label="检测结果筛选" @change="queueOnly=false" />
           </div>
           <div class="list-actions">
+            <div v-if="selectedAccounts.length > 1" class="move-actions">
+              <ZButton v-for="option in moveOptions" :key="option.group" size="small" :class="option.group"
+                :title="option.hint" :disabled="busy || !option.rows.length"
+                @click="openMove(option.group, option.target, option.rows)">{{ option.label }}</ZButton>
+            </div>
             <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
             <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
@@ -433,13 +497,13 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         </div>
         <div class="selection-bar">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
-          <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
-          <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
+          <span class="selection-count">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
+          <ZButton v-if="selected.length" size="small" variant="text" :disabled="busy" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
         <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
-          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="busy || (!selected.includes(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
@@ -543,6 +607,19 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div class="list-footer"><ZPagination v-model:current-page="historyPage" v-model:page-size="historySize" :total="history.length" :page-sizes="[10,20,50,100]" /></div>
       </section>
     </template>
+
+    <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
+      <div v-if="pendingMove" class="dlg">
+        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupName(pendingMove.target) }}</b>」。</p>
+        <div class="dlg-accounts">
+          <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
+          <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
+        </div>
+        <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户已在目标分组或暂不可移组，将跳过。</p>
+        <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部原分组，调度状态保持不变。</span></div>
+      </div>
+      <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="moveSelected">确认移组</ZButton></template>
+    </ZDialog>
 
     <ZDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
       <div class="dlg">

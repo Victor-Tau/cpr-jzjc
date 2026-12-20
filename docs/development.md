@@ -163,6 +163,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule` 或 `error_code`，均省略时取消全部队列 |
 | POST | `api/delete` | `{id}` 或 `{ids}` 删除历史；批量返回 `deleted`、`skipped` |
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |
+| POST | `api/move-normal` / `api/move-degraded` | 单个账户传 `{accountId}`，返回 `{moved}`。批量传 `{accountIds, targetGroupId}`，每批 1–1000 个不同 ID，目标须与当前配置一致，返回 `{movedIds}` 供页面刷新后核对 |
 | POST | `api/banks/check` / `api/banks/apply` / `api/banks/rollback` / `api/banks/builtin` | 检查、应用、回退或恢复内置库 |
 
 1.14.0 起，`api/bootstrap`、`api/jobs` 与 `api/progress` 附带 `errorTrigger` 请求日志触发状态（最近读取、最近命中、累计触发次数与读取错误）。
