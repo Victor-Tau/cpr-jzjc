@@ -47,6 +47,7 @@ function normalizeFilters(config: Config) {
   config.detectionMethod ??= 'fingerprint'
   config.triggerPlans ??= []
   config.triggerGroups ??= []
+  config.skipDetectConfirm ??= false
   normalizeSchedules(config)
 }
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
@@ -66,6 +67,7 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
+const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, set: on => { cfg.value.skipDetectConfirm = !on } })
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
 const planTab = ref('scope')
@@ -459,6 +461,10 @@ function save() {
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
       </div>
+      <div v-if="!editing" class="field confirm-switch">
+        <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />
+        <span class="help">关闭后，点击「检测」或「检测所选」会直接加入检测队列。</span>
+      </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="params.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
         <div v-if="audioMode" class="field">
@@ -718,6 +724,8 @@ function save() {
 </template>
 
 <style scoped>
+
+.confirm-switch { margin-bottom: var(--space-5); }
 /* ---------- Layout: save bar on top, source list on the left ---------- */
 .settings {
   display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 16px 24px;

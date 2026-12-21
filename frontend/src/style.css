@@ -197,7 +197,20 @@
 .pill.sm{height:18px;padding:0 6px;font-size:11px}
 .pill.lg{height:28px;padding:0 12px;font-size:14px}
 
+/* ---------- Dialog placement ---------- */
+/* Centre in the on-screen part of the iframe; see visible-area.ts. */
+[role=presentation]:has(> .z-modal-panel) {
+  --dialog-gutter: 12px;
+  padding-top: calc(var(--visible-top, 0px) + var(--dialog-gutter));
+  padding-bottom: calc(var(--visible-bottom, 0px) + var(--dialog-gutter));
+}
+.z-modal-panel[aria-modal] {
+  max-height: calc(100dvh - var(--visible-top, 0px) - var(--visible-bottom, 0px) - 2 * var(--dialog-gutter));
+}
+@media (min-width: 640px) { [role=presentation]:has(> .z-modal-panel) { --dialog-gutter: 24px; } }
+
 /* ---------- Dialog content ---------- */
+.dlg-mute{margin-right:auto}
 .dlg{display:grid;gap:14px;font-size:13px}
 .dlg-summary{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px;padding:14px 16px;border-radius:var(--radius-md);background:var(--surface-fill)}
 .dlg-count{display:flex;align-items:baseline;gap:6px;color:var(--label-2)}

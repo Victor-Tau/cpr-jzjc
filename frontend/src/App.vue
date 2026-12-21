@@ -14,6 +14,7 @@ import Settings from './components/Settings.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
+import { measureVisibleArea, useVisibleArea } from './visible-area'
 import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
 
 type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
@@ -42,7 +43,7 @@ const historyPlans = computed(() => {
 })
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
 const report = ref<Report>(), reportOpen = ref(false), roundIndex = ref(0), showAllModels = ref(false)
-const confirmIds = ref<string[]>([]), confirmOpen = ref(false)
+const confirmIds = ref<string[]>([]), confirmOpen = ref(false), muteTouched = ref(false)
 const deleteIds = ref<string[]>([]), deleteOpen = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined, polling = false, disposed = false, failures = 0, progressRevision: string | undefined
 const clock = ref(Date.now())
@@ -351,7 +352,18 @@ async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
 async function action(fn: () => Promise<void>, key = '') { if(busy.value) return; busy.value=true; pending.value=key; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; pending.value=''; schedulePoll(0) } }
 async function load() { loading.value=true; loadFailed.value=false; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; scheduleStates.value=b.scheduleStates??{}; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { loadFailed.value=true; error.value=(e as Error).message } finally { loading.value=false } }
 async function retryLoad() { error.value=''; await load(); schedulePoll(0) }
-function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
+async function openSubmit(ids:string[]) {
+  if (busy.value) return
+  if (config.value?.skipDetectConfirm) { confirmIds.value=ids; await submit(); return }
+  await measureVisibleArea()
+  confirmIds.value=ids; muteTouched.value=false; confirmOpen.value=true
+}
+async function toggleConfirm() {
+  await action(async () => {
+    const r=await api.save({...config.value!, skipDetectConfirm:!config.value!.skipDetectConfirm},revision.value)
+    config.value=r.config; revision.value=r.revision; muteTouched.value=true
+  }, 'mute-confirm')
+}
 async function submit() {
   await action(async () => {
     const signature=[...confirmIds.value].sort().join(',')
@@ -389,10 +401,10 @@ async function downgrade() {
   }, 'downgrade')
 }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }, 'bank:'+operation) }
-async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
+async function openReport(id:string) { await action(async () => { const next=await api.report(id); await measureVisibleArea(); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
 async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
 async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }, 'delete:'+id) }
-function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
+async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.value=ids; deleteOpen.value=true }
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
@@ -401,6 +413,7 @@ const processingAccounts = computed(() => new Set(jobs.value.filter(j => !histor
 const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
 type MoveGroup = 'normal' | 'degraded'
 const moveOpen = ref(false)
+useVisibleArea(computed(() => confirmOpen.value || reportOpen.value || deleteOpen.value || moveOpen.value || !!error.value || !!notice.value))
 const pendingMove = ref<{ group: MoveGroup; target: string; rows: Account[]; skipped: number }>()
 const moveOptions = computed(() => ([
   { group: 'normal', label: '全部移回正常', target: config.value?.normalGroupId, setting: '正常分组' },
@@ -413,7 +426,8 @@ const moveOptions = computed(() => ([
     hint: !target ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupName(target)}」` : '所选账户已在目标分组或暂不可移组',
   }
 }))
-function openMove(group: MoveGroup, target: string, rows: Account[]) {
+async function openMove(group: MoveGroup, target: string, rows: Account[]) {
+  await measureVisibleArea()
   pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
   moveOpen.value = true
 }
@@ -704,9 +718,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <ul class="dlg-notes"><li v-if="config?.detectionMethod === 'audio'">音频检测每轮发送一次 10 ms WAV，失败后最多重试 {{ config.failureRetries }} 次。</li><li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ config?.failureRetries ?? 4 }} 次。</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
+        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 检测请求」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
+      <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">

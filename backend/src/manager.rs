@@ -909,6 +909,7 @@ impl Manager {
         let mut compatible = self.control.config.clone();
         compatible.schedules.clear();
         compatible.schedule = Schedule::default();
+        compatible.skip_detect_confirm = false;
         compatible
             .validate(
                 &legacy

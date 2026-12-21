@@ -139,6 +139,10 @@ pub struct Config {
     pub auto_check_updates: bool,
     pub update_interval_hours: u32,
     pub mirror_prefix: String,
+    /// Submit manual checks without the confirmation dialog. Omitted when off so
+    /// older versions, which reject unknown fields, can still read the state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_detect_confirm: bool,
 }
 // Retain the flat configuration wire format used by existing backups and reports.
 impl std::ops::Deref for Config {
@@ -267,6 +271,7 @@ impl Default for Config {
             auto_check_updates: false,
             update_interval_hours: 24,
             mirror_prefix: String::new(),
+            skip_detect_confirm: false,
         }
     }
 }
@@ -1281,6 +1286,28 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 11, 2, 9, 30, 0)
                 .unwrap()
                 .timestamp_millis() as u64
+        );
+    }
+
+    #[test]
+    fn skip_detect_confirm_is_omitted_when_off() {
+        let off = serde_json::to_value(Config::default()).unwrap();
+        assert!(off.get("skipDetectConfirm").is_none());
+        assert!(
+            !serde_json::from_value::<Config>(off)
+                .unwrap()
+                .skip_detect_confirm
+        );
+        let on = serde_json::to_value(Config {
+            skip_detect_confirm: true,
+            ..Config::default()
+        })
+        .unwrap();
+        assert_eq!(on["skipDetectConfirm"], true);
+        assert!(
+            serde_json::from_value::<Config>(on)
+                .unwrap()
+                .skip_detect_confirm
         );
     }
 }

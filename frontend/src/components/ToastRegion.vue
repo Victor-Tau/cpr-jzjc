@@ -58,7 +58,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 
 <style scoped>
 .toast-region {
-  position: fixed; z-index: 60; top: calc(var(--sticky-top) + 12px); right: var(--page-pad);
+  position: fixed; z-index: 60; top: calc(var(--visible-top, 0px) + var(--sticky-top) + 12px); right: var(--page-pad);
   display: grid; justify-items: end; gap: 8px; width: min(380px, calc(100vw - 24px));
   pointer-events: none;
 }
@@ -83,6 +83,6 @@ onBeforeUnmount(() => clearTimeout(timer))
 .toast-close:active { background: var(--fill-2); }
 @media (pointer: coarse) { .toast-close { width: 36px; height: 36px; margin: -8px -6px -8px 0; } }
 @media (max-width: 685px) {
-  .toast-region { top: 12px; right: 12px; left: 12px; width: auto; }
+  .toast-region { top: calc(var(--visible-top, 0px) + 12px); right: 12px; left: 12px; width: auto; }
 }
 </style>

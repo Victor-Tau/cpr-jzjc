@@ -59,6 +59,9 @@ try {
     if(new URL(route.request().url()).pathname==='/host.html') {
       await route.fulfill({contentType:'text/html',body:'<iframe src="/" sandbox="allow-scripts" style="width:100%;height:100vh;border:0"></iframe>'});return
     }
+    if(new URL(route.request().url()).pathname==='/tall-host.html') {
+      await route.fulfill({contentType:'text/html',body:'<body style="margin:0"><header style="height:80px"></header><main style="height:calc(100vh - 80px);overflow:auto"><iframe src="/" sandbox="allow-scripts" style="display:block;width:100%;height:6000px;border:0"></iframe></main>'});return
+    }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
   await page.goto('http://plugin.test/')
@@ -822,8 +825,64 @@ try {
   await frame.getByRole('status').filter({hasText:'modeltrace-health-config.json'}).waitFor()
   await frame.getByLabel('配置文件',{exact:true}).setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(json))})
   await frame.getByText('配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。',{exact:true}).waitFor()
+  // CPR stretches the iframe to its content and scrolls outside it: dialogs must open on screen.
+  for(const viewport of [{width:1440,height:900},{width:390,height:780}]) {
+    await page.setViewportSize(viewport)
+    await page.goto('http://plugin.test/tall-host.html')
+    const tall=page.frameLocator('iframe'),host=page.locator('main'),scrollTop=()=>host.evaluate(n=>n.scrollTop)
+    const dialog=tall.getByRole('dialog',{name:'开始账户检测',exact:true})
+    const assertCentred=async()=>{
+      await page.waitForTimeout(700)
+      const box=await dialog.boundingBox(),middle=80+(viewport.height-80)/2
+      assert(box.y>=80&&box.y+box.height<=viewport.height,`dialog off screen: ${JSON.stringify(box)}`)
+      assert(Math.abs(box.y+box.height/2-middle)<=2,`dialog not centred: ${JSON.stringify(box)}`)
+    }
+    const detect=tall.getByRole('button',{name:'检测',exact:true}).and(tall.locator(':enabled'))
+    await detect.first().waitFor()
+    for(const button of [detect.first(),detect.last()]) {
+      await button.scrollIntoViewIfNeeded()
+      const before=await scrollTop()
+      await button.click()
+      await dialog.waitFor()
+      await assertCentred()
+      assert.equal(await scrollTop(),before)
+      await host.evaluate(n=>{n.scrollTop+=400})
+      await assertCentred()
+      await dialog.getByRole('button',{name:'取消',exact:true}).click()
+      await dialog.waitFor({state:'hidden'})
+    }
+    // Muting the dialog points to the setting, submits directly, and can be undone in settings.
+    await detect.last().scrollIntoViewIfNeeded()
+    await detect.last().click()
+    await dialog.getByRole('button',{name:'不再弹出',exact:true}).click()
+    await dialog.getByText(/参数配置 → 检测请求/).waitFor()
+    await assertCentred()
+    const buttons=await Promise.all(['不再弹出','恢复弹出','取消'].map(name=>dialog.getByRole('button',{name,exact:true}).boundingBox({timeout:500}).catch(()=>null)))
+    assert(buttons[0]===null&&buttons[1].x<buttons[2].x)
+    await page.screenshot({path:resolve(shots,`confirm-muted-${viewport.width}.png`)})
+    await dialog.getByRole('button',{name:'取消',exact:true}).click()
+    await dialog.waitFor({state:'hidden'})
+    await detect.last().click()
+    const toast=tall.getByRole('status').filter({hasText:'检测任务已保存'})
+    await toast.waitFor()
+    await page.waitForTimeout(500)
+    assert.equal(await dialog.count(),0)
+    const toastBox=await toast.boundingBox()
+    assert(toastBox.y>=80&&toastBox.y+toastBox.height<=viewport.height,`toast off screen: ${JSON.stringify(toastBox)}`)
+    await host.evaluate(n=>{n.scrollTop=0})
+    await tall.getByRole('button',{name:'参数配置',exact:true}).click()
+    const confirmSwitch=tall.getByRole('switch',{name:'手动检测前弹出确认窗口'})
+    assert.equal(await confirmSwitch.isChecked(),false)
+    await confirmSwitch.locator('..').click()
+    await page.screenshot({path:resolve(shots,`confirm-setting-${viewport.width}.png`)})
+    await tall.getByRole('button',{name:'保存全部参数',exact:true}).click()
+    await tall.getByText('参数已保存。',{exact:true}).waitFor()
+    await tall.getByRole('button',{name:'账户检测',exact:true}).click()
+    await detect.first().click()
+    await dialog.waitFor()
+  }
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','dialogs centred on screen in a full-height host iframe','muted detection confirmation and its setting','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}
