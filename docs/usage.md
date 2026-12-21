@@ -205,7 +205,7 @@ CPR 3.45.1 起，账户达到宿主设置的额度上限后显示为「额度暂
 
 ### 插件管理提示响应状态、内容类型或正文无效
 
-CPR 3.68.0 正式版和 `3.68.0-rc.N` 请使用插件 [2.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.3.0)，支持 Linux x86_64 和 ARM64。
+CPR 3.68.0 正式版和 `3.68.0-rc.N` 请使用插件 [2.4.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.4.0)，支持 Linux x86_64 和 ARM64。
 
 CPR 3.67.0 正式版和 `3.67.0-rc.N` 请使用插件 [2.1.20](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.20)，支持 Linux x86_64 和 ARM64。
 

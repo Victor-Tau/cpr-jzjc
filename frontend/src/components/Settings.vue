@@ -6,7 +6,7 @@ import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
-  ArchiveRestore, AudioLines, BellRing, CalendarClock, Check, ChevronDown, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
+  ArchiveRestore, AudioLines, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { createRequestId } from '../request-id'
@@ -14,7 +14,7 @@ import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, peri
 import { api, date, statusLabels } from '../api'
 import type { Account, Bank, Banks, Config, DetectionConfig, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
-const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
+const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
 
 const uid = useId()
@@ -37,8 +37,9 @@ async function showSection(key: string) {
   currentSection.value = key
   await nextTick()
   panel.value?.focus({ preventScroll: true })
-  if (panel.value && savebar.value && panel.value.getBoundingClientRect().top < savebar.value.getBoundingClientRect().bottom) {
-    panel.value.scrollIntoView({ block: 'start' })
+  if (panel.value && savebar.value) {
+    const overlap = savebar.value.getBoundingClientRect().bottom + 12 - panel.value.getBoundingClientRect().top
+    if (overlap > 0) window.scrollBy({ top: -overlap, behavior: 'instant' })
   }
 }
 
@@ -340,8 +341,8 @@ function save() {
         <p>手动与日志触发使用全局参数。定时计划独立配置，保存后用于新任务。</p>
       </div>
       <div class="savebar-actions">
-        <span aria-live="polite"><span v-if="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else class="saved"><Check :size="14" />已保存</span></span>
-        <ZButton type="primary" :loading="busy" :disabled="importing" @click="save"><template #icon><Save :size="15" /></template>保存全部参数</ZButton>
+        <span class="save-state" aria-live="polite"><Transition name="ui-fade" mode="out-in"><span v-if="dirty" key="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else key="saved" class="saved"><Check :size="14" aria-hidden="true" />已保存</span></Transition></span>
+        <ZButton type="primary" :loading="pending==='save'" :disabled="busy || importing" @click="save"><template #icon><Save :size="15" /></template>保存全部参数</ZButton>
       </div>
     </header>
 
@@ -387,13 +388,13 @@ function save() {
         </div>
         <div v-if="scheduleStates[p.id]?.error" class="notice tone-danger block">{{ scheduleStates[p.id].error }}</div>
         <div class="plan-line">
-          <ZButton size="small" :disabled="dirty || busy || !p.detection.keyId" @click="emit('run',p.id)">立即执行</ZButton>
+          <ZButton size="small" :disabled="dirty || busy || !p.detection.keyId" :loading="pending===`run:${p.id}`" @click="emit('run',p.id)">立即执行</ZButton>
           <ZButton size="small" @click="editPlan(p)">编辑</ZButton>
           <ZButton size="small" @click="newPlan(p)">复制</ZButton>
           <ZButton v-if="pendingDelete!==p.id" size="small" @click="pendingDelete=p.id">删除</ZButton>
           <template v-else>
-            <span>已提交的任务会继续执行。</span>
-            <ZButton size="small" @click="removePlan(p.id)">确认删除</ZButton>
+            <span class="text-danger" role="status">已提交的任务会继续执行。</span>
+            <ZButton size="small" type="danger" variant="plain" @click="removePlan(p.id)">确认删除</ZButton>
             <ZButton size="small" @click="pendingDelete=''">取消</ZButton>
           </template>
         </div>
@@ -403,11 +404,11 @@ function save() {
 
     <div v-if="editing" class="panel schedule plan-toolbar">
       <div class="plan-line">
-        <ZButton size="small" @click="editingId=null">返回计划列表</ZButton>
+        <ZButton size="small" variant="text" @click="editingId=null"><template #icon><ChevronLeft :size="15" /></template>返回计划列表</ZButton>
         <strong>{{ editing.name || '未命名计划' }}</strong>
         <ZButton size="small" @click="copyGlobal">从全局复制检测参数</ZButton>
       </div>
-      <div class="plan-line">
+      <div class="plan-tabs" role="group" aria-label="计划设置分区">
         <button v-for="item in planTabs" :key="item.key" class="plan-tab" type="button" :aria-pressed="planTab===item.key" @click="planTab=item.key">{{ item.label }}</button>
       </div>
     </div>
@@ -445,7 +446,7 @@ function save() {
           <textarea :id="id('ids')" class="control mono" :value="editing.schedule.accountIds.join('\n')" rows="3" placeholder="每行一个账户ID" spellcheck="false" @input="editing.schedule.accountIds = ($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)" />
         </div>
       </div>
-      <details class="plan-preview">
+      <details class="plan-preview disclosure">
         <summary>预览匹配账户（{{ preview.length }}）</summary>
         <div v-for="a in preview" :key="a.id">{{ a.email || a.name }} · {{ a.id }}</div>
       </details>
@@ -597,8 +598,8 @@ function save() {
       <div class="grid">
         <div class="field">
           <label class="field-label" :for="id('codes')">触发错误码</label>
-          <input :id="id('codes')" v-model="codesText" class="control" placeholder="例如 503, server_is_overloaded" :aria-describedby="id('codes-help')">
-          <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger">无效错误码 · {{ invalidCodes.join('、') }}</span>
+          <input :id="id('codes')" v-model="codesText" class="control" placeholder="例如 503, server_is_overloaded" :aria-describedby="id('codes-help')" :aria-invalid="invalidCodes.length > 0 || undefined">
+          <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger field-error"><CircleAlert :size="12" aria-hidden="true" />无效错误码 · {{ invalidCodes.join('、') }}</span>
           <span v-else :id="id('codes-help')" class="help">可混填 100–599 的 HTTP 状态码和上游错误码，用逗号或空格分隔，最多 32 个。留空关闭。</span>
         </div>
         <div class="field">
@@ -632,7 +633,7 @@ function save() {
           <span class="field-label">正常分组</span>
           <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="groupChoices" placeholder="选择正常分组" aria-label="正常分组" />
           <span class="help">与账户列表的“移回正常”共用。确认降智时按“降智处理”设置执行。</span>
-          <span v-if="restoreError" class="help text-danger">{{ restoreError }}</span>
+          <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
         </div>
         <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。移回时只加入指定的正常分组。</span></div>
       </template>
@@ -643,7 +644,7 @@ function save() {
     <section v-if="currentSection === 'bank'" ref="panel" class="panel bank" tabindex="-1" :aria-labelledby="id('bank')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div><h3 :id="id('bank')">lm-detector 指纹库</h3><p>来源 <span class="mono source">https://lm.ikale.io/data/</span>（lm-detector 参考库与检测器）；下载经兼容性与离线评分校验后应用，进行中的检测继续使用原版本。</p></div></div>
-        <div class="panel-actions"><ZButton :loading="busy" @click="emit('bank', 'check')"><template #icon><RefreshCw :size="14" /></template>检查更新</ZButton></div>
+        <div class="panel-actions"><ZButton :loading="pending==='bank:check'" :disabled="busy" @click="emit('bank', 'check')"><template #icon><RefreshCw :size="14" /></template>检查更新</ZButton></div>
       </div>
       <dl class="meta-grid">
         <div v-for="item in bankMeta" :key="item.label" class="meta-item"><dt>{{ item.label }}</dt><dd :class="{ mono: item.mono, tabular: !item.mono }" :title="item.value">{{ item.value }}</dd></div>
@@ -661,14 +662,14 @@ function save() {
           <span>新增：{{ banks.update.added.join('、') || '无' }}</span>
           <span>移除：{{ banks.update.removed.join('、') || '无' }}</span>
         </div>
-        <ZButton type="primary" :loading="busy" @click="emit('bank', 'apply')"><template #icon><Download :size="14" /></template>下载并应用</ZButton>
+        <ZButton type="primary" :loading="pending==='bank:apply'" :disabled="busy" @click="emit('bank', 'apply')"><template #icon><Download :size="14" /></template>下载并应用</ZButton>
       </div>
       <div class="bank-row">
         <div class="button-row">
-          <ZButton :disabled="!banks.previous || busy" @click="emit('bank', 'rollback')"><template #icon><Undo2 :size="14" /></template>回退上一版本</ZButton>
-          <ZButton :disabled="banks.active.hash === banks.builtin.hash || busy" @click="emit('bank', 'builtin')"><template #icon><ArchiveRestore :size="14" /></template>恢复内置库</ZButton>
+          <ZButton :disabled="!banks.previous || busy" :loading="pending==='bank:rollback'" @click="emit('bank', 'rollback')"><template #icon><Undo2 :size="14" /></template>回退上一版本</ZButton>
+          <ZButton :disabled="banks.active.hash === banks.builtin.hash || busy" :loading="pending==='bank:builtin'" @click="emit('bank', 'builtin')"><template #icon><ArchiveRestore :size="14" /></template>恢复内置库</ZButton>
         </div>
-        <button type="button" class="link-toggle" :aria-expanded="showModels" @click="showModels = !showModels">{{ showModels ? '收起模型列表' : `查看当前全部模型（${banks.active.models.length}）` }}<ChevronDown :size="14" :class="{ flipped: showModels }" /></button>
+        <button type="button" class="link-toggle" :aria-expanded="showModels" @click="showModels = !showModels">{{ showModels ? '收起模型列表' : `查看当前全部模型（${banks.active.models.length}）` }}<ChevronDown :size="14" :class="{ flipped: showModels }" aria-hidden="true" /></button>
       </div>
       <div v-if="showModels" class="chips model-list"><span v-for="m in banks.active.models" :key="m.id" class="chip static" :title="m.id">{{ m.label }}</span></div>
       <div class="subhead">自动更新</div>
@@ -684,11 +685,11 @@ function save() {
           <span :id="id('mirror-help')" class="help">留空时依次使用 lm.ikale.io 与 jsdmirror 镜像；填写后实际地址为 镜像前缀/https://lm.ikale.io/data/…，保存后生效。</span>
         </div>
       </div>
-      <details class="plan-preview">
+      <details class="plan-preview disclosure danger-zone">
         <summary>准备降级至 2.2.1</summary>
         <p>此操作会清空所有定时计划与在线指纹库，切回 2.2.1 内置库。保留检测历史和全局参数。仅在降级插件前使用，请先导出配置。</p>
-        <label><input type="checkbox" v-model="confirmDowngrade"> 我已备份，确认清理计划与在线库</label>
-        <ZButton :disabled="dirty || busy || !confirmDowngrade" @click="emit('downgrade')">清理并准备降级</ZButton>
+        <label class="confirm-check"><input type="checkbox" v-model="confirmDowngrade"> 我已备份，确认清理计划与在线库</label>
+        <ZButton type="danger" variant="plain" :disabled="dirty || busy || !confirmDowngrade" :loading="pending==='downgrade'" @click="emit('downgrade')">清理并准备降级</ZButton>
       </details>
     </section>
 
@@ -717,73 +718,102 @@ function save() {
 </template>
 
 <style scoped>
-.plan-card,.plan-empty { border:1px solid var(--separator); border-radius:14px; margin:16px 0; padding:18px; display:grid; gap:12px; font-size:13px; }
-.plan-empty { justify-items:center; padding:36px 12px; background:var(--surface-fill); text-align:center; }
-.plan-toolbar { margin-bottom:12px; display:grid; gap:14px; }
-.plan-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; overflow-wrap:anywhere; }
-.plan-line strong { font-size:15px; flex:auto; }
-.plan-preview { margin:18px 0; padding:14px; border-radius:10px; background:var(--surface-fill); font-size:13px; line-height:1.9; overflow:auto; max-height:260px; overflow-wrap:anywhere; }
-.plan-preview summary { cursor:pointer; font-weight:600; }
-.plan-preview label { display:block; margin:8px 0; }
-.plan-tab { border:0; border-radius:8px; background:transparent; color:inherit; padding:7px 10px; cursor:pointer; }
-.plan-tab[aria-pressed=true] { background:var(--z-color-primary-container,#ebf0ff); color:var(--z-color-primary-on-container,#3954ae); font-weight:600; }
-
+/* ---------- Layout: save bar on top, source list on the left ---------- */
 .settings {
-  display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: 16px 22px;
+  display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 16px 24px;
   align-items: start; min-width: 0; max-width: 1400px; margin: auto;
 }
-.request { --icon-color: #087cf1; }
-.rules { --icon-color: #8656d8; }
-.actions { --icon-color: #e44b52; }
-.trigger { --icon-color: #eb8614; }
-.schedule { --icon-color: #199e72; }
-.bank { --icon-color: #5965cf; }
-.backup { --icon-color: #788594; }
-.panel-icon { background: var(--icon-color); color: white; border-radius: 9px; }
-.section-nav { position: sticky; top: 104px; display: grid; gap: 3px; max-height: calc(100dvh - 120px); overflow: auto; }
-.section-nav button {
-  display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: none;
-  background: transparent; border-radius: 11px; font-size: 14px; font-weight: 500;
-  color: inherit; cursor: pointer; white-space: nowrap;
+
+/* Save bar: control-layer material that follows the scroll under the toolbar. */
+.savebar {
+  grid-column: 1/-1; position: sticky; top: var(--sticky-top); z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
+  padding: 12px 14px 12px 20px; border-radius: var(--radius-card);
+  background: var(--material-raised); -webkit-backdrop-filter: var(--blur-material); backdrop-filter: var(--blur-material);
+  box-shadow: var(--shadow-card);
+  transition: box-shadow var(--dur-pop) var(--ease-out);
 }
-.section-nav .panel-icon { width: 24px; height: 24px; border-radius: 7px; }
-.section-nav button:hover { background: var(--surface-fill); }
-.section-nav button[aria-current] { background: var(--surface); box-shadow: var(--panel-shadow); font-weight: 600; }
-.section-nav button:focus-visible { outline-offset: -2px; }
+.savebar.floating { box-shadow: var(--shadow-raised); }
+.savebar-text { flex: 1 1 260px; min-width: 0; }
+.savebar h2 { font: var(--text-headline); color: var(--label); }
+.savebar p { margin-top: 2px; font-size: var(--text-footnote); line-height: 1.5; }
+.savebar-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.save-state { display: inline-flex; min-width: 7.5em; justify-content: flex-end; }
+.saved { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-footnote); color: var(--label-3); }
+.saved svg { color: var(--green); }
+
+/* Source list, in the manner of a settings window sidebar. */
+.section-nav { position: sticky; top: calc(var(--sticky-top) + 88px); display: grid; gap: 2px; max-height: calc(100dvh - var(--sticky-top) - 104px); overflow: auto; padding: 2px; }
+.section-nav button {
+  display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 10px; border: none;
+  background: transparent; border-radius: var(--radius-control); font-size: 14px; font-weight: 500;
+  color: var(--label); cursor: pointer; white-space: nowrap; text-align: left;
+  transition: background-color var(--dur-hover) var(--ease-out), color var(--dur-hover) var(--ease-out), transform var(--dur-press) var(--ease-out);
+}
+.section-nav .panel-icon { width: 24px; height: 24px; border-radius: 7px; box-shadow: inset 0 0 0 .5px rgb(0 0 0 / 10%); }
+.section-nav button:hover { background: var(--fill-1); }
+.section-nav button:active { background: var(--fill-2); transform: scale(var(--press-scale)); }
+.section-nav button[aria-current] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.section-nav button[aria-current] .panel-icon { box-shadow: 0 0 0 1.5px rgb(255 255 255 / 75%); }
+.section-nav button:focus-visible { outline-offset: 0; }
 .section-list { min-width: 0; }
-.section-list .panel { scroll-margin-top: 106px; }
+.section-list .panel { scroll-margin-top: calc(var(--sticky-top) + 96px); animation: panel-in var(--dur-spring) var(--spring-smooth); }
 .section-list .panel:focus { outline: none; }
-.section-list .panel:focus-visible { outline: 2px solid var(--accent); }
-.pending-group { margin-top: 18px; border-top: 1px solid var(--separator); padding-top: 18px; }
-.pending-group .normal-select { max-width: 420px; }
+.section-list .panel:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
+@keyframes panel-in { from { opacity: 0; transform: translateY(var(--shift-sm)); } }
+
+/* Squircle icons give each section its own colour, as in a settings window. */
+.request { --icon-color: #0a7cf0; }
+.rules { --icon-color: #8e5bd8; }
+.actions { --icon-color: #e5484d; }
+.trigger { --icon-color: #f08a12; }
+.schedule { --icon-color: #1f9d6d; }
+.bank { --icon-color: #5b63d3; }
+.backup { --icon-color: #7c8692; }
+.panel-icon { background: var(--icon-color); color: white; border-radius: 8px; }
+
 @media(max-width: 1050px) {
   .settings { grid-template-columns: minmax(0,1fr); gap: 12px; }
-  .section-nav { position: static; display: flex; flex-wrap: wrap; max-height: none; overflow: visible; }
-  .section-nav button { padding: 8px; gap: 6px; font-size: 13px; }
+  .section-nav { position: static; display: flex; flex-wrap: wrap; gap: 4px; max-height: none; overflow: visible; }
+  .section-nav button { padding: 6px 12px 6px 8px; gap: 8px; font-size: 13px; background: var(--surface); box-shadow: var(--shadow-card); }
+  .section-nav button:hover { background: color-mix(in srgb, var(--label) 4%, var(--surface)); }
 }
 @media(max-width: 600px) {
   .section-nav { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); }
-  .section-nav button { flex-direction: column; padding: 7px 0; font-size: 12px; }
+  .section-nav button { flex-direction: column; justify-content: center; gap: 4px; padding: 8px 0; font-size: 12px; text-align: center; }
   .section-list .panel { scroll-margin-top: 120px; }
 }
 
-/* Save bar: sits at the top and follows the scroll while there are unsaved edits. */
-.savebar {
-  grid-column: 1/-1; position: sticky; top: 0; z-index: 20;
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
-  padding: 12px 16px 12px 20px;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  backdrop-filter: blur(20px) saturate(160%);
-  border-radius: 16px; box-shadow: var(--panel-shadow);
+/* ---------- Schedule plans ---------- */
+.plan-card, .plan-empty { border-radius: var(--radius-card); margin: 16px 0; padding: 16px 18px; display: grid; gap: 10px; font-size: 13px; }
+.plan-card { box-shadow: inset 0 0 0 1px var(--separator); transition: box-shadow var(--dur-hover) var(--ease-out); }
+.plan-card:hover { box-shadow: inset 0 0 0 1px var(--separator-strong); }
+.plan-card:has(:focus-visible) { box-shadow: inset 0 0 0 1px var(--separator-strong); }
+.plan-empty { justify-items: center; gap: 6px; padding: 40px 16px; background: var(--surface-fill); text-align: center; color: var(--label-3); }
+.plan-empty strong { font: var(--text-headline); color: var(--label); }
+.plan-toolbar { margin-bottom: 12px; display: grid; gap: 14px; }
+.plan-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; overflow-wrap: anywhere; }
+.plan-line strong { font-size: 15px; font-weight: 600; flex: auto; }
+.plan-preview { margin: 18px 0; padding: 12px 14px; border-radius: var(--radius-md); background: var(--surface-fill); font-size: 13px; line-height: 1.9; overflow: auto; max-height: 260px; overflow-wrap: anywhere; }
+.plan-preview summary { font-weight: 600; color: var(--label); }
+.plan-preview summary:hover { color: var(--accent-text); }
+.plan-preview p { margin-top: 8px; line-height: 1.6; }
+.confirm-check { display: flex; align-items: center; gap: 8px; margin: 10px 0; cursor: pointer; }
+.confirm-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--red); }
+.danger-zone { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 25%, transparent); background: color-mix(in srgb, var(--red) 4%, var(--surface)); }
+/* Plan sub-sections: a segmented control. */
+.plan-tabs { display: inline-flex; flex-wrap: wrap; gap: 2px; justify-self: start; max-width: 100%; padding: 2px; border-radius: 9px; background: var(--fill-2); }
+.plan-tab {
+  min-height: 28px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: var(--label-2);
+  font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-out), color var(--dur-hover) var(--ease-out), box-shadow var(--dur-hover) var(--ease-out);
 }
-.savebar.floating { box-shadow: var(--z-box-shadow, 0 8px 24px -12px rgba(0,0,0,.25)); }
-.savebar-text { flex: 1 1 260px; min-width: 0; }
-.savebar h2 { font-size: 16px; font-weight: 600; line-height: 1.4; color: var(--z-color-text, #0e1726); }
-.savebar p { margin-top: 2px; font-size: 12px; line-height: 1.5; }
-.savebar-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
-.saved { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--z-color-text-tertiary, #535b67); }
+.plan-tab:hover { color: var(--label); }
+.plan-tab[aria-pressed=true] { background: var(--surface); color: var(--label); font-weight: 600; box-shadow: var(--shadow-control); }
 
-/* Grid of fields */
+/* ---------- Fields ---------- */
+.pending-group { margin-top: 20px; border-top: 1px solid var(--separator); padding-top: 20px; }
+.pending-group .normal-select { max-width: 420px; }
 .grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px 20px; }
 .span-all { grid-column: 1 / -1; }
 .field-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
@@ -791,160 +821,155 @@ function save() {
 .inline-control > :first-child { flex: 1; min-width: 0; }
 .help-icon { display: inline-block; margin-left: 4px; vertical-align: -2px; }
 .help.detail { cursor: help; }
+.field-error { display: inline-flex; align-items: center; gap: 4px; animation: field-nudge .3s var(--ease-out) 1; }
 .subhead {
-  margin: 22px 0 14px; padding-top: 18px;
-  border-top: 1px solid var(--z-color-border-secondary, var(--z-color-border, #e2e8f0));
-  font-size: 13px; font-weight: 600; color: var(--z-color-text, #0e1726);
+  margin: 24px 0 14px; padding-top: 20px; border-top: 1px solid var(--separator);
+  font-size: 13px; font-weight: 600; color: var(--label);
 }
 .notice.block { margin-top: 16px; }
 .notice.block:first-child, .panel-head + .notice.block { margin-top: 0; margin-bottom: 16px; }
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
 
-/* Native controls matching the host input look */
+/* Native inputs share the library text-field look: hairline, accent focus ring. */
 .control {
-  width: 100%; min-width: 0; height: var(--z-control-height, 38px); padding: 0 14px;
-  border: 0; border-radius: var(--z-border-radius, 8px); outline: 0;
-  background: var(--z-input-bg, #587ec113); color: var(--z-color-text, #0e1726);
-  box-shadow: var(--z-input-shadow, none);
-  font-size: var(--z-font-size, 13px); font-weight: 600;
-  transition: background-color .16s, box-shadow .16s;
+  width: 100%; min-width: 0; height: var(--z-control-height); padding: 0 12px;
+  border: 0; border-radius: var(--radius-control); outline: 0;
+  background: var(--z-input-bg); color: var(--label);
+  box-shadow: var(--z-input-shadow);
+  font-size: var(--z-font-size); font-weight: 500;
+  transition: box-shadow var(--dur-hover) var(--ease-out), background-color var(--dur-hover) var(--ease-out);
 }
-.control:hover:not(:focus) { background: var(--z-input-hover-bg, #fff); box-shadow: var(--z-input-hover-shadow, none); }
-.control:focus { background: var(--z-input-active-bg, #fff); box-shadow: var(--z-input-active-shadow, none); }
-.control::placeholder { font-weight: 400; color: var(--z-color-text-quaternary, #5f6876); }
-.control[type=number] { appearance: textfield; -moz-appearance: textfield; }
+.control:hover:not(:focus) { box-shadow: var(--z-input-hover-shadow); }
+.control:focus { box-shadow: var(--z-input-active-shadow); }
+.control[aria-invalid=true] { box-shadow: inset 0 0 0 1px var(--red); }
+.control[aria-invalid=true]:focus { box-shadow: var(--z-input-error-active-shadow); }
+.control:disabled, .control[readonly] { background: var(--surface-fill); }
+.control::placeholder { font-weight: 400; color: var(--label-3); opacity: .85; }
+.control[type=number] { appearance: textfield; -moz-appearance: textfield; font-variant-numeric: tabular-nums; }
 .control[type=number]::-webkit-inner-spin-button, .control[type=number]::-webkit-outer-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
-textarea.control { height: auto; padding: 10px 14px; line-height: 1.6; resize: vertical; font-weight: 500; }
+textarea.control { height: auto; padding: 9px 12px; line-height: 1.6; resize: vertical; font-weight: 400; }
 textarea.control.mono { font-size: 12px; }
 html[data-theme='dark'] .control { color-scheme: dark; }
-.static-value {
-  display: flex; align-items: center; gap: 8px; height: var(--z-control-height, 38px); padding: 0 14px;
-  border-radius: var(--z-border-radius, 8px); background: var(--z-color-fill-quaternary, #f6f8fb);
-  font-weight: 600; color: var(--z-color-text, #0e1726);
-}
-.static-value svg { color: var(--z-color-text-tertiary, #535b67); }
-.switch-cell { display: flex; align-items: center; min-height: var(--z-control-height, 38px); }
+.switch-cell { display: flex; align-items: center; min-height: var(--z-control-height); }
 
-/* Degraded model chips */
-.models {
-  margin-bottom: 20px; padding: 14px 16px 16px;
-  border-radius: var(--z-border-radius, 8px); background: var(--z-color-fill-quaternary, #f6f8fb);
-  display: grid; gap: 12px;
-}
+/* ---------- Degraded-model chips (toggle buttons) ---------- */
+.models { margin-bottom: 20px; padding: 14px 16px 16px; border-radius: var(--radius-md); background: var(--surface-fill); display: grid; gap: 12px; }
 .models-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .models-head .help { flex: 1 1 200px; }
 .family { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 6px 12px; align-items: start; }
-.family-name { font-size: 12px; font-weight: 600; line-height: 30px; color: var(--z-color-text-tertiary, #535b67); }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.family-name { font-size: var(--text-footnote); font-weight: 600; line-height: 30px; color: var(--label-3); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
-  display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px 0 9px;
-  border: 1px solid var(--z-color-border, #d8e0ea); border-radius: 999px;
-  background: var(--z-card-bg, #fff); color: var(--z-color-text-secondary, #414b5a);
-  font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap;
-  cursor: pointer; user-select: none; transition: background-color .15s, border-color .15s, color .15s;
+  display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px 0 8px;
+  border-radius: var(--radius-pill); background: var(--surface); color: var(--label-2);
+  box-shadow: inset 0 0 0 1px var(--separator-strong);
+  font-size: var(--text-footnote); font-weight: 500; line-height: 1; white-space: nowrap;
+  cursor: pointer; user-select: none;
+  transition: background-color var(--dur-hover) var(--ease-out), box-shadow var(--dur-hover) var(--ease-out), color var(--dur-hover) var(--ease-out), transform var(--dur-press) var(--ease-out);
 }
-.chip:hover { border-color: var(--z-color-primary-border, #8493b9); }
-.chip.on { background: var(--z-color-primary-container, #f0f4fe); border-color: var(--z-color-primary-border, #8493b9); color: var(--z-color-primary-on-container, #4261b5); font-weight: 600; }
-.chip.missing { border-style: dashed; border-color: var(--z-color-warning-border, #a89169); color: var(--z-color-warning-text, #955900); background: var(--z-color-warning-container, #fef7eb); }
-.chip:has(input:focus-visible) { outline: 2px solid var(--z-control-outline, #8493b9); outline-offset: 2px; }
+.chip:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--label) 32%, transparent); color: var(--label); }
+.chip:active { transform: scale(var(--press-scale)); }
+.chip.on { background: var(--accent-tint); color: var(--accent-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); font-weight: 600; }
+.chip.missing { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--orange) 60%, transparent); color: var(--orange-text); background: var(--orange-tint); }
+.chip:has(input:focus-visible) { outline: 3px solid var(--focus-ring); outline-offset: 1px; }
 .chip.static { padding: 0 11px; cursor: default; }
-.chip.static:hover { border-color: var(--z-color-border, #d8e0ea); }
+.chip.static:hover { box-shadow: inset 0 0 0 1px var(--separator-strong); color: var(--label-2); }
+.chip.static:active { transform: none; }
 .tick {
-  display: grid; place-items: center; width: 14px; height: 14px; flex: none; border-radius: 50%;
-  box-shadow: inset 0 0 0 1.5px var(--z-color-border, #d8e0ea); color: var(--z-button-primary-color, #fff);
+  display: grid; place-items: center; width: 16px; height: 16px; flex: none; border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--separator-strong); color: var(--on-accent);
+  transition: background-color var(--dur-hover) var(--ease-out), box-shadow var(--dur-hover) var(--ease-out);
 }
-.chip.on .tick { background: var(--z-color-primary, #5983f4); box-shadow: none; }
+.tick svg { animation: tick-in var(--dur-spring) var(--spring-snappy); }
+@keyframes tick-in { from { opacity: 0; transform: scale(calc(var(--pop-scale) - .27)); } }
+.chip.on .tick { background: var(--accent); box-shadow: none; }
 .chip.missing .tick { box-shadow: inset 0 0 0 1.5px currentColor; }
 .chip.missing.on .tick { background: currentColor; }
-.chip.missing.on .tick svg { color: var(--z-color-warning-container, #fef7eb); }
+.chip.missing.on .tick svg { color: var(--surface); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
-/* Action options: one row per action */
-.options { display: grid; overflow: hidden; border: 1px solid var(--z-color-border, #d8e0ea); border-radius: var(--z-border-radius, 8px); }
+/* ---------- Action options: grouped rows ---------- */
+.options { display: grid; overflow: hidden; border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--separator); }
 .option {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 24px;
-  min-width: 0; padding: 14px 16px; transition: background-color .15s;
+  min-width: 0; padding: 14px 16px; transition: background-color var(--dur-hover) var(--ease-out);
 }
-.option + .option { border-top: 1px solid var(--z-color-border, #d8e0ea); }
-.option.on { background: var(--z-color-fill-quaternary, #f6f8fb); }
+.option + .option { border-top: 1px solid var(--separator); }
+.option.on { background: var(--accent-tint); }
 .option-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 280px; }
 .option-main :deep(label) { flex-direction: row-reverse; justify-content: space-between; min-height: 32px; }
 .option-main :deep(label > span:last-child) { white-space: normal; line-height: 1.5; }
-.normal-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 12px; }
+.normal-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 14px; }
 .normal-group .field-label { white-space: nowrap; font-size: 13px; }
 .normal-group .normal-select { flex: 0 1 340px; min-width: 200px; }
 .normal-group .help { flex-basis: 100%; }
-.rule-field { margin-bottom: 14px; }
+.rule-field { margin-bottom: 16px; }
 .detection-method-field { gap: 8px; margin-bottom: 20px; }
+/* Method switch: red marks the choice as consequential (audio probes a different model). */
 .method-toggle {
   display: inline-grid; grid-template-columns: 1fr 1fr; align-self: start; width: min(100%, 300px);
-  gap: 4px; padding: 3px; border: 1px solid #dc4046; border-radius: 10px;
-  color: var(--z-color-error-text, #b42328);
+  gap: 2px; padding: 2px; border-radius: 9px; box-shadow: inset 0 0 0 1px #dc4046;
+  color: var(--red-text);
 }
 .method-toggle button {
   display: flex; justify-content: center; align-items: center; gap: 7px;
-  min-height: 36px; padding: 0 6px; border: 0; border-radius: 7px;
+  min-height: 32px; padding: 0 6px; border: 0; border-radius: 7px;
   background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
+  /* Selection colour switches at once; only the press scale animates. */
+  transition: transform var(--dur-press) var(--ease-out);
 }
 .method-toggle button:hover { background: color-mix(in srgb, #dc4046 10%, transparent); }
+.method-toggle button:active { transform: scale(var(--press-scale)); }
 .method-toggle button[aria-pressed="true"] { background: #c42934; color: white; }
-.method-toggle button:focus-visible { outline: 2px solid #dc4046; outline-offset: 3px; }
+.method-toggle button:focus-visible { outline: 3px solid color-mix(in srgb, #dc4046 55%, transparent); outline-offset: 1px; }
 
-/* Trigger status */
-.stats { display: grid; gap: 6px; padding: 10px 14px; border-radius: var(--z-border-radius, 8px); background: var(--z-color-fill-quaternary, #f6f8fb); font-size: 12px; }
+/* ---------- Trigger status ---------- */
+.stats { display: grid; gap: 6px; padding: 10px 14px; border-radius: var(--radius-md); background: var(--surface-fill); font-size: var(--text-footnote); }
 .stats > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; align-items: baseline; }
-.stats dt { color: var(--z-color-text-tertiary, #535b67); }
-.stats dd { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--z-color-text, #0e1726); }
+.stats dt { color: var(--label-3); }
+.stats dd { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--label); }
 
-/* Schedule */
-.meta-line { display: flex; align-items: center; gap: 8px; margin-top: 18px; font-size: 12px; color: var(--z-color-text-secondary, #414b5a); }
-.meta-line b { font-weight: 600; color: var(--z-color-text, #0e1726); }
-.meta-line svg { color: var(--z-color-text-tertiary, #535b67); flex: none; }
-
-/* Fingerprint bank */
+/* ---------- Fingerprint bank ---------- */
 .source { user-select: all; overflow-wrap: anywhere; }
 .meta-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; overflow: hidden;
-  border: 1px solid var(--z-color-border, #d8e0ea); border-radius: var(--z-border-radius, 8px);
-  background: var(--z-color-border, #d8e0ea);
+  border-radius: var(--radius-md); background: var(--separator); box-shadow: 0 0 0 1px var(--separator);
 }
-.meta-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 10px 14px; background: var(--z-card-bg, #fff); }
-.meta-item dt { font-size: 12px; color: var(--z-color-text-tertiary, #535b67); }
-.meta-item dd { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--z-color-text, #0e1726); }
+.meta-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 10px 14px; background: var(--surface); }
+.meta-item dt { font-size: var(--text-footnote); color: var(--label-3); }
+.meta-item dd { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--label); }
 .meta-item dd.mono { font-size: 12px; user-select: all; }
 .update {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px;
-  margin-top: 16px; padding: 12px 16px; border-radius: var(--z-border-radius, 8px);
-  background: var(--z-color-info-container, #f2f5fe); color: var(--z-color-info-on-container, #4261b5);
+  margin-top: 16px; padding: 12px 16px; border-radius: var(--radius-md);
+  background: var(--accent-tint); color: var(--accent-text);
+  animation: panel-in var(--dur-spring) var(--spring-smooth);
 }
-.update-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.update-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: var(--text-footnote); line-height: 1.6; overflow-wrap: anywhere; }
 .update-text b { font-size: 13px; font-weight: 600; }
 .bank-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 20px; margin-top: 16px; }
 .link-toggle {
-  display: inline-flex; align-items: center; gap: 4px; padding: 4px 0; border: 0; background: none; cursor: pointer;
-  font-size: 12px; color: var(--z-color-primary-text, #4d71d2);
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 2px; border: 0; border-radius: var(--radius-sm); background: none; cursor: pointer;
+  font-size: var(--text-footnote); font-weight: 500; color: var(--accent-text);
 }
-.link-toggle:hover { color: var(--z-color-primary-text-hover, #5c75b0); }
-.link-toggle:focus-visible { outline: 2px solid var(--z-control-outline, #8493b9); outline-offset: 2px; border-radius: 4px; }
-.link-toggle svg { transition: transform .15s; }
+.link-toggle:hover { text-decoration: underline; text-underline-offset: 3px; }
+.link-toggle svg { transition: transform var(--dur-spring) var(--spring-snappy); }
 .link-toggle .flipped { transform: rotate(180deg); }
-.model-list { margin-top: 12px; padding: 12px; border-radius: var(--z-border-radius, 8px); background: var(--z-color-fill-quaternary, #f6f8fb); }
+.model-list { margin-top: 12px; padding: 12px; border-radius: var(--radius-md); background: var(--surface-fill); animation: panel-in var(--dur-pop) var(--ease-out); }
 
-/* Backup */
-.export { display: grid; gap: 10px; margin-top: 16px; }
+/* ---------- Backup ---------- */
+.export { display: grid; gap: 10px; margin-top: 16px; animation: panel-in var(--dur-spring) var(--spring-smooth); }
 .json { min-height: 160px; }
 
-@media (min-width: 600px) {
-  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (min-width: 1200px) {
-  .grid, .meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
+@media (prefers-reduced-motion: reduce) { .tick svg { animation: none; } }
+@media (min-width: 600px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1200px) { .grid, .meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 599px) {
-  .savebar { padding: 10px 12px 10px 14px; border-radius: var(--z-border-radius, 8px); }
+  .savebar { padding: 10px 12px 10px 14px; border-radius: var(--radius-md); }
   .savebar p { display: none; }
   .savebar-text { flex-basis: auto; }
   .savebar-actions { gap: 8px; }
+  .save-state { min-width: 0; }
   .family { grid-template-columns: minmax(0, 1fr); }
   .family-name { line-height: 1.5; }
   .models { padding: 12px; }

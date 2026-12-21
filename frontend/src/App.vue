@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
+import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
@@ -8,8 +8,10 @@ import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZTable, type TableColumn, type TableSort } from '@codex-proxy/ui/table'
 import { ZPagination } from '@codex-proxy/ui/pagination'
 import { ZDialog } from '@codex-proxy/ui/dialog'
+import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
 import Settings from './components/Settings.vue'
+import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
 import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
@@ -18,7 +20,10 @@ type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
 type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
 
 const tab = ref('accounts'), loading = ref(true), busy = ref(false), error = ref(''), notice = ref('')
+// Which action is running, so only the control that started it shows a spinner.
+const pending = ref(''), loadFailed = ref(false), scrolled = ref(false)
 const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }]
+const tabIndex = computed(() => Math.max(0, tabs.findIndex(t => t.key === tab.value)))
 const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
@@ -105,6 +110,11 @@ const degradedCount = computed(() => accounts.value.filter(a => a.supported && r
 const noMatchCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'no_match').length)
 const untestedCount = computed(() => accounts.value.filter(a => a.supported && !jobOf(a)).length)
 const listMode = computed(() => queueOnly.value ? 'queue' : resultFilter.value === 'degraded' ? 'degraded' : resultFilter.value ? '' : 'all')
+const filtersActive = computed(() => !!(search.value.trim() || plan.value || state.value || group.value || resultFilter.value || queueOnly.value))
+function clearFilters() { search.value=''; plan.value=''; state.value=''; group.value=''; resultFilter.value=''; queueOnly.value=false }
+const historyFiltersActive = computed(() => !!(historySearch.value.trim() || historyVerdict.value || historyPlan.value))
+function clearHistoryFilters() { historySearch.value=''; historyVerdict.value=''; historyPlan.value='' }
+const firstLoad = computed(() => loading.value && !accounts.value.length)
 const enabledPlans = computed(() => config.value?.schedules?.filter(p => p.schedule.enabled) ?? [])
 const firstPlan = computed(() => enabledPlans.value.find(p => scheduleStates.value[p.id]?.nextDue === nextDue.value) ?? enabledPlans.value[0])
 const autoEnabled = computed(() => !!enabledPlans.value.length || !!config.value?.schedule.enabled)
@@ -171,7 +181,7 @@ watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.len
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
-const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:250},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:90},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:140},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:128},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:280},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:270}]
+const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:250},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:90},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:140},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:128},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:280},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:304}]
 const mobileSortOptions = [{value:'',label:'默认排序'}, ...columns.filter(c => c.sortable).flatMap(c => [
   { value:c.key, label:c.label + '升序' }, { value:'-' + c.key, label:c.label + '降序' },
 ])]
@@ -338,8 +348,9 @@ async function poll() {
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
 async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
-async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; scheduleStates.value=b.scheduleStates??{}; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
+async function action(fn: () => Promise<void>, key = '') { if(busy.value) return; busy.value=true; pending.value=key; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; pending.value=''; schedulePoll(0) } }
+async function load() { loading.value=true; loadFailed.value=false; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; scheduleStates.value=b.scheduleStates??{}; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { loadFailed.value=true; error.value=(e as Error).message } finally { loading.value=false } }
+async function retryLoad() { error.value=''; await load(); schedulePoll(0) }
 function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
 async function submit() {
   await action(async () => {
@@ -354,9 +365,9 @@ async function submit() {
     selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
     await refreshJobs()
     notice.value='检测任务已保存，已请求立即执行。'
-  })
+  }, 'submit')
 }
-async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
+async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }, 'save') }
 async function runPlan(id:string) {
   await action(async () => {
     const key='plan:'+id
@@ -368,22 +379,22 @@ async function runPlan(id:string) {
     if(state.error) throw new Error(state.error)
     notice.value=`已提交 ${state.submitted} 个账户，跳过 ${state.busy} 个正在检测的账户。定时时间保持不变。`
     if(state.submitted){dispatchAfter=0; void dispatchQueue()}
-  })
+  }, 'run:'+id)
 }
 async function downgrade() {
   await action(async () => {
     await api.downgrade(revision.value)
     await load()
     notice.value='已清理在线指纹库和定时计划，可切换到 2.2.1。'
-  })
+  }, 'downgrade')
 }
-async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }) }
-async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }) }
-async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }) }
-async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }) }
+async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }, 'bank:'+operation) }
+async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
+async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
+async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }, 'delete:'+id) }
 function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
-async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }) }
-async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
+async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
+async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
 const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
@@ -440,7 +451,7 @@ async function moveSelected() {
     } else {
       notice.value = summary
     }
-  })
+  }, 'move-selected')
 }
 async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
   await action(async () => {
@@ -448,46 +459,55 @@ async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: st
     await loadAccounts()
     const name = a.email || a.name
     notice.value = moved ? `已将 ${name} 移入「${groupName(id)}」。` : `${name} 已在「${groupName(id)}」。`
-  })
+  }, `move:${a.id}:${group}`)
 }
-async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
+async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-group') }
+// The toolbar shows its separator only once content scrolls beneath it.
+const sentinel = ref<HTMLElement>()
+let toolbarObserver: IntersectionObserver | undefined
+onMounted(() => {
+  if (!sentinel.value || typeof IntersectionObserver === 'undefined') return
+  toolbarObserver = new IntersectionObserver(([entry]) => { scrolled.value = !entry?.isIntersecting })
+  toolbarObserver.observe(sentinel.value)
+})
 onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await load(); schedulePoll(0) })
-onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
+onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
 
 <template>
   <main class="app">
-    <header class="topbar">
-      <nav class="nav-tabs" aria-label="检测插件导航">
+    <div ref="sentinel" class="toolbar-sentinel" aria-hidden="true" />
+    <header class="topbar" :class="{ scrolled }">
+      <nav class="nav-tabs" aria-label="检测插件导航" :style="{ '--tab-index': tabIndex, '--tab-count': tabs.length }">
+        <span class="nav-thumb" aria-hidden="true" />
         <button v-for="t in tabs" :key="t.key" type="button" class="nav-tab" :class="{ active: tab===t.key }" :aria-current="tab===t.key ? 'page' : undefined" @click="tab=t.key"><component :is="t.icon" :size="16" aria-hidden="true" /><span>{{ t.label }}</span></button>
       </nav>
       <span v-if="banks" class="bank-chip" :title="`指纹库提交 ${banks.active.commit}`">指纹库 <code class="mono">{{ banks.active.commit.slice(0,7) }}</code><span aria-hidden="true">·</span>{{ banks.active.models.length }} 个模型</span>
     </header>
 
-    <div v-if="error" class="notice tone-danger flash" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ error }}</span><button type="button" class="flash-close" aria-label="关闭错误提示" @click="error=''"><X :size="15" /></button></div>
-    <div v-if="notice" class="notice tone-success flash" role="status"><CircleCheck :size="16" aria-hidden="true" /><span>{{ notice }}</span><button type="button" class="flash-close" aria-label="关闭提示" @click="notice=''"><X :size="15" /></button></div>
-    <p v-if="loading" class="loading-line">正在读取账户与插件配置…</p>
+    <ToastRegion :error="error" :notice="notice" @close-error="error=''" @close-notice="notice=''" />
+    <p v-if="loading" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户与插件配置…</p>
 
-    <template v-if="tab==='accounts'">
-      <section class="overview" aria-label="账户概览">
+    <div v-if="tab==='accounts'" key="accounts" class="view">
+      <section class="overview" aria-label="账户概览" :aria-busy="firstLoad || undefined">
         <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: listMode==='all' }" :aria-pressed="listMode==='all'" :aria-label="`全部账户 ${accounts.length}`" aria-describedby="ov-all-foot" @click="resultFilter='';queueOnly=false">
           <span class="ov-head"><span class="ov-icon"><Users :size="15" /></span><span class="ov-label">全部账户</span></span>
-          <span class="ov-value tabular">{{ accounts.length }}</span>
+          <span class="ov-value tabular"><span v-if="firstLoad" class="skeleton" aria-hidden="true" /><template v-else>{{ accounts.length }}</template></span>
           <span id="ov-all-foot" class="ov-foot">可检测 {{ detectable }} · 已停用 {{ disabledCount }}</span>
         </button>
         <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='queue' }, activeJobs ? 'tone-primary' : '']" :aria-pressed="listMode==='queue'" :aria-label="`检测队列 ${activeJobs}`" aria-describedby="ov-queue-foot" @click="resultFilter='';queueOnly=true">
           <span class="ov-head"><span class="ov-icon"><Activity :size="15" /></span><span class="ov-label">检测队列</span></span>
-          <span class="ov-value tabular">{{ activeJobs }}</span>
+          <span class="ov-value tabular"><span v-if="firstLoad" class="skeleton" aria-hidden="true" /><template v-else>{{ activeJobs }}</template></span>
           <span id="ov-queue-foot" class="ov-foot">{{ activeJobs ? `进行中 ${runningJobs} · 排队 ${activeJobs - runningJobs}` : '当前空闲' }}</span>
         </button>
         <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='degraded' }, degradedCount ? 'tone-danger' : '']" :aria-pressed="listMode==='degraded'" :aria-label="`确认降智 ${degradedCount}`" aria-describedby="ov-degraded-foot" @click="resultFilter='degraded';queueOnly=false">
           <span class="ov-head"><span class="ov-icon"><ShieldAlert :size="15" /></span><span class="ov-label">确认降智</span></span>
-          <span class="ov-value tabular">{{ degradedCount }}</span>
+          <span class="ov-value tabular"><span v-if="firstLoad" class="skeleton" aria-hidden="true" /><template v-else>{{ degradedCount }}</template></span>
           <span id="ov-degraded-foot" class="ov-foot">未降智 {{ noMatchCount }} · 未检测 {{ untestedCount }}</span>
         </button>
         <div class="ov-tile ov-status schedule-tile" :class="autoEnabled ? 'tone-success' : ''">
           <span class="ov-head"><span class="ov-icon"><CalendarClock :size="15" /></span><span class="ov-label">定时检测</span><span v-if="autoEnabled" class="pill dot tone-success">已开启</span></span>
-          <span class="ov-value ov-text" :class="{ off: !autoEnabled }" :title="autoTitle">{{ autoPeriod }}</span>
+          <span class="ov-value ov-text" :class="{ off: !autoEnabled }" :title="autoTitle"><span v-if="firstLoad" class="skeleton wide" aria-hidden="true" /><template v-else>{{ autoPeriod }}</template></span>
           <span class="ov-foot next-run" :title="nextRun != null ? `下次自动检测：${date(nextRun)}` : '当前没有待执行的自动检测'">下次检测 <span v-if="firstPlan" class="plan-next-name" :title="firstPlan.name">{{ firstPlan.name }}</span> <b>{{ runWhen }}</b></span>
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
@@ -516,24 +536,24 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <ZSelect v-model="resultFilter" class="list-filter" :options="resultOptions" aria-label="检测结果筛选" @change="queueOnly=false" />
           </div>
           <div class="list-actions">
-            <div v-if="selectedAccounts.length > 1" class="move-actions">
+            <Transition name="ui-reveal"><div v-if="selectedAccounts.length > 1" class="move-actions" role="group" aria-label="批量移组">
               <ZButton v-for="option in moveOptions" :key="option.group" size="small" :class="option.group"
                 :title="option.hint" :disabled="busy || !option.rows.length"
                 @click="openMove(option.group, option.target, option.rows)">{{ option.label }}</ZButton>
-            </div>
-            <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
+            </div></Transition>
+            <ZButton :disabled="busy" :loading="pending==='refresh-accounts'" @click="action(loadAccounts,'refresh-accounts')"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
             <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
-        <div v-if="activeJobs" class="queue-bar">
+        <Transition name="ui-reveal"><div v-if="activeJobs" class="queue-bar" role="region" aria-label="检测队列">
           <span class="queue-text"><Activity :size="15" aria-hidden="true" /><span>队列中 <b class="tabular">{{ activeJobs }}</b> 个检测任务</span><span class="queue-parts">{{ queueBreakdown }}</span></span>
           <span class="queue-actions">
-            <ZButton v-if="manualJobs" size="small" :disabled="busy" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
-            <ZButton v-if="scheduledJobs" size="small" :disabled="busy" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
-            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
+            <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
+            <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
+            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
           </span>
-        </div>
-        <div class="selection-bar">
+        </div></Transition>
+        <div class="selection-bar" :class="{ 'has-selection': selectedAccounts.length }">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
           <span class="selection-count">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
           <ZButton v-if="selected.length" size="small" variant="text" :disabled="busy" @click="selected=[]">清空选择</ZButton>
@@ -541,6 +561,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
         <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
+          <template #empty>
+            <ZEmpty v-if="loadFailed" :icon="CircleAlert" title="无法读取账户" description="与宿主的连接没有返回数据，请稍后重新读取。" surface="none" class="table-empty"><template #action><ZButton size="small" :loading="loading" @click="retryLoad"><template #icon><RotateCcw :size="14" /></template>重新读取</ZButton></template></ZEmpty>
+            <ZEmpty v-else-if="accounts.length" :icon="SearchX" title="没有匹配的账户" description="调整搜索词或筛选条件后再试。" surface="none" class="table-empty"><template v-if="filtersActive" #action><ZButton size="small" @click="clearFilters">清除全部筛选</ZButton></template></ZEmpty>
+            <ZEmpty v-else :icon="Users" title="暂无账户" description="在 CPR 中添加账户后，会在这里列出可检测的账户。" surface="none" class="table-empty" />
+          </template>
           <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="busy || (!selected.includes(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
@@ -568,19 +593,21 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <template #actions="{row}">
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
-              <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
-              <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
-              <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton>
+              <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :loading="pending===`move:${row.id}:normal`" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
+              <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :loading="pending===`move:${row.id}:degraded`" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
+              <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
           </template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="page" v-model:page-size="pageSize" :total="filtered.length" :page-sizes="[10,20,50,100]" /></div>
       </section>
-    </template>
+    </div>
 
-    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <div v-else-if="tab==='settings' && config && banks" key="settings" class="view">
+    <Settings :key="settingsKey" :pending="pending" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    </div>
 
-    <template v-if="tab==='history'">
+    <div v-else-if="tab==='history'" key="history" class="view">
       <section class="overview overview-history" aria-label="检测记录概览">
         <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: !historyVerdict }" :aria-pressed="!historyVerdict" :aria-label="`全部记录 ${jobs.length}`" @click="historyVerdict=''">
           <span class="ov-head"><span class="ov-icon"><ListChecks :size="15" /></span><span class="ov-label">全部记录</span></span>
@@ -608,17 +635,21 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </div>
           <div class="list-actions">
             <span class="list-hint">保留各轮概率、参数及指纹库版本</span>
-            <ZButton :disabled="busy" @click="action(refreshJobs)"><template #icon><RefreshCw :size="15" /></template>刷新</ZButton>
+            <ZButton :disabled="busy" :loading="pending==='refresh-history'" @click="action(refreshJobs,'refresh-history')"><template #icon><RefreshCw :size="15" /></template>刷新</ZButton>
           </div>
         </div>
-        <div class="selection-bar">
+        <div class="selection-bar" :class="{ 'has-selection': selectedHistory.length }">
           <ZCheckbox :model-value="allHistory" :disabled="!historyCandidates.length || busy" :label="allHistory ? '取消全选' : `全选筛选结果（${historyCandidates.length}）`" @change="selectHistoryAll" />
           <span class="selection-count">已选 <b>{{ selectedHistory.length }}</b> 条 · 匹配 <b>{{ history.length }}</b> 条</span>
           <ZButton v-if="historySelected.length" size="small" variant="text" @click="historySelected=[]">清空选择</ZButton>
           <ZButton v-if="historyVerdict" size="small" variant="text" @click="historyVerdict=''">清除结论筛选</ZButton>
-          <span class="selection-tail"><ZButton type="danger" size="small" :disabled="busy || !selectedHistory.length" @click="openDelete(selectedHistory.map(j=>j.id))">删除所选（{{ selectedHistory.length }}）</ZButton></span>
+          <span class="selection-tail"><ZButton type="danger" variant="plain" size="small" :disabled="busy || !selectedHistory.length" @click="openDelete(selectedHistory.map(j=>j.id))">删除所选（{{ selectedHistory.length }}）</ZButton></span>
         </div>
         <ZTable class="history-table" :columns="historyColumns" :data="visibleHistory" :row-key="j=>j.id" empty-text="还没有检测记录">
+          <template #empty>
+            <ZEmpty v-if="jobs.length && historyFiltersActive" :icon="SearchX" title="没有匹配的检测记录" description="调整搜索词或筛选条件后再试。" surface="none" class="table-empty"><template #action><ZButton size="small" @click="clearHistoryFilters">清除全部筛选</ZButton></template></ZEmpty>
+            <ZEmpty v-else :icon="History" title="还没有检测记录" description="在账户检测中选择账户并开始检测后，结果会保存在这里。" surface="none" class="table-empty" />
+          </template>
           <template #select="{row}"><ZCheckbox :model-value="historySelected.includes(row.id)" :disabled="!historyDeletable(row) || busy" :aria-label="`选择 ${row.accountName} 的检测记录 ${date(row.createdAt)}`" @change="checked=>selectHistoryOne(row.id,checked)" /></template>
           <template #account="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.accountName || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.accountName">{{ row.accountName }}</b><small class="mono" :title="row.id">{{ row.accountId }}</small></div></div></template>
           <template #result="{row}">
@@ -641,11 +672,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <span class="src-pill detection-source" :class="`src-${row.source}`">{{ sourceLabel(row.source, row.triggerCode, row.plan?.name) }}</span>
             </div>
           </template>
-          <template #actions="{row}"><div class="row-actions"><ZButton size="small" variant="text" :disabled="busy" @click="openReport(row.id)">报告</ZButton><ZButton v-if="active(row)" size="small" variant="text" :disabled="busy" @click="cancel(row.id)">取消</ZButton><ZButton v-else size="small" variant="text" :disabled="busy || !historyDeletable(row)" @click="remove(row.id)">删除</ZButton></div></template>
+          <template #actions="{row}"><div class="row-actions"><ZButton size="small" variant="text" :disabled="busy" :loading="pending===`report:${row.id}`" @click="openReport(row.id)">报告</ZButton><ZButton v-if="active(row)" size="small" variant="text" :disabled="busy" :loading="pending===`cancel:${row.id}`" @click="cancel(row.id)">取消</ZButton><ZButton v-else size="small" variant="text" class="row-delete" :disabled="busy || !historyDeletable(row)" :loading="pending===`delete:${row.id}`" @click="remove(row.id)">删除</ZButton></div></template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="historyPage" v-model:page-size="historySize" :total="history.length" :page-sizes="[10,20,50,100]" /></div>
       </section>
-    </template>
+    </div>
 
     <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
@@ -657,7 +688,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户已在目标分组或暂不可移组，将跳过。</p>
         <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部原分组，调度状态保持不变。</span></div>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="moveSelected">确认移组</ZButton></template>
+      <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='move-selected'" :disabled="busy" @click="moveSelected">确认移组</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
@@ -675,7 +706,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="submit">加入检测队列</ZButton></template>
+      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
@@ -683,7 +714,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div class="dlg-lead">确定删除已选的 <b class="tabular">{{ deleteIds.length }}</b> 条检测记录？</div>
         <ul class="dlg-notes"><li>只删除历史与报告，不会恢复已停用账户，也不会改变账户分组或调度状态。</li><li>正在执行或等待关闭调度、移组的记录不会被删除。</li></ul>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="deleteOpen=false">取消</ZButton><ZButton type="danger" :loading="busy" @click="removeSelected">删除 {{ deleteIds.length }} 条</ZButton></template>
+      <template #footer><ZButton :disabled="busy" @click="deleteOpen=false">取消</ZButton><ZButton type="danger" :loading="pending==='delete-selected'" :disabled="busy" @click="removeSelected">删除 {{ deleteIds.length }} 条</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="reportOpen" title="检测报告" width="60rem">
@@ -695,7 +726,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <b>{{ report.accountName }}</b>
               <span class="rpt-who-meta"><span class="src-pill" :class="`src-${report.source || 'manual'}`">{{ sourceLabel(report.source, report.trigger?.code, report.plan?.name) }}</span><span class="mono" :title="report.id">{{ report.accountId }}</span></span>
             </div>
-            <ZButton size="small" :disabled="busy" @click="openReport(report.id)"><template #icon><RefreshCw :size="14" /></template>刷新报告</ZButton>
+            <ZButton size="small" :disabled="busy" :loading="pending===`report:${report.id}`" @click="openReport(report.id)"><template #icon><RefreshCw :size="14" /></template>刷新报告</ZButton>
           </div>
           <div class="rpt-verdict" :class="`tone-${verdictTone(shownVerdict(report))}`">
             <div class="rpt-verdict-main">
@@ -732,8 +763,8 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </dl>
         </section>
 
-        <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" @click="retryDisable(report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
-        <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" @click="retryGroup(report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
+        <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-disable'" @click="retryDisable(report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
+        <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-group'" @click="retryGroup(report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
 
         <section class="rpt-section">
           <div class="rpt-section-head">
@@ -766,7 +797,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <dl class="rpt-kv grid">
                 <div v-for="[k,v] in snapshot" :key="k"><dt>{{ k }}</dt><dd :class="{ mono: /模型|提交/.test(k) }">{{ v }}</dd></div>
               </dl>
-              <details class="rpt-json"><summary>原始 JSON</summary><pre>{{ JSON.stringify({plan:report.plan,config:report.config,bankHash:report.bankHash,bankCommit:report.bankCommit,engineCommit:report.engineCommit},null,2) }}</pre></details>
+              <details class="rpt-json disclosure"><summary>原始 JSON</summary><pre>{{ JSON.stringify({plan:report.plan,config:report.config,bankHash:report.bankHash,bankCommit:report.bankCommit,engineCommit:report.engineCommit},null,2) }}</pre></details>
             </div>
           </details>
           <details class="rpt-fold" :open="report.status === 'failed'">

@@ -1,0 +1,107 @@
+/*
+ * Motion. See docs/ui-design-spec.md section 7.
+ * Every transform here reads its travel from tokens (--shift-*, --pop-scale),
+ * which prefers-reduced-motion sets to zero, leaving opacity cross-fades.
+ */
+
+/* Reveal: inline content that appears in place (queue bar, bulk actions).
+   It leaves at once: fading out while still holding its space would only
+   delay the layout change that follows. */
+.ui-reveal-enter-active {
+  transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-spring) var(--spring-smooth);
+}
+.ui-reveal-enter-from { opacity: 0; transform: translateY(calc(-1 * var(--shift-sm))); }
+
+/* Fade: content swaps where movement would only distract (tab and section changes). */
+.ui-fade-enter-active { transition: opacity var(--dur-pop) var(--ease-out); }
+.ui-fade-leave-active { transition: opacity var(--dur-exit) var(--ease-in); }
+.ui-fade-enter-from, .ui-fade-leave-to { opacity: 0; }
+
+/* Toast: floats in from its edge, leaves faster than it came. */
+.ui-toast-enter-active {
+  transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-spring) var(--spring-snappy);
+}
+.ui-toast-leave-active {
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
+}
+.ui-toast-enter-from { opacity: 0; transform: translateY(calc(-1 * var(--shift-md))) scale(var(--pop-scale)); }
+.ui-toast-leave-to { opacity: 0; transform: scale(var(--pop-scale)); }
+.ui-toast-move { transition: transform var(--dur-spring) var(--spring-smooth); }
+
+/*
+ * @codex-proxy/ui dialog. The library scopes its own 180 ms ease; the extra
+ * attribute selectors outrank that scoped rule without !important.
+ */
+[role=presentation].z-modal-enter-active,
+[role=presentation].z-modal-leave-active { transition: opacity var(--dur-pop) var(--ease-out); }
+[role=presentation].z-modal-leave-active { transition-duration: var(--dur-exit); }
+[role=presentation].z-modal-enter-active .z-modal-panel[aria-modal] {
+  transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-sheet) var(--spring-smooth);
+}
+[role=presentation].z-modal-leave-active .z-modal-panel[aria-modal] {
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
+}
+[role=presentation].z-modal-enter-from .z-modal-panel[aria-modal] {
+  opacity: 0; transform: translateY(var(--shift-md)) scale(var(--pop-scale));
+}
+[role=presentation].z-modal-leave-to .z-modal-panel[aria-modal] {
+  opacity: 0; transform: scale(calc((1 + var(--pop-scale)) / 2));
+}
+
+/* @codex-proxy/ui menus (select, popover): grow from the trigger edge. */
+.z-slide-fade-enter-active {
+  transform-origin: top center;
+  transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-spring) var(--spring-snappy), translate var(--dur-spring) var(--spring-snappy);
+}
+.z-slide-fade-leave-active { transition: opacity var(--dur-exit) var(--ease-in); }
+.z-slide-fade-enter-from {
+  opacity: 0;
+  translate: 0 calc(-1 * var(--shift-sm));
+  transform: scale(var(--pop-scale));
+}
+
+/* Skeleton placeholders: a soft sheen that stops under Reduce Motion. */
+.skeleton {
+  display: inline-block; min-width: 2em; height: 1em; border-radius: var(--radius-sm);
+  vertical-align: middle; color: transparent !important;
+  background: linear-gradient(90deg, var(--fill-1) 0%, var(--fill-2) 50%, var(--fill-1) 100%) 0 0 / 200% 100%;
+  animation: skeleton-sheen 1.6s ease-in-out infinite;
+}
+@keyframes skeleton-sheen { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+/* Activity dot on in-progress status pills. */
+@keyframes status-pulse { 50% { opacity: .3; } }
+
+/* Spinners for our own inline loaders. */
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { animation: spin .9s linear infinite; }
+
+/* Error attention: one short horizontal nudge on a field that failed validation. */
+@keyframes field-nudge {
+  0%, 100% { transform: none; }
+  25% { transform: translateX(calc(-1 * var(--shift-sm))); }
+  75% { transform: translateX(var(--shift-sm)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Indefinite loops become static states; state colour and text remain. */
+  .skeleton { animation: none; background: var(--fill-2); }
+  .spin, .animate-spin { animation: none !important; }
+  .pill.pulse::before { animation: none !important; }
+  /* Selection moves without travel: the thumb jumps, the label colour still changes. */
+  .nav-thumb { transition: none !important; }
+  /* Library rules that used `transition: none` now cross-fade instead. */
+  .z-fade-enter-active, .z-fade-leave-active { transition: opacity var(--dur-pop) ease-out; }
+}
+
+/* Materials fall back to opaque fills where transparency is reduced or unsupported. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root { --material: var(--material-solid); --material-raised: var(--surface-raised); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --material: var(--material-solid); --material-raised: var(--surface-raised); --blur-material: none; }
+}
+@media (prefers-contrast: more) {
+  :root { --separator: var(--separator-strong); --hairline: rgb(0 0 0 / 30%); --label-3: var(--label-2); }
+  :root[data-theme=dark] { --hairline: rgb(255 255 255 / 30%); }
+}
