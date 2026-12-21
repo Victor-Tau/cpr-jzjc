@@ -9,6 +9,7 @@
 | `backend/` | Rust 插件进程、宿主交互、检测调度与状态管理 |
 | `frontend/` | Vue / TypeScript 插件管理页面 |
 | `backend/src/lmfpd/` | lm-detector Rust SDK 评分代码（上游文件，仅调整模块路径） |
+| `backend/src/manager/schedules.rs` | 多计划时钟、优先级、去重与立即执行 |
 | `backend/src/engine.rs` | 进程内评分：挑战生成、样本校验、评分结果转换 |
 | `vendor/lmfpd/` | 内置 lm-detector 参考库（`bundle.json`）、检测器（`shared_detector.bin`）、来源与原始许可 |
 | `scripts/` | 打包、许可证收集及回归验证 |
@@ -155,6 +156,8 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | 方法 | 相对路径 | 用途 |
 | --- | --- | --- |
 | GET | `api/bootstrap` / `api/accounts` / `api/models?keyId=...` | 配置、账户与可见模型目录 |
+| POST | `api/schedules/run` | `{id, revision, requestId}` 使用已保存的计划执行一次，返回本轮统计，保留定时点 |
+| POST | `api/banks/downgrade` | `{confirm:"2.2.1", revision}` 等任务完成后清理多计划和扩展存储，为降级做准备 |
 | POST | `api/config/preview` | `{config}` 校验及补齐默认值，只预览 |
 | POST | `api/config` | `{config, revision}` 保存配置，拒绝覆盖冲突版本 |
 | POST | `api/submit` | `{accountIds, requestId}` 幂等提交 |
@@ -165,6 +168,8 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |
 | POST | `api/move-normal` / `api/move-degraded` | 单个账户传 `{accountId}`，返回 `{moved}`。批量传 `{accountIds, targetGroupId}`，每批 1–1000 个不同 ID，目标须与当前配置一致，返回 `{movedIds}` 供页面刷新后核对 |
 | POST | `api/banks/check` / `api/banks/apply` / `api/banks/rollback` / `api/banks/builtin` | 检查、应用、回退或恢复内置库 |
+
+2.3.0 起，`config.schedules` 是计划数组。每项包含 `id`、`name`、`priority`、`schedule`、`detection` 和 `autoRestore`。空计划列表可省略。旧单计划从 `config.schedule` 迁移。管理页面通过 `api/bootstrap`、`api/jobs` 和 `api/progress` 的 `scheduleStates` 按 ID 读取下次时间、上次执行和跳过统计。历史记录中的 `plan` 保留提交时的计划信息。更新内置数据时需保证旧版无分片的任务引用仍可读取，2.2.1 数据保存在 `vendor/lmfpd/legacy/`。
 
 1.14.0 起，`api/bootstrap`、`api/jobs` 与 `api/progress` 附带 `errorTrigger` 请求日志触发状态（最近读取、最近命中、累计触发次数与读取错误）。
 

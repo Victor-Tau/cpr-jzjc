@@ -116,6 +116,67 @@ pub enum DetectionMethod {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Config {
+    #[serde(flatten)]
+    pub detection: DetectionConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<Plan>,
+    /// Request-log error codes that should enqueue an immediate detection.
+    pub trigger_error_codes: Vec<TriggerCode>,
+    pub trigger_plans: Vec<String>,
+    pub trigger_groups: Vec<String>,
+    /// Empty keeps the original memberships for log-triggered probes.
+    pub trigger_pending_group_id: String,
+    pub trigger_auto_restore: bool,
+    /// Minimum minutes between two log-triggered checks of one account.
+    #[serde(default = "default_trigger_cooldown")]
+    pub trigger_cooldown_minutes: u32,
+    /// Legacy (<1.15) field, kept so old configs and exports still parse.
+    pub retention_days: u32,
+    /// Number of most recent detection records kept for each account.
+    #[serde(default = "default_retention_per_account")]
+    pub retention_per_account: u32,
+    pub schedule: Schedule,
+    pub auto_check_updates: bool,
+    pub update_interval_hours: u32,
+    pub mirror_prefix: String,
+}
+// Retain the flat configuration wire format used by existing backups and reports.
+impl std::ops::Deref for Config {
+    type Target = DetectionConfig;
+    fn deref(&self) -> &DetectionConfig {
+        &self.detection
+    }
+}
+impl std::ops::DerefMut for Config {
+    fn deref_mut(&mut self) -> &mut DetectionConfig {
+        &mut self.detection
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plan {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub priority: u32,
+    pub schedule: Schedule,
+    pub detection: DetectionConfig,
+    #[serde(default)]
+    pub auto_restore: bool,
+}
+impl Plan {
+    pub fn config(&self) -> Config {
+        Config {
+            detection: self.detection.clone(),
+            schedule: self.schedule.clone(),
+            ..Config::default()
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DetectionConfig {
     pub request_model: String,
     pub key_id: String,
     pub temperature: Option<f64>,
@@ -130,16 +191,6 @@ pub struct Config {
     /// Group used by the "移回正常" action; empty disables it.
     #[serde(default)]
     pub normal_group_id: String,
-    /// Request-log error codes that should enqueue an immediate detection.
-    pub trigger_error_codes: Vec<TriggerCode>,
-    pub trigger_plans: Vec<String>,
-    pub trigger_groups: Vec<String>,
-    /// Empty keeps the original memberships for log-triggered probes.
-    pub trigger_pending_group_id: String,
-    pub trigger_auto_restore: bool,
-    /// Minimum minutes between two log-triggered checks of one account.
-    #[serde(default = "default_trigger_cooldown")]
-    pub trigger_cooldown_minutes: u32,
     pub aliases: BTreeMap<String, String>,
     pub low_confidence_percent: f64,
     pub degraded_percent: f64,
@@ -151,15 +202,6 @@ pub struct Config {
     pub auto_disable: bool,
     pub auto_move_group: bool,
     pub target_group_id: String,
-    /// Legacy (<1.15) field, kept so old configs and exports still parse.
-    pub retention_days: u32,
-    /// Number of most recent detection records kept for each account.
-    #[serde(default = "default_retention_per_account")]
-    pub retention_per_account: u32,
-    pub schedule: Schedule,
-    pub auto_check_updates: bool,
-    pub update_interval_hours: u32,
-    pub mirror_prefix: String,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
     /// lm-detector challenges per round (1–3). Three valid replies give a calibrated confidence; fewer give a
@@ -179,7 +221,7 @@ fn default_retention_per_account() -> u32 {
 fn default_trigger_cooldown() -> u32 {
     30
 }
-impl Default for Config {
+impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             request_model: "gpt-6.1-sol".into(),
@@ -192,12 +234,6 @@ impl Default for Config {
             detection_method: DetectionMethod::Fingerprint,
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
-            trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
-            trigger_plans: vec![],
-            trigger_groups: vec![],
-            trigger_pending_group_id: String::new(),
-            trigger_auto_restore: false,
-            trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
             degraded_percent: 90.0,
@@ -209,14 +245,28 @@ impl Default for Config {
             auto_disable: false,
             auto_move_group: false,
             target_group_id: String::new(),
+            max_concurrency: 4,
+            challenges_per_round: default_challenges_per_round(),
+        }
+    }
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            detection: DetectionConfig::default(),
+            schedules: vec![],
+            trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
+            trigger_plans: vec![],
+            trigger_groups: vec![],
+            trigger_pending_group_id: String::new(),
+            trigger_auto_restore: false,
+            trigger_cooldown_minutes: default_trigger_cooldown(),
             retention_days: HISTORY_RETENTION_DAYS,
             retention_per_account: DEFAULT_RETENTION_PER_ACCOUNT,
             schedule: Schedule::default(),
             auto_check_updates: false,
             update_interval_hours: 24,
             mirror_prefix: String::new(),
-            max_concurrency: 4,
-            challenges_per_round: default_challenges_per_round(),
         }
     }
 }
@@ -235,7 +285,57 @@ impl Config {
         retired
     }
 
+    pub fn migrate_schedule(&mut self) {
+        if self.schedules.is_empty() && self.schedule != Schedule::default() {
+            self.schedules.push(Plan {
+                id: "legacy".into(),
+                name: "默认定时计划".into(),
+                priority: 0,
+                schedule: std::mem::take(&mut self.schedule),
+                detection: self.detection.clone(),
+                auto_restore: false,
+            });
+        }
+    }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        self.validate_single(model_ids)?;
+        if !self.schedules.is_empty() && self.schedule != Schedule::default() {
+            return Err("不能同时提交旧计划与多计划".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for p in &self.schedules {
+            if p.id.is_empty()
+                || p.id.len() > 64
+                || !p
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                || !ids.insert(&p.id)
+            {
+                return Err("定时计划 ID 无效或重复".into());
+            }
+            if p.name.trim().is_empty()
+                || p.name.chars().count() > 64
+                || p.name.chars().any(char::is_control)
+            {
+                return Err("计划名称应为 1–64 个字符".into());
+            }
+            if p.auto_restore
+                && (p.detection.normal_group_id.is_empty()
+                    || p.detection.normal_group_id == p.detection.target_group_id)
+            {
+                return Err(format!(
+                    "{}：自动移回需要选择不同于降智目标的正常分组",
+                    p.name
+                ));
+            }
+            p.config()
+                .validate_single(model_ids)
+                .map_err(|e| format!("{}：{e}", p.name))?;
+        }
+        Ok(())
+    }
+    fn validate_single(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
             || self.target_group_id.chars().any(char::is_control)
@@ -607,6 +707,14 @@ pub struct ProbeOutcome {
     pub permanent: bool,
     pub diagnostics: ProbeDiagnostics,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSnapshot {
+    pub id: String,
+    pub name: String,
+    pub auto_restore: bool,
+    pub original_groups: Vec<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -614,6 +722,8 @@ pub struct Job {
     pub account_id: String,
     pub account_name: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanSnapshot>,
     pub status: String,
     pub verdict: String,
     pub message: String,
@@ -744,11 +854,12 @@ impl Job {
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
     pub fn should_restore_group(&self) -> bool {
-        self.source == "error_code"
+        ((self.source == "error_code"
             && self.trigger_group_verified
+            && self.config.trigger_auto_restore)
+            || (self.source == "schedule" && self.plan.as_ref().is_some_and(|p| p.auto_restore)))
             && self.status == "completed"
             && self.verdict == "no_match"
-            && self.config.trigger_auto_restore
     }
     pub fn action_message(&mut self) {
         let restore = self.should_restore_group();
@@ -994,9 +1105,12 @@ mod tests {
     #[test]
     fn audio_detection_does_not_require_fingerprint_models() {
         let cfg = Config {
-            detection_method: DetectionMethod::Audio,
-            degraded_models: vec![],
-            degrade_rule: DegradeRule::TargetMismatch,
+            detection: DetectionConfig {
+                detection_method: DetectionMethod::Audio,
+                degraded_models: vec![],
+                degrade_rule: DegradeRule::TargetMismatch,
+                ..DetectionConfig::default()
+            },
             ..Config::default()
         };
         assert!(cfg.validate(&[]).is_ok());

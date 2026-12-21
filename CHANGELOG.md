@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 2.3.0 | >=3.68.0-rc.0、<=3.68.0 |
 | 2.2.1 | >=3.68.0-rc.0、<=3.68.0 |
 | 2.2.0 | >=3.68.0-rc.0、<=3.68.0 |
 | 2.1.21 | >=3.68.0-rc.0、<=3.68.0（仅 Linux x86_64） |
@@ -60,6 +61,13 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [2.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.3.0)
+
+- [#25](https://github.com/Victor-Tau/cpr-jzjc/issues/25) 支持多计划、独立检测与处理参数、分组复测后可选自动移回和按计划查看历史。
+- [#26](https://github.com/Victor-Tau/cpr-jzjc/issues/26) 在线指纹库单份预算扩大至 16 MiB，增加独立写入空间和回读校验。内置库更新至 `fcb574e118f6`，包含 84 个候选模型。
+
+[详细说明](docs/releases/v2.3.0.md)
 
 ## [2.2.1](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.2.1)
 

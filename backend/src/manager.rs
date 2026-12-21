@@ -1,3 +1,4 @@
+mod schedules;
 use crate::progress::Progress;
 use crate::{
     banks::{self, Bank, Update},
@@ -6,6 +7,7 @@ use crate::{
     host::{self, ExecutionError, ExecutionResult, fault, now},
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use schedules::ScheduleState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -29,6 +31,8 @@ pub struct Control {
     pub previous_bank: Option<String>,
     pub pending_bank: Option<Bank>,
     pub update: Update,
+    #[serde(default)]
+    pub schedule_states: BTreeMap<String, ScheduleState>,
     pub next_due: Option<u64>,
     pub schedule_error: Option<String>,
     pub last_schedule_at: Option<u64>,
@@ -74,6 +78,7 @@ impl Default for Control {
             previous_bank: None,
             pending_bank: None,
             update: Update::default(),
+            schedule_states: BTreeMap::new(),
             next_due: None,
             schedule_error: None,
             last_schedule_at: None,
@@ -126,8 +131,13 @@ impl Manager {
         host: &HostClient,
         changed_job: Option<usize>,
     ) -> Result<(), PluginFault> {
-        self.version =
-            Some(host::state_put(host, "control", "main", &self.control, self.version).await?);
+        match host::state_put(host, "control", "main", &self.control, self.version).await {
+            Ok(version) => self.version = Some(version),
+            Err(error) => {
+                self.loaded = false;
+                return Err(error);
+            }
+        }
         self.publish(changed_job);
         Ok(())
     }
@@ -143,6 +153,7 @@ impl Manager {
             self.bank_status(),
             self.control.next_due,
             self.control.schedule_error.clone(),
+            json!(self.control.schedule_states),
             reports,
         );
         self.progress.set_trigger(self.trigger_status());
@@ -235,8 +246,9 @@ impl Manager {
         {
             banks::remove(host, &p).await?;
         }
+        self.load_schedules();
         self.control.pending_schedule = None;
-        self.save(host).await?;
+        self.gc_banks(host).await?;
         self.loaded = true;
         Ok(())
     }
@@ -283,6 +295,11 @@ impl Manager {
         {
             self.control.update = Update::default();
         }
+        // A data refresh within lmfpd-v1 must never rewrite rules or
+        // advance the administrator's config revision.
+        if stale.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<String> = self
             .active_bank()
             .models
@@ -292,7 +309,7 @@ impl Manager {
         let cfg = &mut self.control.config;
         cfg.degraded_models.retain(|m| ids.contains(m));
         if cfg.degraded_models.is_empty() {
-            cfg.degraded_models = Config::default()
+            cfg.degraded_models = DetectionConfig::default()
                 .degraded_models
                 .into_iter()
                 .filter(|m| ids.contains(m))
@@ -373,14 +390,14 @@ impl Manager {
             .clone()
     }
     pub fn bank_status(&self) -> Value {
-        json!({"active":self.active_bank(),"previous":self.control.previous_bank.as_ref().and_then(|h|self.control.banks.iter().find(|b|&b.hash==h)),"builtin":banks::builtin(),"update":self.control.update,"engineCommit":banks::engine_commit()})
+        json!({"capacityBytes":banks::BANK_BUDGET,"active":self.active_bank(),"previous":self.control.previous_bank.as_ref().and_then(|h|self.control.banks.iter().find(|b|&b.hash==h)),"builtin":banks::builtin(),"update":self.control.update,"engineCommit":banks::engine_commit()})
     }
     pub fn summaries(&self) -> Vec<Value> {
         self.jobs.iter().rev().map(|(j,_)| {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"detectionMethod":j.config.detection_method,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"detectionMethod":j.config.detection_method,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -406,6 +423,7 @@ impl Manager {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
+        config.migrate_schedule();
         config
             .validate(
                 &self
@@ -416,22 +434,34 @@ impl Manager {
                     .collect::<Vec<_>>(),
             )
             .map_err(fault)?;
-        if !config.key_id.is_empty()
-            && !host::keys(host)
-                .await?
-                .iter()
-                .any(|k| k.id == config.key_id)
+        let detections =
+            std::iter::once(&config.detection).chain(config.schedules.iter().map(|p| &p.detection));
+        let keys = if detections.clone().any(|d| !d.key_id.is_empty()) {
+            host::keys(host).await?
+        } else {
+            vec![]
+        };
+        let groups = if !config.trigger_pending_group_id.is_empty()
+            || detections
+                .clone()
+                .any(|d| !d.target_group_id.is_empty() || !d.normal_group_id.is_empty())
         {
-            return Err(fault("所选Key不存在或已停用"));
+            host::groups(host).await?
+        } else {
+            vec![]
+        };
+        let check = |cfg: &Config, global: bool| -> Result<(), PluginFault> {
+            if !cfg.key_id.is_empty() && !keys.iter().any(|k| k.id == cfg.key_id) {
+                return Err(fault("所选Key不存在或已停用"));
+            }
+            Self::check_groups(cfg, global, &groups)
+        };
+        check(&config, true)?;
+        for plan in &config.schedules {
+            check(&plan.config(), false)
+                .map_err(|e| fault(format!("{}：{}", plan.name, e.message)))?;
         }
-        Self::validate_target_group(host, &config, true).await?;
-        if config.schedule.normalized() != self.control.config.schedule.normalized() {
-            self.control.next_due = if config.schedule.enabled {
-                Some(next_due(&config.schedule, now()))
-            } else {
-                None
-            };
-        }
+        self.reconcile_schedules(&config);
         // Re-enabling starts from a fresh short window instead of replaying
         // errors logged while the trigger was off; disabling clears stale errors.
         match (
@@ -443,6 +473,12 @@ impl Manager {
             _ => {}
         }
         self.control.config = config;
+        self.refresh_schedule_summary();
+        if serde_json::to_vec(&self.control).unwrap().len() > host::STATE_LIMIT {
+            return Err(fault(
+                "配置与运行状态合计超过宿主单条存储预算，请减少固定账户或计划数量",
+            ));
+        }
         self.control.config_revision += 1;
         self.save(host).await?;
         // 调小保留条数后立即生效。
@@ -455,6 +491,19 @@ impl Manager {
         request: &str,
         source: &str,
     ) -> Result<Vec<String>, PluginFault> {
+        let rows = host::accounts(host).await?;
+        self.submit_from(host, ids, request, source, None, &rows)
+            .await
+    }
+    async fn submit_from(
+        &mut self,
+        host: &HostClient,
+        ids: Vec<String>,
+        request: &str,
+        source: &str,
+        plan: Option<&Plan>,
+        rows: &[Account],
+    ) -> Result<Vec<String>, PluginFault> {
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
         }
@@ -462,7 +511,25 @@ impl Manager {
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
         }
-        let mut cfg = self.control.config.clone();
+        let mut cfg = if let Some(plan) = plan {
+            Config {
+                detection: plan.detection.clone(),
+                ..Config::default()
+            }
+        } else {
+            let global = &self.control.config;
+            Config {
+                detection: global.detection.clone(),
+                trigger_pending_group_id: if source == "error_code" {
+                    global.trigger_pending_group_id.clone()
+                } else {
+                    String::new()
+                },
+                trigger_auto_restore: source == "error_code" && global.trigger_auto_restore,
+                retention_per_account: global.retention_per_account,
+                ..Config::default()
+            }
+        };
         // Only the job snapshot uses Astra. Keep the saved fingerprint model intact.
         if cfg.detection_method == DetectionMethod::Audio {
             cfg.request_model = "gpt-6.3-astra".into();
@@ -480,7 +547,6 @@ impl Manager {
             return Err(fault("请先在参数配置页选择计量Key"));
         }
         Self::validate_target_group(host, &cfg, false).await?;
-        let rows = host::accounts(host).await?;
         let mut selected = vec![];
         for id in &ids {
             let legacy = format!(
@@ -525,6 +591,14 @@ impl Manager {
             selected.push((existing, Some(a.clone())));
         }
         self.prune(host).await?;
+        // Each index entry is a fixed-width job ID in a JSON array. Check the
+        // entire selection before creating records that cannot be indexed.
+        let added = selected.iter().filter(|(_, a)| a.is_some()).count();
+        if serde_json::to_vec(&self.control).unwrap().len() + added * 37 > host::STATE_LIMIT {
+            return Err(fault(
+                "计划配置与任务索引超过存储预算，请缩小范围或清理历史记录",
+            ));
+        }
         let mut submitted = vec![];
         for (id, account) in selected {
             submitted.push(id.clone());
@@ -536,6 +610,12 @@ impl Manager {
                 account_id: a.id,
                 account_name: a.email.filter(|s| !s.trim().is_empty()).unwrap_or(a.name),
                 source: source.into(),
+                plan: plan.map(|p| PlanSnapshot {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    auto_restore: p.auto_restore,
+                    original_groups: a.groups.iter().map(|g| g.id.clone()).collect(),
+                }),
                 status: "queued".into(),
                 verdict: String::new(),
                 message: "等待检测".into(),
@@ -721,7 +801,9 @@ impl Manager {
         let mirror = self.control.config.mirror_prefix.clone();
         let result = tokio::time::timeout(std::time::Duration::from_secs(24), async {
             let data = banks::download(host, &mirror, None).await?;
-            banks::validate(&mut self.engine, &data)
+            let mut bank = banks::validate(&mut self.engine, &data)?;
+            bank.stored_bytes = banks::stored_size(&banks::encode(&data)?);
+            Ok(bank)
         })
         .await
         .unwrap_or_else(|_| Err(fault("更新检查超过24秒，当前指纹库保持可用")));
@@ -762,25 +844,12 @@ impl Manager {
             .available
             .clone()
             .ok_or_else(|| fault("请先检查更新，没有待应用版本"))?;
+        if candidate.hash == self.control.active_bank {
+            self.control.update.available = None;
+            return self.save(host).await;
+        }
         self.gc_banks(host).await?;
         let new_bank = !self.control.banks.iter().any(|b| b.hash == candidate.hash);
-        let stored = self.control.banks.iter().filter(|b| b.chunks > 0).count();
-        let replace_previous = new_bank && stored >= banks::MAX_STORED_BANKS;
-        if replace_previous {
-            let can_release = self.control.previous_bank.as_ref().is_some_and(|p| {
-                self.control
-                    .banks
-                    .iter()
-                    .any(|b| &b.hash == p && b.chunks > 0)
-                    && !self
-                        .jobs
-                        .iter()
-                        .any(|(j, _)| j.active() && j.bank_hash.as_ref() == Some(p))
-            });
-            if !can_release {
-                return Err(fault("旧任务仍引用指纹库，待任务完成后再应用更新"));
-            }
-        }
         let mirror = self.control.config.mirror_prefix.clone();
         let data = tokio::time::timeout(
             std::time::Duration::from_secs(24),
@@ -798,16 +867,26 @@ impl Manager {
             .map_err(fault)?;
         if new_bank {
             let chunks = banks::encode(&data)?;
-            // Only discard a rollback copy once we know the replacement fits.
-            if replace_previous {
-                self.control.previous_bank = None;
-                self.gc_banks(host).await?;
-            }
+            bank.slot = (0..banks::SLOTS.len())
+                .find(|&slot| {
+                    !self
+                        .control
+                        .banks
+                        .iter()
+                        .any(|b| b.chunks > 0 && b.slot == slot)
+                })
+                .ok_or_else(|| fault("旧任务仍引用指纹库，待任务完成后再应用更新"))?;
+            bank.stored_bytes = banks::stored_size(&chunks);
             bank.chunks = chunks.len();
             self.control.pending_bank = Some(bank.clone());
             self.save(host).await?;
             banks::persist(host, &bank, &chunks).await?;
+            // read() verifies the full packed digest before publishing the pointer.
+            banks::read(host, &bank).await?;
             self.control.banks.push(bank.clone());
+        } else {
+            // An already-cached rollback version must still be readable.
+            banks::read(host, &self.bank(&bank.hash)?).await?;
         }
         self.control.previous_bank = Some(self.control.active_bank.clone());
         self.control.active_bank = bank.hash;
@@ -816,6 +895,47 @@ impl Manager {
         self.control.update.error = None;
         self.save(host).await?;
         self.gc_banks(host).await
+    }
+    /// Explicit downgrade preparation. Never delete an active or pinned copy.
+    pub async fn prepare_downgrade(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        if self
+            .jobs
+            .iter()
+            .any(|(j, _)| j.active() || j.actions_pending())
+        {
+            return Err(fault("请等待所有任务和账户操作完成"));
+        }
+        let legacy = banks::legacy();
+        let mut compatible = self.control.config.clone();
+        compatible.schedules.clear();
+        compatible.schedule = Schedule::default();
+        compatible
+            .validate(
+                &legacy
+                    .models
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(fault)?;
+        if !self.control.banks.iter().any(|b| b.hash == legacy.hash) {
+            self.control.banks.push(legacy.clone());
+        }
+        self.control.active_bank = legacy.hash;
+        self.control.previous_bank = None;
+        self.control.update = Update::default();
+        self.control.config = compatible;
+        self.control.schedule_states.clear();
+        self.control.last_schedule_at = None;
+        self.control.next_due = None;
+        self.control.schedule_error = None;
+        self.control.config_revision += 1;
+        self.save(host).await?;
+        self.gc_banks(host).await?;
+        self.control
+            .banks
+            .retain(|b| b.hash == self.control.active_bank);
+        self.save(host).await
     }
     pub async fn switch_bank(
         &mut self,
@@ -869,6 +989,14 @@ impl Manager {
             return Ok(());
         }
         let groups = host::groups(host).await?;
+        Self::check_groups(config, include_trigger, &groups)
+    }
+    fn check_groups(
+        config: &Config,
+        include_trigger: bool,
+        groups: &[Group],
+    ) -> Result<(), PluginFault> {
+        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
         if check_pending
             && !groups
                 .iter()
@@ -1115,8 +1243,14 @@ impl Manager {
             if current == target {
                 return Ok(());
             }
+            if let Some(plan) = &j.plan
+                && current.iter().collect::<BTreeSet<_>>()
+                    != plan.original_groups.iter().collect::<BTreeSet<_>>()
+            {
+                return Err(fault("账户分组已变化，已停止计划自动移组"));
+            }
             if restore {
-                if current != [j.config.trigger_pending_group_id.as_str()] {
+                if j.plan.is_none() && current != [j.config.trigger_pending_group_id.as_str()] {
                     return Err(fault("账户分组已变化，已停止自动移回"));
                 }
                 if !host::groups(host)
@@ -1247,43 +1381,9 @@ impl Manager {
         }
         if maintenance
             && !self.jobs.iter().any(|(j, _)| j.actions_pending())
-            && self.control.config.schedule.enabled
-            && self.control.next_due.is_some_and(|t| t <= now())
+            && self.control.next_due.is_some_and(|d| d <= now())
         {
-            let due = self.control.next_due.unwrap();
-            let request = format!("schedule-{due}");
-            self.control.pending_schedule = Some(request.clone());
-            self.save(host).await?;
-            let rows = host::accounts(host).await?;
-            let s = &self.control.config.schedule;
-            let ids =
-                rows.iter()
-                    .filter(|a| {
-                        a.enabled
-                            && a.supported
-                            && if s.scope == "ids" {
-                                s.account_ids.contains(&a.id)
-                            } else {
-                                a.matches(&s.filter)
-                            }
-                    })
-                    .filter(|a| {
-                        !self.jobs.iter().any(|(j, _)| {
-                            j.active() && j.source == "schedule" && j.account_id == a.id
-                        })
-                    })
-                    .map(|a| a.id.clone())
-                    .collect::<Vec<_>>();
-            let result = if ids.is_empty() {
-                Ok(vec![])
-            } else {
-                self.submit(host, ids, &request, "schedule").await
-            };
-            self.control.schedule_error = result.err().map(|e| e.message);
-            self.control.last_schedule_at = Some(now());
-            self.control.next_due = Some(next_due(&self.control.config.schedule, now()));
-            self.control.pending_schedule = None;
-            self.save(host).await?;
+            self.run_due_plans(host).await?;
         }
         let mut visited = BTreeSet::new();
         let mut deferred = false;
@@ -1404,12 +1504,22 @@ impl Manager {
     ) -> Result<bool, PluginFault> {
         let limit = self.concurrency().min(ready.len());
         let reserve = self.effective_reserve(Self::finish_reserve(limit));
-        let mut candidates = ready.into_iter().peekable();
+        let mut candidates = ready;
+        let mut inflight = BTreeMap::<String, usize>::new();
         let mut probes = JoinSet::new();
         let mut deferred = false;
         loop {
             while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
-                let Some(&i) = candidates.peek() else { break };
+                let Some(position) = candidates.iter().position(|&i| {
+                    let j = &self.jobs[i].0;
+                    j.plan.as_ref().is_none_or(|p| {
+                        inflight.get(&p.id).copied().unwrap_or(0)
+                            < j.config.max_concurrency as usize
+                    })
+                }) else {
+                    break;
+                };
+                let i = candidates.remove(position);
                 // Only the outer loop consumes already persisted results.
                 if self.jobs[i].0.pending_outcome.is_some()
                     || self.jobs[i].0.round_ready()
@@ -1417,11 +1527,13 @@ impl Manager {
                 {
                     break;
                 }
-                candidates.next();
                 visited.insert(i);
                 self.last_job_source = Some(self.jobs[i].0.source.clone());
                 match self.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
+                        if let Some(p) = &self.jobs[i].0.plan {
+                            *inflight.entry(p.id.clone()).or_default() += 1;
+                        }
                         probes.spawn(task.run());
                     }
                     Ok(None) => deferred = self.jobs[i].0.active(),
@@ -1445,6 +1557,9 @@ impl Manager {
                     .iter()
                     .position(|(j, _)| j.id == id)
                     .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+                if let Some(p) = &self.jobs[index].0.plan {
+                    *inflight.get_mut(&p.id).unwrap() -= 1;
+                }
                 self.record_probe(host, index, outcome).await?;
                 received.push(index);
                 // Persist all available receipts before doing any scoring.

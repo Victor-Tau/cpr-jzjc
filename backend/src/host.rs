@@ -75,6 +75,7 @@ pub async fn state_get(
     .await?;
     Ok(r.record)
 }
+pub const STATE_LIMIT: usize = 250_000;
 pub async fn state_put<T: Serialize>(
     host: &HostClient,
     ns: &str,
@@ -83,7 +84,7 @@ pub async fn state_put<T: Serialize>(
     version: Option<u64>,
 ) -> Result<u64, PluginFault> {
     let value = serde_json::to_value(value).map_err(|_| fault("状态编码失败"))?;
-    if serde_json::to_vec(&value).unwrap().len() > 250000 {
+    if serde_json::to_vec(&value).unwrap().len() > STATE_LIMIT {
         return Err(fault("单条状态超过存储上限"));
     }
     let r: StatePutResult = meta(

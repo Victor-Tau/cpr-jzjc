@@ -269,11 +269,12 @@ class Host:
             if self.fail_download:raise SimulatedFault('network unavailable')
             assert url.startswith(('https://lm.ikale.io/data/','https://cdn.jsdmirror.com/npm/lmfpd-data@latest/')),url
             version=hashlib.sha256(self.detector).hexdigest()
+            frame=zstd(self.detector)
+            parts={f'shared_detector.bin.{version[:16]}.{i//4194304}.zst':frame[i:i+4194304] for i in range(0,len(frame),4194304)}
             if url.endswith('/bundle.json'):
-                bundle=json.loads(self.bank);bundle['files']={'shared_detector.bin':{'parts':[f'shared_detector.bin.{version[:16]}.0.zst'],'bytes':len(self.detector),'sha256':version}}
+                bundle=json.loads(self.bank);bundle['files']={'shared_detector.bin':{'parts':list(parts),'bytes':len(frame),'sha256':version}}
                 data=raw(bundle)
-            elif url.endswith(f'/chunks/shared_detector.bin.{version[:16]}.0.zst'):data=zstd(self.detector)
-            else:raise AssertionError(url)
+            else:data=parts[url.split('/')[-1]]
             response={'status':200,'headers':[],'stream':self.stream(data)}
             if self.protocol_version >= 5:response.update(http_version='HTTP/1.1',trailers=[])
             return response,b''
@@ -1330,38 +1331,42 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],old['hash'])
         self.host.fail_download=True;failed=self.host.request('api/banks/check',{});self.assertIsNotNone(failed['update']['error']);self.assertEqual(failed['active']['hash'],old['hash'])
 
-    def test_large_bank_update_preserves_rollback_on_overflow(self):
-        # Extend each float byte plane with unused, incompressible data without changing any model.
-        header,planes=split_detector(self.host.detector)
-        width=len(planes)//4
-        def candidate(extra):
-            padded=b''.join(planes[i*width:(i+1)*width]+hashlib.shake_256(bytes([i])).digest(extra)
-                            for i in range(4))
-            self.host.detector=join_detector(header,padded)
-            checked=self.host.request('api/banks/check',{})
-            self.assertIsNone(checked['update']['error'])
-            return checked['update']['available']['hash']
-
-        first=candidate(300000)
-        self.assertEqual(self.host.request('api/banks/apply',{})['active']['hash'],first)
-        second=candidate(390000)
-        active=self.host.request('api/banks/apply',{})['active']
-        self.assertEqual(active['hash'],second)
-        self.assertGreater(active['chunks'],40)
-        records={k:r['value'] for (ns,k),r in self.host.state.items() if ns=='banks'}
-        limits=next(s for s in json.loads((ROOT/'plugin.json').read_bytes())['state'] if s['namespace']=='banks')
-        for version in (first,second):
-            self.assertGreater(sum(len(v) for k,v in records.items() if k.startswith(version+'-')),40*180000)
-        self.assertLessEqual(len(records),limits['maximumRecords'])
-        self.assertLessEqual(sum(len(raw(v)) for v in records.values()),limits['maximumBytes'])
-
-        candidate(525000)
-        failed=self.host.request('api/banks/apply',{},ok=False)
-        self.assertIn('超过存储预算',failed['error']['message'])
+    def test_large_bank_rotation_and_failed_staging_preserve_rollback(self):
+        def candidate(version):
+            mutate_bank(self.host,built_at=version)
+            result=self.host.request('api/banks/check',{})['update']
+            self.assertIsNone(result['error'])
+            self.assertGreater(result['available']['storedBytes'],8*1024*1024)
+            return result['available']['hash']
+        for version,slot in [('first',0),('second',1)]:
+            expected=candidate(version)
+            active=self.host.request('api/banks/apply',{})['active']
+            self.assertEqual((active['hash'],active['slot']),(expected,slot))
+            if not slot:first=expected
+        second=expected
+        third=candidate('third')
+        self.host.fail_put=lambda key,value:key[0]=='banks_c' and key[1].endswith('-2')
+        self.host.request('api/banks/apply',{},ok=False)
+        self.host.fail_put=None
         banks=self.host.request('api/bootstrap')['banks']
-        self.assertEqual(banks['active']['hash'],second)
+        self.assertEqual((banks['active']['hash'],banks['previous']['hash']),(second,first))
+        self.assertFalse(any(ns=='banks_c' for ns,_ in self.host.state))
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],first)
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],second)
+        banks=self.host.request('api/banks/apply',{})
+        self.assertEqual((banks['active']['hash'],banks['previous']['hash']),(third,second))
+        self.assertFalse(any(ns=='banks' for ns,_ in self.host.state))
+        for bank in [banks['active'],banks['previous']]:
+            namespace=['banks','banks_b','banks_c'][bank['slot']]
+            records=[r['value'] for (ns,k),r in self.host.state.items() if ns==namespace]
+            self.assertEqual(len(records),bank['chunks'])
+            self.assertEqual(sum(len(raw(v)) for v in records),bank['storedBytes'])
+            self.assertLessEqual(bank['storedBytes'],banks['capacityBytes'])
+        b=self.host.request('api/bootstrap')
+        self.host.request('api/banks/downgrade',{'revision':b['configRevision']},ok=False)
+        cleared=self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':b['configRevision']})
+        self.assertTrue(cleared['active']['commit'].startswith('a55d4bb'))
+        self.assertFalse(any(ns.startswith('banks') for ns,_ in self.host.state))
 
     def test_rejects_incompatible_bank_and_rule_conflict(self):
         self.config();old=self.host.request('api/bootstrap')['banks']['active']['hash'];b=json.loads(self.host.bank);b['schema']='unknown';self.host.bank=raw(b)
@@ -1468,6 +1473,164 @@ class Integration(unittest.TestCase):
         self.assertEqual(report['verdict'],'degraded');self.assertEqual(len(report['rounds']),3);self.assertEqual(self.host.disable_calls,0)
         self.assertEqual(report['disableState'],'failed')
         self.host.fail_disable=False;self.host.request('api/retry-disable',{'id':identity});self.assertEqual(self.host.disable_calls,1);self.assertEqual(len(self.host.executions),3)
+    def plan(self, name, group, priority=0, **detection):
+        config=self.host.request('api/bootstrap')['config']
+        schedule=config['schedule']
+        schedule.update(enabled=True,filter={'groups':[group]})
+        return dict(id=name,name=name,priority=priority,schedule=schedule,
+                    detection=dict(keyId='key-test',retryDelaySeconds=0,**detection))
+
+    def run_plan(self,name,request='test'):
+        revision=self.host.request('api/bootstrap')['configRevision']
+        return self.host.request('api/schedules/run',dict(id=name,revision=revision,requestId=request))
+
+    def test_multi_plan_priority_dedup_and_snapshot(self):
+        low=self.plan('low','group-test')
+        high=self.plan('high','group-test',1,detectionMethod='audio',failureRetries=1,maxConcurrency=1)
+        low['schedule']['intervalMinutes']=60
+        self.config(schedules=[low,high])
+        self.host.close()
+        state=self.host.state
+        control=state['control','main']['value']
+        for status in control['scheduleStates'].values():status['nextDue']=1
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.host.tick()
+        status=self.host.request('api/jobs')
+        self.assertEqual(len(status['jobs']),1)
+        self.assertEqual(status['jobs'][0]['plan']['id'],'high')
+        self.assertEqual(status['scheduleStates']['low']['overlap'],1)
+        self.assertEqual(status['scheduleStates']['high']['submitted'],1)
+        self.assertEqual(self.host.executions[0][0]['model'],'gpt-6.3-astra')
+        due=status['scheduleStates']['high']['nextDue']
+        low['schedule']['intervalMinutes']=120
+        high['name']='renamed'
+        self.config(schedules=[low,high])
+        self.assertEqual(self.host.request('api/progress')['scheduleStates']['high']['nextDue'],due)
+        self.config(schedules=[])
+        report=self.host.request('api/report?id='+status['jobs'][0]['id'])
+        self.assertNotIn('schedules',report['config'])
+        self.assertEqual(report['config']['failureRetries'],1)
+        self.assertEqual(report['plan']['name'],'high')
+        self.assertIsNone(self.host.request('api/jobs')['nextDue'])
+
+    def test_multi_plan_per_plan_and_global_parallel_limits(self):
+        self.host.additional_accounts=[
+            dict(id='other-'+str(i),name='other',provider='openai',enabled=True,status='normal',
+                 groups=[dict(id=g,name=g)]) for i,g in enumerate(['group-test','group-degraded','group-degraded'])]
+        a=self.plan('first','group-test',maxConcurrency=1)
+        b=self.plan('second','group-degraded',maxConcurrency=2)
+        self.config(schedules=[a,b],maxConcurrency=2)
+        self.assertEqual(self.run_plan('first')['submitted'],2)
+        self.assertEqual(self.run_plan('second')['submitted'],2)
+        self.host.model_response_delay=0.35
+        self.host.tick(2)
+        reports=[self.host.request('api/report?id='+j['id']) for j in self.host.request('api/jobs')['jobs']]
+        self.assertEqual(len(reports),4)
+        first=[r for r in reports if r['plan']['id']=='first']
+        self.assertEqual(len(first),2)
+        self.assertEqual(len(self.host.executions),4)
+        order=[p['account_id'] for p,_ in self.host.executions]
+        self.assertEqual(len({'other-0','acct-test'}.intersection(order[:2])),1)
+        self.assertLessEqual(max(r['attempts'][0]['diagnostics']['elapsedMs'] for r in reports),2000)
+
+    def test_multi_plan_validation_error_is_isolated(self):
+        a=self.plan('first','group-test',autoMoveGroup=True,targetGroupId='group-degraded')
+        b=self.plan('second','group-test')
+        self.config(schedules=[a,b])
+        self.host.close()
+        state=self.host.state
+        for runtime in state['control','main']['value']['scheduleStates'].values():runtime['nextDue']=1
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.host.groups=[g for g in self.host.groups if g['id']!='group-degraded']
+        self.host.tick()
+        status=self.host.request('api/jobs')
+        self.assertIn('不存在',status['scheduleStates']['first']['error'])
+        self.assertEqual(status['scheduleStates']['second']['submitted'],1)
+        self.assertEqual(status['jobs'][0]['plan']['id'],'second')
+
+    def test_multi_plan_restore_requires_positive_result_and_opt_in(self):
+        plan=self.plan('check','group-test',detectionMethod='audio',normalGroupId='group-degraded',failureRetries=0)
+        self.config(schedules=[plan])
+        self.run_plan('check')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['verdict'],'no_match')
+        plan['autoRestore']=True
+        self.config(schedules=[plan])
+        self.host.fail_model=True
+        self.run_plan('check','failed')
+        self.host.tick()
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['status'],'failed')
+        self.assertEqual(self.host.move_calls,0)
+
+    def test_multi_plan_group_cycle_and_manual_clock(self):
+        normal=self.plan('normal','group-test',detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded')
+        normal['schedule']['intervalMinutes']=60
+        recovery=self.plan('recovery','group-degraded',detectionMethod='audio',normalGroupId='group-test')
+        recovery['autoRestore']=True
+        self.config(schedules=[normal,recovery])
+        due=self.host.request('api/jobs')['nextDue']
+        original=self.host.callback
+        def callback(method,p,body):
+            if method!='host.model.stream_read':return original(method,p,body)
+            if len(self.host.executions)==1:
+                return model_events({'type':'response.failed','response':{'error':{'message':'Audio input is not supported by this model.','code':'invalid_value','param':'input','type':'invalid_request_error'}}},end=True)
+            return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+        self.host.callback=callback
+        self.assertEqual(self.run_plan('normal')['submitted'],1)
+        self.assertEqual(self.run_plan('normal','other')['busy'],1)
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.run_plan('normal','again')['matched'],0)
+        self.assertEqual(self.run_plan('recovery')['submitted'],1)
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-test'])
+        self.assertEqual(self.host.request('api/jobs')['nextDue'],due)
+        self.assertEqual(self.host.move_calls,2)
+        self.assertEqual(self.host.disable_calls,0)
+
+    def test_multi_plan_restore_guards_and_validation(self):
+        p=self.plan('recover','group-test',detectionMethod='audio',normalGroupId='group-degraded')
+        p['autoRestore']=True
+        self.config(schedules=[p])
+        self.run_plan('recover')
+        self.host.memberships=[]
+        original=self.host.callback
+        def callback(method,params,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+            return original(method,params,body)
+        self.host.callback=callback
+        self.host.tick(2)
+        j=self.host.request('api/jobs')['jobs'][0]
+        self.assertEqual(j['groupState'],'failed')
+        self.assertEqual(self.host.move_calls,0)
+        for plans in ([p,p],[dict(p,detection={'keyId':'key-test'})],[dict(p,name=' ')]):
+            self.host.request('api/config/preview',{'config':{'schedules':plans}},ok=False)
+        self.host.request('api/schedules/run',dict(id='recover',requestId='stale',revision=0),ok=False)
+
+    def test_multi_plan_migrate_legacy_and_preserve_clock(self):
+        cfg=self.config(failureRetries=7)
+        cfg['schedule'].update(enabled=True,filter={'group':'group-test'})
+        self.host.close()
+        control=self.host.state['control','main']['value']
+        control.update(config=cfg,nextDue=12345)
+        control.pop('scheduleStates',None)
+        self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
+        b=self.host.request('api/bootstrap')
+        self.assertEqual(b['nextDue'],12345)
+        self.assertEqual(b['scheduleStates']['legacy']['nextDue'],12345)
+        plan=b['config']['schedules'][0]
+        self.assertEqual(plan['detection']['failureRetries'],7)
+        self.assertFalse(plan['autoRestore'])
+        self.assertEqual(plan['schedule']['filter']['group'],'group-test')
+        self.assertEqual(self.host.request('api/config/preview',{'config':cfg})['config']['schedules'],[plan])
+
     def test_schedule_dynamic_scope_and_deduplication(self):
         c=self.config();c['schedule'].update({'enabled':True,'filter':{'plan':'plus','status':'normal','group':'group-test','keyword':'USER@'}})
         b=self.host.request('api/bootstrap');self.host.request('api/config',{'config':c,'revision':b['configRevision']})

@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "modeltrace-health",
   "displayName": "账号降智检测",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "模型指纹与音频检测、自动复测、定时检查与指纹库在线更新",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.68.0-rc.0, <=3.68.0" },
@@ -21,6 +21,8 @@
   "state": [
     { "namespace": "control", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 16, "maximumBytes": 1048576, "maximumValueBytes": 262144, "migratesFrom": [] },
     { "namespace": "jobs", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 2000, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] },
-    { "namespace": "banks", "schemaVersion": 1, "schema": { "type": "string" }, "maximumRecords": 160, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] }
+    { "namespace": "banks", "schemaVersion": 1, "schema": { "type": "string" }, "maximumRecords": 160, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] },
+    { "namespace": "banks_b", "schemaVersion": 1, "schema": { "type": "string" }, "maximumRecords": 160, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] },
+    { "namespace": "banks_c", "schemaVersion": 1, "schema": { "type": "string" }, "maximumRecords": 160, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] }
   ]
 }

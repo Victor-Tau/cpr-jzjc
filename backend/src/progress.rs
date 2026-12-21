@@ -26,6 +26,7 @@ struct Snapshot {
     next_due: Option<u64>,
     schedule_error: Option<String>,
     trigger: Value,
+    schedule_states: Value,
 }
 
 impl Progress {
@@ -47,6 +48,7 @@ impl Progress {
         banks: Value,
         next_due: Option<u64>,
         schedule_error: Option<String>,
+        schedule_states: Value,
         reports: impl Iterator<Item = (String, Value)>,
     ) {
         let mut s = self.state.write().unwrap();
@@ -54,6 +56,7 @@ impl Progress {
         s.banks = banks;
         s.next_due = next_due;
         s.schedule_error = schedule_error;
+        s.schedule_states = schedule_states;
         let ids: BTreeSet<_> = s
             .jobs
             .iter()
@@ -119,7 +122,7 @@ impl Progress {
         }
         let revision = format!("{}:{}", s.epoch, s.revision);
         let changed = since != Some(revision.as_str());
-        let mut v = json!({"revision":revision,"changed":changed,"jobs":if changed {Some(Self::jobs(&s))}else{None},"nextDue":s.next_due,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        let mut v = json!({"revision":revision,"changed":changed,"jobs":if changed {Some(Self::jobs(&s))}else{None},"nextDue":s.next_due,"scheduleStates":s.schedule_states,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
         if !lightweight {
             v["banks"] = s.banks.clone();
         }

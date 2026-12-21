@@ -12,7 +12,7 @@ import { planLabel, planStyle } from './plans'
 import Settings from './components/Settings.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
-import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, TriggerCode } from './types'
+import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
 
 type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
 type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
@@ -28,6 +28,13 @@ const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), result
 const queueOnly = ref(false)
 const resultOptions = [{value:'',label:'全部检测结果'},{value:'degraded',label:'降智'},{value:'no_match',label:'未降智'},{value:'other',label:'其他'}]
 const resultCategory = (job?: Job) => job?.status === 'completed' && ['degraded','no_match'].includes(job.verdict) ? job.verdict : 'other'
+const scheduleStates = ref<ScheduleStates>({})
+const historyPlan = ref('')
+const historyPlans = computed(() => {
+  const names = new Map<string,string>()
+  for (const job of jobs.value) if (job.plan && !names.has(job.plan.id)) names.set(job.plan.id,job.plan.name)
+  return [{value:'',label:'全部定时计划'}, ...Array.from(names, ([value,label]) => ({value,label}))]
+})
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
 const report = ref<Report>(), reportOpen = ref(false), roundIndex = ref(0), showAllModels = ref(false)
 const confirmIds = ref<string[]>([]), confirmOpen = ref(false)
@@ -98,8 +105,12 @@ const degradedCount = computed(() => accounts.value.filter(a => a.supported && r
 const noMatchCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'no_match').length)
 const untestedCount = computed(() => accounts.value.filter(a => a.supported && !jobOf(a)).length)
 const listMode = computed(() => queueOnly.value ? 'queue' : resultFilter.value === 'degraded' ? 'degraded' : resultFilter.value ? '' : 'all')
+const enabledPlans = computed(() => config.value?.schedules?.filter(p => p.schedule.enabled) ?? [])
+const firstPlan = computed(() => enabledPlans.value.find(p => scheduleStates.value[p.id]?.nextDue === nextDue.value) ?? enabledPlans.value[0])
+const autoEnabled = computed(() => !!enabledPlans.value.length || !!config.value?.schedule.enabled)
 const autoPeriod = computed(() => {
-  const s = config.value?.schedule
+  if (enabledPlans.value.length > 1) return `${enabledPlans.value.length} / ${config.value?.schedules?.length} 个计划启用`
+  const s = firstPlan.value?.schedule ?? config.value?.schedule
   if (!s?.enabled) return '已关闭'
   if (s.kind === 'daily') return `每日 ${s.time}`
   const m = s.intervalMinutes
@@ -108,7 +119,7 @@ const autoPeriod = computed(() => {
   return `每 ${Math.floor(m / 60)} 小时 ${m % 60} 分`
 })
 const autoTitle = computed(() => {
-  const s = config.value?.schedule
+  const s = firstPlan.value?.schedule ?? config.value?.schedule
   if (!s?.enabled) return '定时检测已关闭，可在参数配置中开启'
   return s.kind === 'daily' ? `定时检测：每日 ${s.time}（${s.timezone}）` : `定时检测：每 ${s.intervalMinutes} 分钟`
 })
@@ -136,17 +147,17 @@ function when(value?: number | null) {
   if (at.getFullYear() === now.getFullYear()) return `${at.getMonth() + 1}月${at.getDate()}日 ${time}`
   return `${at.getFullYear()}/${at.getMonth() + 1}/${at.getDate()}`
 }
-const nextRun = computed(() => config.value?.schedule.enabled ? nextDue.value : null)
+const nextRun = computed(() => autoEnabled.value ? nextDue.value : null)
 const runWhen = computed(() => nextRun.value == null ? '—' : nextRun.value <= clock.value + 2000 ? '现在' : shortWhen(nextRun.value))
 const triggerTone = computed<Tone>(() => !errorTrigger.value?.enabled ? 'neutral' : errorTrigger.value.error ? 'warning' : 'success')
 
 const isActive = (s: string) => ['queued','running'].includes(s)
 const shownVerdict = (j: Job | Report) => isActive(j.status) || j.status !== 'completed' ? j.status : j.verdict
 const verdictTone = (v: string): Tone => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
-const sourceLabel = (source?: string, code?: TriggerCode | null) => source === 'schedule' ? '定时' : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
+const sourceLabel = (source?: string, code?: TriggerCode | null, name?: string) => source === 'schedule' ? (name ? '定时 · '+name : '定时') : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
 const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []))
 
-const history = computed(() => jobs.value.filter(j => (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
+const history = computed(() => jobs.value.filter(j => (!historyPlan.value || j.plan?.id === historyPlan.value) && (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
 const historyCounts = computed(() => { const c: Record<string, number> = { degraded:0, no_match:0, other:0 }; for (const j of jobs.value) { const k = resultCategory(j); c[k] = (c[k] ?? 0) + 1 } return c })
 const historyDeletable = (j: Job) => !active(j) && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState)
 const historyCandidates = computed(() => history.value.filter(historyDeletable))
@@ -155,7 +166,7 @@ const allHistory = computed(() => historyCandidates.value.length > 0 && historyC
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
 watch([search,plan,state,group,resultFilter,queueOnly,pageSize,accountSort], () => { page.value=1 })
-watch([historySearch,historyVerdict,historySize], () => { historyPage.value=1 })
+watch([historySearch,historyVerdict,historyPlan,historySize], () => { historyPage.value=1 })
 watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.length/pageSize.value))) })
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
@@ -174,7 +185,7 @@ function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.f
 function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
 function selectHistoryOne(id:string,checked:boolean) { historySelected.value=checked ? Array.from(new Set([...historySelected.value,id])) : historySelected.value.filter(x => x !== id) }
 function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.map(j => j.id); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.includes(id)) }
-async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
+async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; scheduleStates.value=r.scheduleStates??{}; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
 function progressText(j: Job | Report) {
   const p=j.progress
   if (j.status==='queued' && !p) return `${j.message} · 已排队 ${Math.max(0,Math.floor((clock.value-(j.createdAt ?? clock.value))/1000))} 秒`
@@ -246,12 +257,19 @@ const audioReport = computed(() => report.value?.config.detectionMethod === 'aud
 const snapshot = computed(() => {
   const r = report.value, c = r?.config
   if (!r || !c) return []
+  const planRows = r.plan ? [
+    ['定时计划', r.plan.name], ['计量 Key', c.keyId], ['并行上限', c.maxConcurrency],
+    ['确认降智后停用', c.autoDisable?'是':'否'], ['降智移组',c.autoMoveGroup?groupName(c.targetGroupId):'关闭'],
+    ['未降智自动移回', r.plan.autoRestore?groupName(c.normalGroupId):'关闭']
+  ] : []
   if (audioReport.value) return [
+    ...planRows,
     ['检查方法', '音频检测'], ['请求模型', c.requestModel], ['音频样本', 'demo.wav · 10 ms'],
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
     ['单次请求超时', `${c.timeoutSeconds} 秒`], ['请求被拒绝后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
-  ] as [string, string][]
+  ] as [string, string | number][]
   return [
+    ...planRows,
     ['请求模型', c.requestModel], ['检查方法', '指纹检测'], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
     ['失败后重试', `${c.failureRetries} 次`], ['请求被拒绝后', c.requestRejectedAction==='disable' ? '停止账户调度' : '保留调度，下次继续检测'],
     ['单次请求超时', `${c.timeoutSeconds} 秒`], ['降智判定阈值', `${c.degradedPercent}%`], ['低置信度阈值', `${c.lowConfidencePercent}%`], ['连续确认轮数', `${c.confirmationRounds} 轮`],
@@ -280,7 +298,7 @@ async function dispatchQueue() {
 async function refreshProgress() {
   const r=await api.progress(progressRevision)
   if (disposed) return
-  progressRevision=r.revision; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
+  progressRevision=r.revision; scheduleStates.value=r.scheduleStates??{}; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
   if (r.dispatchReady) void dispatchQueue()
   if (!r.changed || !r.jobs) return
   const previousActions=new Map(jobs.value.map(j=>[j.id,j]))
@@ -321,7 +339,7 @@ function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(time
 
 async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
+async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; scheduleStates.value=b.scheduleStates??{}; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
 function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
 async function submit() {
   await action(async () => {
@@ -339,6 +357,26 @@ async function submit() {
   })
 }
 async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
+async function runPlan(id:string) {
+  await action(async () => {
+    const key='plan:'+id
+    const request=requestIds.get(key) ?? createRequestId()
+    requestIds.set(key,request)
+    const state=await api.runPlan(id,revision.value,request)
+    requestIds.delete(key)
+    await refreshJobs()
+    if(state.error) throw new Error(state.error)
+    notice.value=`已提交 ${state.submitted} 个账户，跳过 ${state.busy} 个正在检测的账户。定时时间保持不变。`
+    if(state.submitted){dispatchAfter=0; void dispatchQueue()}
+  })
+}
+async function downgrade() {
+  await action(async () => {
+    await api.downgrade(revision.value)
+    await load()
+    notice.value='已清理在线指纹库和定时计划，可切换到 2.2.1。'
+  })
+}
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }) }
 async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }) }
 async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }) }
@@ -447,10 +485,10 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <span class="ov-value tabular">{{ degradedCount }}</span>
           <span id="ov-degraded-foot" class="ov-foot">未降智 {{ noMatchCount }} · 未检测 {{ untestedCount }}</span>
         </button>
-        <div class="ov-tile ov-status schedule-tile" :class="config?.schedule.enabled ? 'tone-success' : ''">
-          <span class="ov-head"><span class="ov-icon"><CalendarClock :size="15" /></span><span class="ov-label">定时检测</span><span v-if="config?.schedule.enabled" class="pill dot tone-success">已开启</span></span>
-          <span class="ov-value ov-text" :class="{ off: !config?.schedule.enabled }" :title="autoTitle">{{ autoPeriod }}</span>
-          <span class="ov-foot next-run" :title="nextRun != null ? `下次自动检测：${date(nextRun)}` : '当前没有待执行的自动检测'">下次检测 <b>{{ runWhen }}</b></span>
+        <div class="ov-tile ov-status schedule-tile" :class="autoEnabled ? 'tone-success' : ''">
+          <span class="ov-head"><span class="ov-icon"><CalendarClock :size="15" /></span><span class="ov-label">定时检测</span><span v-if="autoEnabled" class="pill dot tone-success">已开启</span></span>
+          <span class="ov-value ov-text" :class="{ off: !autoEnabled }" :title="autoTitle">{{ autoPeriod }}</span>
+          <span class="ov-foot next-run" :title="nextRun != null ? `下次自动检测：${date(nextRun)}` : '当前没有待执行的自动检测'">下次检测 <span v-if="firstPlan" class="plan-next-name" :title="firstPlan.name">{{ firstPlan.name }}</span> <b>{{ runWhen }}</b></span>
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
         <div class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
@@ -523,7 +561,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <template #time="{row}">
             <div v-if="jobOf(row)" class="cell-stack">
               <time class="cell-time tabular" :title="date(jobOf(row)!.finishedAt || jobOf(row)!.createdAt)">{{ when(jobOf(row)!.finishedAt || jobOf(row)!.createdAt) }}</time>
-              <span class="src-pill detection-source" :class="`src-${jobOf(row)!.source}`">{{ sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode) }}</span>
+              <span class="src-pill detection-source" :class="`src-${jobOf(row)!.source}`">{{ sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name) }}</span>
             </div>
             <span v-else class="cell-empty">—</span>
           </template>
@@ -540,7 +578,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       </section>
     </template>
 
-    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
 
     <template v-if="tab==='history'">
       <section class="overview overview-history" aria-label="检测记录概览">
@@ -565,6 +603,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div class="list-toolbar">
           <div class="list-filters">
             <ZInput v-model="historySearch" class="list-search" placeholder="搜索账户名称或ID" clearable aria-label="搜索历史账户"><template #prefix><Search :size="15" /></template></ZInput>
+            <ZSelect v-if="historyPlans.length>1 || historyPlan" v-model="historyPlan" class="list-filter" :options="historyPlans" aria-label="历史定时计划筛选" />
             <ZSelect v-model="historyVerdict" class="list-filter" :options="resultOptions" aria-label="历史结论筛选" />
           </div>
           <div class="list-actions">
@@ -599,7 +638,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <template #createdAt="{row}">
             <div class="cell-stack">
               <time class="cell-time tabular" :title="date(row.createdAt)">{{ when(row.createdAt) }}</time>
-              <span class="src-pill detection-source" :class="`src-${row.source}`">{{ sourceLabel(row.source, row.triggerCode) }}</span>
+              <span class="src-pill detection-source" :class="`src-${row.source}`">{{ sourceLabel(row.source, row.triggerCode, row.plan?.name) }}</span>
             </div>
           </template>
           <template #actions="{row}"><div class="row-actions"><ZButton size="small" variant="text" :disabled="busy" @click="openReport(row.id)">报告</ZButton><ZButton v-if="active(row)" size="small" variant="text" :disabled="busy" @click="cancel(row.id)">取消</ZButton><ZButton v-else size="small" variant="text" :disabled="busy || !historyDeletable(row)" @click="remove(row.id)">删除</ZButton></div></template>
@@ -654,7 +693,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <span class="avatar" aria-hidden="true">{{ (report.accountName || '?').slice(0,1).toUpperCase() }}</span>
             <div class="rpt-who-text">
               <b>{{ report.accountName }}</b>
-              <span class="rpt-who-meta"><span class="src-pill" :class="`src-${report.source || 'manual'}`">{{ sourceLabel(report.source, report.trigger?.code) }}</span><span class="mono" :title="report.id">{{ report.accountId }}</span></span>
+              <span class="rpt-who-meta"><span class="src-pill" :class="`src-${report.source || 'manual'}`">{{ sourceLabel(report.source, report.trigger?.code, report.plan?.name) }}</span><span class="mono" :title="report.id">{{ report.accountId }}</span></span>
             </div>
             <ZButton size="small" :disabled="busy" @click="openReport(report.id)"><template #icon><RefreshCw :size="14" /></template>刷新报告</ZButton>
           </div>
@@ -727,7 +766,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <dl class="rpt-kv grid">
                 <div v-for="[k,v] in snapshot" :key="k"><dt>{{ k }}</dt><dd :class="{ mono: /模型|提交/.test(k) }">{{ v }}</dd></div>
               </dl>
-              <details class="rpt-json"><summary>原始 JSON</summary><pre>{{ JSON.stringify({config:report.config,bankHash:report.bankHash,bankCommit:report.bankCommit,engineCommit:report.engineCommit},null,2) }}</pre></details>
+              <details class="rpt-json"><summary>原始 JSON</summary><pre>{{ JSON.stringify({plan:report.plan,config:report.config,bankHash:report.bankHash,bankCommit:report.bankCommit,engineCommit:report.engineCommit},null,2) }}</pre></details>
             </div>
           </details>
           <details class="rpt-fold" :open="report.status === 'failed'">

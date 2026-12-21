@@ -36,6 +36,7 @@ try {
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
+      else if(input.path==='api/schedules/run'){result={matched:1,submitted:1,busy:0,overlap:0}}
       else if(input.path==='api/config'){const data=JSON.parse(input.body);b.config=data.config;b.configRevision++;result={config:data.config,revision:b.configRevision}}
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
@@ -295,6 +296,7 @@ try {
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
   await toggleOptions('正常分组',['正常组'])
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
@@ -352,9 +354,9 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupId),'group-normal')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.groups),['__ungrouped__','group-test'])
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plans),['plus','pro'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plan),'')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plans),['plus','pro'])
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plan),'')
   await timeout.fill('0')
   await selectSection('rules')
   await failureRetries.fill('0')
@@ -380,11 +382,13 @@ try {
   assert.equal(backup.config.requestRejectedAction,'disable')
   assert.deepEqual(backup.config.triggerPlans,['team','free'])
   assert.deepEqual(backup.config.triggerGroups,['group-test','group-degraded'])
-  assert.deepEqual(backup.config.schedule.filter.groups,['__ungrouped__','group-test'])
+  assert.deepEqual(backup.config.schedules[0].schedule.filter.groups,['__ungrouped__','group-test'])
   const saveCalls=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length)
   // A legacy group appears selected and stays cleared after deselection and save.
   delete backup.config.triggerPlans
   delete backup.config.triggerGroups
+  backup.config.schedule=backup.config.schedules[0].schedule
+  delete backup.config.schedules
   delete backup.config.schedule.filter.groups
   backup.config.schedule.filter.group='group-test'
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
@@ -395,6 +399,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await page.getByLabel('定时分组筛选',{exact:true}).getByText('测试组',{exact:true}).waitFor()
   await toggleOptions('定时分组筛选',['测试组'])
   await selectSection('rules')
@@ -408,10 +413,50 @@ try {
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.requestModel==='restored-model')
   const restored=await page.evaluate(()=>window.__fixture.bootstrap.config)
-  assert.equal(restored.schedule.filter.group,'')
-  assert.deepEqual(restored.schedule.filter.groups,[])
+  assert.equal(restored.schedules[0].schedule.filter.group,'')
+  assert.deepEqual(restored.schedules[0].schedule.filter.groups,[])
   assert.deepEqual(restored.triggerGroups,[])
   assert.deepEqual(restored.triggerPlans,[])
+  await selectSection('schedule')
+  await page.getByRole('button',{name:'复制',exact:true}).click()
+  await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
+  await page.getByLabel('优先级',{exact:true}).fill('10')
+  await page.locator('.plan-tab').filter({hasText:'判定与复测'}).click()
+
+  await page.getByRole('button',{name:'音频检测',exact:true}).click()
+  await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
+  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  await toggleOptions('正常分组',['正常组'])
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
+  const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
+  assert.notEqual(plans[0].id,plans[1].id)
+  assert.equal(plans[1].autoRestore,true)
+  assert.equal(plans[1].detection.detectionMethod,'audio')
+  assert.equal(plans[1].detection.normalGroupId,'group-normal')
+  assert.equal(plans[1].priority,10)
+  assert.equal(plans[1].schedule.enabled,false)
+  const copy=page.getByRole('article',{name:'隔离组复测'})
+  await page.screenshot({path:resolve(shots,'schedules.png')})
+  await page.setViewportSize({width:390,height:844})
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+  await page.getByRole('button',{name:'新建计划'}).click()
+  await page.getByRole('textbox',{name:'计划名称'}).fill('新建移动端计划')
+  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
+  await page.getByRole('button',{name:'从全局复制检测参数'}).click()
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+  await page.getByRole('button',{name:'返回计划列表'}).click()
+  const mobilePlan=page.getByRole('article',{name:'新建移动端计划'})
+  await mobilePlan.getByText('删除',{exact:true}).click()
+  await mobilePlan.getByText('确认删除',{exact:true}).click()
+  await page.setViewportSize({width:1440,height:1050})
+  await copy.getByText('立即执行',{exact:true}).click()
+  await page.waitForFunction(()=>window.__calls.some(c=>c.path==='api/schedules/run'))
+  await copy.getByText('删除',{exact:true}).click()
+  await copy.getByText('确认删除',{exact:true}).click()
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===1)
+
   await selectSection('backup')
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
@@ -540,9 +585,10 @@ try {
   // Disabling the schedule must flip the summary to the closed state.
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await page.getByText('开启定时检测',{exact:true}).click()
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
-  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedule.enabled===false)
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.[0]?.schedule.enabled===false)
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   await page.locator('.schedule-tile').filter({hasText:'已关闭'}).waitFor()
   assert.doesNotMatch(await page.locator('.schedule-tile').innerText(),/已开启/)

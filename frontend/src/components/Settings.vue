@@ -9,11 +9,13 @@ import {
   ArchiveRestore, AudioLines, BellRing, CalendarClock, Check, ChevronDown, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
+import { createRequestId } from '../request-id'
+import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, period } from '../schedules'
 import { api, date, statusLabels } from '../api'
-import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
+import type { Account, Bank, Banks, Config, DetectionConfig, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
-const props = defineProps<{ config: Config; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
-const emit = defineEmits<{ save: [config: Config]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
+const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
+const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
 
 const uid = useId()
 const id = (name: string) => `${uid}-${name}`
@@ -31,6 +33,7 @@ const currentSection = defineModel<string>('section', { required: true })
 const savebar = ref<HTMLElement>()
 const panel = ref<HTMLElement>()
 async function showSection(key: string) {
+  editingId.value = null
   currentSection.value = key
   await nextTick()
   panel.value?.focus({ preventScroll: true })
@@ -43,15 +46,10 @@ function normalizeFilters(config: Config) {
   config.detectionMethod ??= 'fingerprint'
   config.triggerPlans ??= []
   config.triggerGroups ??= []
-  const filter = config.schedule.filter
-  // Consume legacy values once so clearing a selection cannot restore them.
-  if (!filter.plans?.length) filter.plans = filter.plan ? [filter.plan] : []
-  if (!filter.groups?.length) filter.groups = filter.group ? [filter.group] : []
-  filter.plan = ''
-  filter.group = ''
+  normalizeSchedules(config)
 }
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
-const aliasText = (config: Config) => Object.entries(config.aliases).map(([a, b]) => `${a}=${b}`).join('\n')
+const aliasText = (config: DetectionConfig) => Object.entries(config.aliases).map(([a, b]) => `${a}=${b}`).join('\n')
 const splitCodes = (text: string) => text.split(/[,，\s]+/).filter(Boolean)
 const parseCodes = (text: string) => splitCodes(text).map(code => /^\d+$/.test(code) ? Number(code) : code)
 const uniqueCodes = (codes: TriggerCode[]) => [...new Set(codes)]
@@ -67,8 +65,71 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
-const audioMode = computed(() => cfg.value.detectionMethod === 'audio')
+const editingId = ref<string|null>(null)
+const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
+const planTab = ref('scope')
+const planTabs = [{key:'scope', label:'时间与范围'}, {key:'request',label:'检测请求'}, {key:'rules',label:'判定与复测'}, {key:'actions',label:'账户处理'}]
+const section = computed(() => editing.value ? planTab.value : currentSection.value)
+const params = computed(() => editing.value?.detection ?? cfg.value)
+const audioMode = computed(() => params.value.detectionMethod === 'audio')
 const aliases = ref(aliasText(cfg.value))
+const planAliasText = ref(new Map<string,string>())
+const activeAliases = computed({
+  get: () => editing.value ? planAliasText.value.get(editing.value.id) ?? aliasText(params.value) : aliases.value,
+  set(text:string) {
+    if (!editing.value) { aliases.value = text; return }
+    const p = editing.value
+    planAliasText.value.set(p.id,text)
+    const mapping = parseAliases(text)
+    if (mapping) p.detection.aliases = mapping
+  },
+})
+const pendingDelete = ref('')
+const confirmDowngrade = ref(false)
+function editPlan(p:SchedulePlan) {
+  editingId.value=p.id
+  planTab.value='scope'
+  pendingDelete.value=''
+}
+function newPlan(from?:SchedulePlan) {
+  const list=cfg.value.schedules ??= []
+  const plan:SchedulePlan=from ? clone(from) : {
+    id:'',name:`定时计划 ${list.length+1}`,priority:0,autoRestore:false,
+    schedule:emptySchedule(),detection:copyDetection(cfg.value)
+  }
+  plan.id=createRequestId()
+  if (from) plan.name=from.name.slice(0,59)+' 副本'
+  else {
+    plan.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    plan.detection.aliases=parseAliases(aliases.value) ?? plan.detection.aliases
+  }
+  plan.schedule.enabled=false
+  list.push(plan)
+  editPlan(plan)
+}
+function removePlan(id:string) {
+  cfg.value.schedules=cfg.value.schedules?.filter(p=>p.id!==id)
+  planAliasText.value.delete(id)
+  pendingDelete.value=''
+}
+function copyGlobal() {
+  const p=editing.value
+  if(!p) return
+  const mapping=parseAliases(aliases.value)
+  if(!mapping){ emit('error','请先修正全局模型别名'); return }
+  p.detection=copyDetection(cfg.value)
+  p.detection.aliases=mapping
+  planAliasText.value.delete(p.id)
+}
+const scopeLabel = (p:SchedulePlan) => p.schedule.scope==='ids' ? '固定账户' :
+  p.schedule.filter.groups.map(id=>groupOptions.value.find(g=>g.value===id)?.label ?? id).join('、') || '全部分组'
+const preview = computed(() => props.accounts.filter(a=>editing.value && matchesSchedule(a,editing.value.schedule)))
+const storage = (bank:Bank) => {
+  if (!bank.storedBytes) return bank.chunks ? '旧版存储' : '内置库 · 不占用在线存储'
+  const capacity=props.banks.capacityBytes || 16777216
+  return `${(bank.storedBytes/1048576).toFixed(2)} / ${capacity/1048576} MiB · ${(bank.storedBytes*100/capacity).toFixed(1)}%`
+}
+watch(editingId,()=>{ models.value=[]; rulesNotice.value='' })
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
 const models = ref<string[]>([])
 const loadingModels = ref(false)
@@ -96,12 +157,19 @@ function snapshot(config: Config, aliasMap: Record<string, string>) {
 const savedSnapshot = computed(() => snapshot(props.config, props.config.aliases))
 const dirty = computed(() => {
   const mapping = parseAliases(aliases.value)
-  return !mapping || snapshot(cfg.value, mapping) !== savedSnapshot.value
+  return !mapping || Array.from(planAliasText.value.values()).some(v=>!parseAliases(v)) || snapshot(cfg.value, mapping) !== savedSnapshot.value
 })
 
 type NumberKey = 'challengesPerRound' | 'maxOutputTokens' | 'timeoutSeconds' | 'maxConcurrency' | 'lowConfidencePercent' | 'degradedPercent' | 'confirmationRounds' | 'lowConfidenceRetries' | 'failureRetries' | 'retryDelaySeconds' | 'retentionPerAccount' | 'triggerCooldownMinutes' | 'updateIntervalHours'
 interface NumberField { key: NumberKey; label: string; min: number; max?: number; step?: number; help: string; detail?: string }
-const number = (event: Event, key: NumberKey) => { cfg.value[key] = Number((event.target as HTMLInputElement).value) }
+function number(event:Event,key:NumberKey) {
+  const n=Number((event.target as HTMLInputElement).value)
+  if (key==='retentionPerAccount'||key==='triggerCooldownMinutes'||key==='updateIntervalHours') cfg.value[key]=n
+  else params.value[key]=n
+}
+function numericValue(key:NumberKey) {
+  return key==='retentionPerAccount'||key==='triggerCooldownMinutes'||key==='updateIntervalHours' ? cfg.value[key] : params.value[key]
+}
 const requestNumbers: NumberField[] = [
   { key: 'challengesPerRound', label: '每轮挑战数', min: 1, max: 3, step: 1, help: '默认 1。设为 3 时每轮 3 个回答，才有 lm-detector 校准置信度；1–2 只给排名。',
     detail: 'lm-detector 只为每轮 3 个有效回答校准置信度。挑战数小于 3 时，只按最高候选是否在降级名单内并连续确认轮数判定，概率阈值与低置信度复测不生效。挑战数为 3 时每轮请求量与 Key 用量约为 3 倍；失败重试按单个挑战计。' },
@@ -120,7 +188,8 @@ const ruleNumbers: NumberField[] = [
   { key: 'retentionPerAccount', label: '每账号保留检测记录数', min: 1, max: 100, help: '每个账户只保留最近 N 条检测记录（1–100），超出的旧记录在提交检测、保存参数和后台维护时清理。' },
   { key: 'retryDelaySeconds', label: '复测与失败重试间隔（秒）', min: 0, max: 3600, help: '最短间隔为 0–3600 秒。设为 0 时，时间预算充足即可连续执行。' },
 ]
-const audioRuleNumbers = ruleNumbers.filter(f => !['lowConfidencePercent', 'degradedPercent', 'lowConfidenceRetries'].includes(f.key))
+const visibleRules = computed(()=>ruleNumbers.filter(f=>(!editing.value || f.key!=='retentionPerAccount') &&
+  (!audioMode.value || !['lowConfidencePercent','degradedPercent','lowConfidenceRetries'].includes(f.key))))
 const audioRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency'].includes(f.key))
 
 const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.name })))
@@ -128,10 +197,10 @@ const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m 
 const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(s => ({ value: s, label: s || '不传递' }))
 const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
 const pendingOptions = computed(() => [{ value: '', label: '不移组（默认）' }, ...groupChoices.value])
-const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
-const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
+const targetOptions = computed(() => [{ value: '', label: editing.value ? '不使用' : '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
+const normalOptions = computed(() => [{ value: '', label: editing.value ? '不使用' : '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
-const targetModel = computed(() => cfg.value.aliases?.[cfg.value.requestModel] || cfg.value.requestModel)
+const targetModel = computed(() => params.value.aliases?.[params.value.requestModel] || params.value.requestModel)
 const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
 const groupOptions = computed(() => [{ value: '__ungrouped__', label: '未分组' }, ...groupChoices.value])
 const planOptions = computed(() => Array.from(new Set(props.accounts.map(a => a.planType || 'unknown'))).sort().map(p => ({ value: p, label: p })))
@@ -151,14 +220,14 @@ const modelFamilies = computed(() => {
     families.get(family)!.push({ value: m.id, label: m.label })
   }
   const known = new Set(props.banks.active.models.map(m => m.id))
-  const missing = cfg.value.degradedModels.filter(m => !known.has(m))
+  const missing = params.value.degradedModels.filter(m => !known.has(m))
   return [
     ...[...families].map(([family, list]) => ({ family, name: familyNames[family] || family, models: list, missing: false })),
     ...(missing.length ? [{ family: '__missing__', name: '不在当前库', models: missing.map(m => ({ value: m, label: m })), missing: true }] : []),
   ]
 })
 const toggleModel = (model: string, checked: boolean) => {
-  cfg.value.degradedModels = checked ? [...cfg.value.degradedModels, model] : cfg.value.degradedModels.filter(x => x !== model)
+  params.value.degradedModels = checked ? [...params.value.degradedModels, model] : params.value.degradedModels.filter(x => x !== model)
 }
 
 watch(() => cfg.value.triggerPendingGroupId, group => {
@@ -190,13 +259,19 @@ const bankMeta = computed(() => [
 ])
 
 function useDefaults() {
+  if(editing.value){
+    Object.assign(params.value,{lowConfidencePercent:20,degradedPercent:90,confirmationRounds:1,lowConfidenceRetries:1,failureRetries:4,requestRejectedAction:'continue',retryDelaySeconds:10})
+    rulesNotice.value='已填入当前计划的默认判定与复测参数。'
+    return
+  }
   Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '', triggerAutoRestore: false })
   codesText.value = 'server_is_overloaded'
   rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟、检测前不移组。保存后生效。'
 }
 function exportConfig() {
   const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: props.config }
-  exportedJson.value = JSON.stringify(data, null, 2) + '\n'
+  const pretty = JSON.stringify(data, null, 2) + '\n'
+  exportedJson.value = new Blob([pretty]).size > 250000 ? JSON.stringify(data) : pretty
   // RS embeds this page with sandbox="allow-scripts", which blocks downloads.
   // Always expose the JSON so backup also works inside that isolated frame.
   if (window.top === window) {
@@ -227,6 +302,7 @@ async function importConfig(event: Event) {
     const wrapped = Object.hasOwn(data, 'format')
     if (wrapped && (data.format !== 'modeltrace-health-config' || data.version !== 1 || data.pluginId !== 'personal.modeltrace-health')) throw new Error('配置文件类型或版本不受支持')
     const result = await api.previewConfig(wrapped ? data.config : data)
+    planAliasText.value.clear()
     cfg.value = result.config
     normalizeFilters(cfg.value)
     aliases.value = aliasText(cfg.value)
@@ -237,9 +313,15 @@ async function importConfig(event: Event) {
 }
 async function fetchModels() {
   loadingModels.value = true
-  try { models.value = (await api.models(cfg.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
+  try { models.value = (await api.models(params.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
 }
 function save() {
+  for (const p of cfg.value.schedules ?? []) {
+    if (!parseAliases(planAliasText.value.get(p.id) ?? '')) {
+      currentSection.value='schedule'; editPlan(p); planTab.value='rules'
+      emit('error','请修正计划的模型别名，每行一条 请求名称=指纹库模型ID');return
+    }
+  }
   if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
@@ -255,7 +337,7 @@ function save() {
     <header ref="savebar" class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
-        <p>手动与定时检测共用；保存后用于新任务，运行中的任务沿用原配置。</p>
+        <p>手动与日志触发使用全局参数。定时计划独立配置，保存后用于新任务。</p>
       </div>
       <div class="savebar-actions">
         <span aria-live="polite"><span v-if="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else class="saved"><Check :size="14" />已保存</span></span>
@@ -272,41 +354,140 @@ function save() {
       </button>
     </nav>
     <div :id="id('panel')" class="section-list">
+    <section v-if="currentSection==='schedule' && !editing" ref="panel" class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div><h3 :id="id('schedule')">定时检测</h3>
+          <p>已启用 {{ cfg.schedules?.filter(p=>p.schedule.enabled).length }} 个计划 · 下次执行 {{ date(nextDue) }}</p>
+        </div></div>
+        <ZButton type="primary" @click="newPlan()">新建计划</ZButton>
+      </div>
+      <p class="help">计划独立保存检测参数。多个计划同时命中时，优先级数字大的先执行，同级按列表顺序执行。已停用的账户会跳过。</p>
+      <div v-if="!cfg.schedules?.length" class="plan-empty">
+        <CalendarClock :size="28" /><strong>还没有定时计划</strong>
+        <p>可为正常组设置每小时巡检，为降智组设置每日复测。</p>
+      </div>
+      <article v-for="p in cfg.schedules" :key="p.id" class="plan-card" :aria-label="p.name">
+        <div class="plan-line">
+          <strong>{{ p.name }}</strong>
+          <span class="pill tone-neutral">优先级 {{ p.priority }}</span>
+          <ZSwitch v-model="p.schedule.enabled" :label="p.schedule.enabled?'已启用':'已停用'" />
+        </div>
+        <div class="plan-line">
+          <span>{{ scopeLabel(p) }}</span><span>{{ period(p) }}</span>
+          <span class="pill tone-primary">{{ p.detection.detectionMethod==='audio'?'音频检测':'指纹检测' }}</span>
+          <span v-if="p.autoRestore" class="pill tone-success">正常后自动移回</span>
+        </div>
+        <div class="plan-line help">
+          <span>当前匹配 {{ accounts.filter(a=>matchesSchedule(a,p.schedule)).length }} 个账户</span>
+          <span>上次执行 {{ date(scheduleStates[p.id]?.lastRunAt) }}</span>
+          <span>下次执行 {{ date(scheduleStates[p.id]?.nextDue) }}</span>
+        </div>
+        <div v-if="scheduleStates[p.id]?.lastRunAt" class="help">
+          上次匹配 {{ scheduleStates[p.id].matched }} · 提交 {{ scheduleStates[p.id].submitted }} · 已有任务 {{ scheduleStates[p.id].busy }} · 重叠跳过 {{ scheduleStates[p.id].overlap }}
+        </div>
+        <div v-if="scheduleStates[p.id]?.error" class="notice tone-danger block">{{ scheduleStates[p.id].error }}</div>
+        <div class="plan-line">
+          <ZButton size="small" :disabled="dirty || busy || !p.detection.keyId" @click="emit('run',p.id)">立即执行</ZButton>
+          <ZButton size="small" @click="editPlan(p)">编辑</ZButton>
+          <ZButton size="small" @click="newPlan(p)">复制</ZButton>
+          <ZButton v-if="pendingDelete!==p.id" size="small" @click="pendingDelete=p.id">删除</ZButton>
+          <template v-else>
+            <span>已提交的任务会继续执行。</span>
+            <ZButton size="small" @click="removePlan(p.id)">确认删除</ZButton>
+            <ZButton size="small" @click="pendingDelete=''">取消</ZButton>
+          </template>
+        </div>
+      </article>
+      <p v-if="dirty" class="help">保存全部参数后可立即执行。立即执行不会改变下次定时时间。</p>
+    </section>
+
+    <div v-if="editing" class="panel schedule plan-toolbar">
+      <div class="plan-line">
+        <ZButton size="small" @click="editingId=null">返回计划列表</ZButton>
+        <strong>{{ editing.name || '未命名计划' }}</strong>
+        <ZButton size="small" @click="copyGlobal">从全局复制检测参数</ZButton>
+      </div>
+      <div class="plan-line">
+        <button v-for="item in planTabs" :key="item.key" class="plan-tab" type="button" :aria-pressed="planTab===item.key" @click="planTab=item.key">{{ item.label }}</button>
+      </div>
+    </div>
+    <section v-if="editing && section==='scope'" class="panel schedule">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><Clock :size="17" /></span><h3>时间与范围</h3></div>
+        <ZSwitch v-model="editing.schedule.enabled" label="开启定时检测" />
+      </div>
+      <div class="grid">
+        <div class="field"><span class="field-label">计划名称</span><ZInput v-model="editing.name" aria-label="计划名称" /></div>
+        <div class="field"><label class="field-label" :for="id('priority')">优先级</label><input :id="id('priority')" v-model.number="editing.priority" type="number" min="0" max="4294967295" class="control" /></div>
+      </div>
+      <div class="subhead">执行周期</div>
+      <div class="grid">
+        <div class="field"><span class="field-label">定时方式</span><ZSelect v-model="editing.schedule.kind" :options="kindOptions" aria-label="定时方式" /></div>
+        <div v-if="editing.schedule.kind === 'interval'" class="field"><label class="field-label" :for="id('interval')">间隔（分钟）</label><input :id="id('interval')" v-model.number="editing.schedule.intervalMinutes" class="control" type="number" min="1" max="43200"></div>
+        <div v-else class="field"><label class="field-label" :for="id('time')">每日时间</label><input :id="id('time')" v-model="editing.schedule.time" class="control" type="time" required></div>
+        <div class="field"><span class="field-label">时区（IANA）</span><ZInput v-model="editing.schedule.timezone" placeholder="Asia/Shanghai" aria-label="时区" /></div>
+      </div>
+      <div class="subhead">检测范围</div>
+      <div class="grid">
+        <div class="field"><span class="field-label">账户范围</span><ZSelect v-model="editing.schedule.scope" :options="scopeOptions" aria-label="定时账户范围" /></div>
+        <template v-if="editing.schedule.scope === 'filter'">
+          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="editing.schedule.filter.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
+          <div class="field"><span class="field-label">账户状态</span><ZSelect v-model="editing.schedule.filter.status" :options="statusOptions" aria-label="定时状态筛选" /></div>
+          <div class="field"><span class="field-label">分组</span><ZSelect v-model="editing.schedule.filter.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="定时分组筛选" /></div>
+          <div class="field"><span class="field-label">账户关键词</span><ZInput v-model="editing.schedule.filter.keyword" placeholder="名称、邮箱或ID" aria-label="定时关键词" /></div>
+        </template>
+        <div v-else class="field span-all">
+          <div class="field-row">
+            <label class="field-label" :for="id('ids')">固定账户列表</label>
+            <span class="pill tone-neutral">已保存 {{ editing.schedule.accountIds.length }} 个账户</span>
+            <ZButton size="small" :disabled="!selected.length" @click="editing.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
+          </div>
+          <textarea :id="id('ids')" class="control mono" :value="editing.schedule.accountIds.join('\n')" rows="3" placeholder="每行一个账户ID" spellcheck="false" @input="editing.schedule.accountIds = ($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)" />
+        </div>
+      </div>
+      <details class="plan-preview">
+        <summary>预览匹配账户（{{ preview.length }}）</summary>
+        <div v-for="a in preview" :key="a.id">{{ a.email || a.name }} · {{ a.id }}</div>
+      </details>
+      <span class="help">动态范围在每次执行时重新匹配，每次最多提交 500 个已启用的 OpenAI 账户。</span>
+      <span v-if="preview.length>500" class="notice tone-warning block">匹配超过 500 个账户，请缩小范围。</span>
+    </section>
+
     <!-- 1. Request -->
-    <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
+    <section v-if="section === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
       </div>
       <div class="grid">
-        <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
+        <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="params.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
         <div v-if="audioMode" class="field">
           <span class="field-label">请求模型</span>
           <strong class="mono">gpt-6.3-astra</strong>
           <span class="help">音频检测固定使用此模型。切回指纹检测可继续使用原模型和生成参数。</span>
         </div>
         <template v-else>
-          <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
+          <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="params.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
           <div class="field">
             <span class="field-label">从模型目录选择</span>
-            <div class="inline-control"><ZSelect v-model="cfg.requestModel" :options="modelOptions" placeholder="先读取，或直接手动输入" aria-label="模型目录" /><ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取</ZButton></div>
+            <div class="inline-control"><ZSelect v-model="params.requestModel" :options="modelOptions" placeholder="先读取，或直接手动输入" aria-label="模型目录" /><ZButton :disabled="!params.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取</ZButton></div>
           </div>
           <div class="field">
             <label class="field-label" :for="id('temperature')">temperature</label>
-            <input :id="id('temperature')" class="control" :value="cfg.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="cfg.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
+            <input :id="id('temperature')" class="control" :value="params.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="params.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
             <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
           </div>
-          <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
+          <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="params.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
         </template>
         <div v-for="f in (audioMode ? audioRequestNumbers : requestNumbers)" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
-          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
+          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="numericValue(f.key)" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
         </div>
       </div>
     </section>
 
     <!-- 2. Verdict rules -->
-    <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
+    <section v-if="section === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>{{ audioMode ? '每轮发送一次短音频，连续命中指定轮数后确认降智。' : '按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。' }}</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
@@ -316,8 +497,8 @@ function save() {
       <div class="field rule-field detection-method-field">
         <span :id="id('method')" class="field-label">检查方法</span>
         <div class="method-toggle" role="group" :aria-labelledby="id('method')">
-          <button type="button" :aria-pressed="!audioMode" @click="cfg.detectionMethod = 'fingerprint'"><Fingerprint :size="16" />指纹检测</button>
-          <button type="button" :aria-pressed="audioMode" @click="cfg.detectionMethod = 'audio'"><AudioLines :size="16" />音频检测</button>
+          <button type="button" :aria-pressed="!audioMode" @click="params.detectionMethod = 'fingerprint'"><Fingerprint :size="16" />指纹检测</button>
+          <button type="button" :aria-pressed="audioMode" @click="params.detectionMethod = 'audio'"><AudioLines :size="16" />音频检测</button>
         </div>
         <div v-if="audioMode" class="help">
           <p>固定向 <b class="mono">gpt-6.3-astra</b> 发送 10 ms 的 demo.wav。请确认账户和计量 Key 有权使用该模型。</p>
@@ -328,77 +509,82 @@ function save() {
 
       <div v-if="!audioMode" class="field rule-field">
         <span :id="id('rule')" class="field-label">降智判定规则</span>
-        <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
-        <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选出现在下方降级模型名单中即视为降智；请求模型本身在名单内时不判定。</span>
+        <ZSegmented v-model="params.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
+        <span v-if="params.degradeRule === 'degraded_model'" class="help">最高候选出现在下方降级模型名单中即视为降智；请求模型本身在名单内时不判定。</span>
         <span v-else class="help">最高候选与目标模型 <b class="mono">{{ targetModel }}</b> 不一致即视为降智（目标模型为请求模型经别名映射后的结果，需在当前指纹库内）。
           <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
       </div>
 
-      <div v-if="!audioMode && cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
+      <div v-if="!audioMode && params.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
         <div class="models-head">
           <span :id="id('models')" class="field-label">降级模型名单</span>
-          <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
+          <span class="pill" :class="params.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ params.degradedModels.length }} / {{ banks.active.models.length }}</span>
           <span class="help">点选即可加入或移出名单，至少选择 1 个。</span>
         </div>
         <div v-for="fam in modelFamilies" :key="fam.family" class="family">
           <span class="family-name" :class="{ 'text-warning': fam.missing }">{{ fam.name }}</span>
           <div class="chips">
-            <label v-for="m in fam.models" :key="m.value" class="chip" :class="{ on: cfg.degradedModels.includes(m.value), missing: fam.missing }" :title="fam.missing ? '当前指纹库不存在此模型，保存前请移出' : m.value">
-              <input type="checkbox" class="visually-hidden" :checked="cfg.degradedModels.includes(m.value)" @change="toggleModel(m.value, ($event.target as HTMLInputElement).checked)">
-              <span class="tick"><Check v-if="cfg.degradedModels.includes(m.value)" :size="10" :stroke-width="3.5" /></span>{{ m.label }}
+            <label v-for="m in fam.models" :key="m.value" class="chip" :class="{ on: params.degradedModels.includes(m.value), missing: fam.missing }" :title="fam.missing ? '当前指纹库不存在此模型，保存前请移出' : m.value">
+              <input type="checkbox" class="visually-hidden" :checked="params.degradedModels.includes(m.value)" @change="toggleModel(m.value, ($event.target as HTMLInputElement).checked)">
+              <span class="tick"><Check v-if="params.degradedModels.includes(m.value)" :size="10" :stroke-width="3.5" /></span>{{ m.label }}
             </label>
           </div>
         </div>
       </div>
 
       <div class="grid">
-        <div v-for="f in (audioMode ? audioRuleNumbers : ruleNumbers)" :key="f.key" class="field">
+        <div v-for="f in visibleRules" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
-          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
+          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="numericValue(f.key)" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
         </div>
         <div class="field span-all">
           <span class="field-label">请求被拒绝后的处理</span>
-          <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
+          <ZSelect v-model="params.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
           <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
         <div v-if="!audioMode" class="field span-all">
           <label class="field-label" :for="id('aliases')">模型别名</label>
-          <textarea :id="id('aliases')" v-model="aliases" class="control mono" rows="3" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
+          <textarea :id="id('aliases')" v-model="activeAliases" class="control mono" rows="3" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
           <span :id="id('aliases-help')" class="help">每行一条：请求名称=指纹库模型ID，用于自定义请求模型名映射到指纹库模型。</span>
         </div>
       </div>
     </section>
 
     <!-- 3. Actions after confirmation -->
-    <section v-if="currentSection === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
+    <section v-if="section === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>达到确认轮数后自动执行；两项可同时开启，分别执行。</p></div></div>
       </div>
       <div class="options">
-        <div class="option" :class="{ on: cfg.autoDisable }">
+        <div class="option" :class="{ on: params.autoDisable }">
           <div class="option-main">
-            <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
+            <ZSwitch v-model="params.autoDisable" label="确认降智后自动关闭该账户调度" />
             <span class="help option-help">账户停止接收调度，需由管理员在宿主中手动恢复。</span>
           </div>
         </div>
-        <div class="option" :class="{ on: cfg.autoMoveGroup }">
+        <div class="option" :class="{ on: params.autoMoveGroup }">
           <div class="option-main">
-            <ZSwitch v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
+            <ZSwitch v-model="params.autoMoveGroup" label="确认降智后移入指定分组" />
             <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
           </div>
         </div>
       </div>
       <div class="normal-group">
         <span class="field-label">降智目标分组</span>
-        <ZSelect v-model="cfg.targetGroupId" class="normal-select" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
-        <span class="help">供「移入降智」按钮和自动移组使用。关闭自动移组时仍可手动移入。</span>
+        <ZSelect v-model="params.targetGroupId" class="normal-select" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
+        <span class="help">{{ editing ? '本计划确认降智后的移组目标。' : '供「移入降智」按钮和自动移组使用。关闭自动移组时仍可手动移入。' }}</span>
       </div>
       <div class="normal-group">
         <span class="field-label">正常分组</span>
-        <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="normalOptions" placeholder="选择已有分组" aria-label="正常分组" />
-        <span class="help">手动“移回正常”和日志触发的自动移回共用此分组。移组不改变账户调度状态。</span>
+        <ZSelect v-model="params.normalGroupId" class="normal-select" :options="normalOptions" placeholder="选择已有分组" aria-label="正常分组" />
+        <span class="help">{{ editing ? '仅供此计划自动移回使用。' : '手动“移回正常”和日志触发的自动移回共用此分组。移组不改变账户调度状态。' }}</span>
       </div>
+      <div v-if="editing" class="normal-group">
+        <ZSwitch v-model="editing.autoRestore" label="未降智时自动移回正常分组" />
+        <span class="help">仅在本计划明确判定未降智时执行。失败、不确定或分组已变化时保留原分组。</span>
+      </div>
+      <div v-if="params.autoDisable" class="notice tone-warning block"><TriangleAlert :size="15" />关闭账户调度后，定时计划会跳过该账户，无法自动复测恢复。</div>
       <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
     </section>
 
@@ -453,40 +639,6 @@ function save() {
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>
 
-    <!-- 5. Schedule -->
-    <section v-if="currentSection === 'schedule'" ref="panel" class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
-      <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><CalendarClock :size="17" /></span><div><h3 :id="id('schedule')">自动定时检测</h3><p>按计划自动检测匹配范围内已启用的 OpenAI 账户。</p></div></div>
-        <div class="panel-actions"><ZSwitch v-model="cfg.schedule.enabled" label="开启定时检测" /></div>
-      </div>
-      <div class="grid">
-        <div class="field"><span class="field-label">定时方式</span><ZSelect v-model="cfg.schedule.kind" :options="kindOptions" aria-label="定时方式" /></div>
-        <div v-if="cfg.schedule.kind === 'interval'" class="field"><label class="field-label" :for="id('interval')">间隔（分钟）</label><input :id="id('interval')" v-model.number="cfg.schedule.intervalMinutes" class="control" type="number" min="1" max="43200"></div>
-        <div v-else class="field"><label class="field-label" :for="id('time')">每日时间</label><input :id="id('time')" v-model="cfg.schedule.time" class="control" type="time" required></div>
-        <div class="field"><span class="field-label">时区（IANA）</span><ZInput v-model="cfg.schedule.timezone" placeholder="Asia/Shanghai" aria-label="时区" /></div>
-      </div>
-      <div class="subhead">检测范围</div>
-      <div class="grid">
-        <div class="field"><span class="field-label">账户范围</span><ZSelect v-model="cfg.schedule.scope" :options="scopeOptions" aria-label="定时账户范围" /></div>
-        <template v-if="cfg.schedule.scope === 'filter'">
-          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.schedule.filter.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
-          <div class="field"><span class="field-label">账户状态</span><ZSelect v-model="cfg.schedule.filter.status" :options="statusOptions" aria-label="定时状态筛选" /></div>
-          <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.schedule.filter.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="定时分组筛选" /></div>
-          <div class="field"><span class="field-label">账户关键词</span><ZInput v-model="cfg.schedule.filter.keyword" placeholder="名称、邮箱或ID" aria-label="定时关键词" /></div>
-        </template>
-        <div v-else class="field span-all">
-          <div class="field-row">
-            <label class="field-label" :for="id('ids')">固定账户列表</label>
-            <span class="pill tone-neutral">已保存 {{ cfg.schedule.accountIds.length }} 个账户</span>
-            <ZButton size="small" :disabled="!selected.length" @click="cfg.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
-          </div>
-          <textarea :id="id('ids')" class="control mono" :value="cfg.schedule.accountIds.join('\n')" rows="3" placeholder="每行一个账户ID" spellcheck="false" @input="cfg.schedule.accountIds = ($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)" />
-        </div>
-      </div>
-      <div class="meta-line"><Clock :size="14" /><span>下次执行：<b class="tabular">{{ date(nextDue) }}</b></span></div>
-      <div v-if="scheduleError" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近定时提交失败：{{ scheduleError }}</span></div>
-    </section>
-
     <!-- 6. Fingerprint bank -->
     <section v-if="currentSection === 'bank'" ref="panel" class="panel bank" tabindex="-1" :aria-labelledby="id('bank')">
       <div class="panel-head">
@@ -496,10 +648,16 @@ function save() {
       <dl class="meta-grid">
         <div v-for="item in bankMeta" :key="item.label" class="meta-item"><dt>{{ item.label }}</dt><dd :class="{ mono: item.mono, tabular: !item.mono }" :title="item.value">{{ item.value }}</dd></div>
       </dl>
+      <div class="plan-line help">
+        <span>当前库 {{ storage(banks.active) }}</span>
+        <span v-if="banks.previous">上一版本 {{ storage(banks.previous) }}</span>
+      </div>
       <div v-if="banks.update.error" class="notice tone-danger block" role="alert"><CircleAlert :size="15" /><span>{{ banks.update.error }}</span></div>
       <div v-if="banks.update.available" class="update">
         <div class="update-text">
           <b>发现新指纹库 · <span class="mono">{{ banks.update.available.commit.slice(0, 12) }}</span></b>
+          <span v-if="banks.update.available.storedBytes">预计存储 {{ storage(banks.update.available) }}</span>
+          <span v-if="Math.max(banks.update.available.rawBytes || 0, banks.update.available.storedBytes || 0) > 0.9 * 16777216">原始数据或编码后体积已超过 16 MiB 上限的 90%，后续更新可能需要升级插件。</span>
           <span>新增：{{ banks.update.added.join('、') || '无' }}</span>
           <span>移除：{{ banks.update.removed.join('、') || '无' }}</span>
         </div>
@@ -526,6 +684,12 @@ function save() {
           <span :id="id('mirror-help')" class="help">留空时依次使用 lm.ikale.io 与 jsdmirror 镜像；填写后实际地址为 镜像前缀/https://lm.ikale.io/data/…，保存后生效。</span>
         </div>
       </div>
+      <details class="plan-preview">
+        <summary>准备降级至 2.2.1</summary>
+        <p>此操作会清空所有定时计划与在线指纹库，切回 2.2.1 内置库。保留检测历史和全局参数。仅在降级插件前使用，请先导出配置。</p>
+        <label><input type="checkbox" v-model="confirmDowngrade"> 我已备份，确认清理计划与在线库</label>
+        <ZButton :disabled="dirty || busy || !confirmDowngrade" @click="emit('downgrade')">清理并准备降级</ZButton>
+      </details>
     </section>
 
     <!-- 7. Backup -->
@@ -553,6 +717,17 @@ function save() {
 </template>
 
 <style scoped>
+.plan-card,.plan-empty { border:1px solid var(--separator); border-radius:14px; margin:16px 0; padding:18px; display:grid; gap:12px; font-size:13px; }
+.plan-empty { justify-items:center; padding:36px 12px; background:var(--surface-fill); text-align:center; }
+.plan-toolbar { margin-bottom:12px; display:grid; gap:14px; }
+.plan-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; overflow-wrap:anywhere; }
+.plan-line strong { font-size:15px; flex:auto; }
+.plan-preview { margin:18px 0; padding:14px; border-radius:10px; background:var(--surface-fill); font-size:13px; line-height:1.9; overflow:auto; max-height:260px; overflow-wrap:anywhere; }
+.plan-preview summary { cursor:pointer; font-weight:600; }
+.plan-preview label { display:block; margin:8px 0; }
+.plan-tab { border:0; border-radius:8px; background:transparent; color:inherit; padding:7px 10px; cursor:pointer; }
+.plan-tab[aria-pressed=true] { background:var(--z-color-primary-container,#ebf0ff); color:var(--z-color-primary-on-container,#3954ae); font-weight:600; }
+
 .settings {
   display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: 16px 22px;
   align-items: start; min-width: 0; max-width: 1400px; margin: auto;

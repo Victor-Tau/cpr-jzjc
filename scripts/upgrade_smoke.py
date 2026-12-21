@@ -37,7 +37,7 @@ def main():
             with tarfile.open(package) as archive:
                 archive.extractall(root, filter="data")
         manifests = [json.loads((root / "plugin.json").read_text()) for root in roots]
-        assert manifests[0]["state"] == manifests[1]["state"]
+        assert all(namespace in manifests[1]["state"] for namespace in manifests[0]["state"])
         old = Host(binary=roots[0] / "bin/modeltrace-health", protocol_version=manifests[0]["package"]["protocolVersion"])
         try:
             bootstrap = old.request("api/bootstrap")
@@ -74,7 +74,12 @@ def main():
             cross_engine = "format" not in before["banks"]["active"]
             new_models = {m["id"] for m in after["banks"]["active"]["models"]}
             for key, value in before["config"].items():
-                if cross_engine and key == "degradedModels":
+                if key == "schedule" and after["config"].get("schedules"):
+                    plan = after["config"]["schedules"][0]
+                    equivalent(value, plan["schedule"])
+                    assert plan["detection"]["keyId"] == cfg["keyId"]
+                    assert not plan["autoRestore"]
+                elif cross_engine and key == "degradedModels":
                     assert after["config"][key] == [m for m in value if m in new_models] or (not any(m in new_models for m in value)), (value, after["config"][key])
                 elif cross_engine and key == "aliases":
                     assert after["config"][key] == {k: v for k, v in value.items() if v in new_models}

@@ -56,6 +56,8 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/report"),
         ("POST", "api/config"),
         ("POST", "api/config/preview"),
+        ("POST", "api/schedules/run"),
+        ("POST", "api/banks/downgrade"),
         ("POST", "api/submit"),
         ("POST", "api/dispatch"),
         ("POST", "api/cancel"),
@@ -119,7 +121,7 @@ async fn handle(
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/bootstrap") => Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
+            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
         ("GET", "api/accounts") => {
             let offset = query("offset").parse::<usize>().unwrap_or(0);
@@ -141,7 +143,7 @@ async fn handle(
             .read(Some(query("since").as_str()), true)
             .ok_or_else(|| host::fault("进度尚未准备")),
         ("GET", "api/jobs") => Ok(
-            json!({"jobs":m.summaries(),"banks":m.bank_status(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"errorTrigger":m.trigger_status()}),
+            json!({"jobs":m.summaries(),"banks":m.bank_status(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"errorTrigger":m.trigger_status()}),
         ),
         ("GET", "api/report") => {
             let id = query("id");
@@ -173,8 +175,9 @@ async fn handle(
         ("POST", "api/config/preview") => {
             let mut config = body["config"].clone();
             domain::Config::strip_legacy_mode(&mut config);
-            let cfg: domain::Config =
+            let mut cfg: domain::Config =
                 serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
+            cfg.migrate_schedule();
             cfg.validate(
                 &m.active_bank()
                     .models
@@ -184,6 +187,26 @@ async fn handle(
             )
             .map_err(host::fault)?;
             Ok(json!({"config":cfg}))
+        }
+        ("POST", "api/schedules/run") => {
+            if body["revision"].as_u64() != Some(m.control.config_revision) {
+                return Err(host::fault("计划已更新，请刷新后重试"));
+            }
+            m.run_now(
+                h,
+                body["id"].as_str().unwrap_or_default(),
+                body["requestId"].as_str().unwrap_or_default(),
+            )
+            .await
+        }
+        ("POST", "api/banks/downgrade") => {
+            if body["confirm"].as_str() != Some("2.2.1")
+                || body["revision"].as_u64() != Some(m.control.config_revision)
+            {
+                return Err(host::fault("请确认已备份并刷新配置"));
+            }
+            m.prepare_downgrade(h).await?;
+            Ok(m.bank_status())
         }
         ("POST", "api/submit") => {
             let ids: Vec<String> = serde_json::from_value(body["accountIds"].clone())

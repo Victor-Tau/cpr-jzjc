@@ -27,9 +27,8 @@ pub const DATA_URLS: &[&str] = &[
 const MAX_RAW: usize = 16 * 1024 * 1024;
 const MAX_BUNDLE: usize = 1024 * 1024;
 const MAX_PART: usize = 8 * 1024 * 1024;
-/// Reserve equal shares of the banks namespace for the active and rollback copies.
-pub const MAX_STORED_BANKS: usize = 2;
-const BANK_BUDGET: usize = 16 * 1024 * 1024 / MAX_STORED_BANKS;
+pub const SLOTS: [&str; 3] = ["banks", "banks_b", "banks_c"];
+pub const BANK_BUDGET: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 192 * 1024;
 // Each Base64 chunk is a JSON string. Only the two quotes count as extra bytes.
 const MAX_CHUNKS: usize = BANK_BUDGET.div_ceil(CHUNK + 2);
@@ -49,6 +48,12 @@ pub struct Bank {
     pub built_at: String,
     pub models: Vec<Model>,
     pub chunks: usize,
+    #[serde(default)]
+    pub slot: usize,
+    #[serde(default)]
+    pub stored_bytes: usize,
+    #[serde(default)]
+    pub raw_bytes: usize,
     #[serde(default)]
     pub format: String,
     #[serde(default)]
@@ -81,6 +86,33 @@ pub fn builtin() -> Bank {
     static BANK: std::sync::OnceLock<Bank> = std::sync::OnceLock::new();
     BANK.get_or_init(|| inspect(builtin_bytes()).expect("built-in lm-detector data is valid"))
         .clone()
+}
+// Before 2.3 an active job could reference the previous embedded data without
+// any host records. Keep those bytes readable through upgrades and rollback.
+pub fn legacy_bytes() -> &'static [u8] {
+    static PACKED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PACKED.get_or_init(|| {
+        lmfpd::pack(
+            include_bytes!("../../vendor/lmfpd/legacy/bundle.json"),
+            include_bytes!("../../vendor/lmfpd/legacy/shared_detector.bin"),
+        )
+    })
+}
+pub fn legacy() -> Bank {
+    static BANK: std::sync::OnceLock<Bank> = std::sync::OnceLock::new();
+    BANK.get_or_init(|| inspect(legacy_bytes()).expect("valid legacy detector"))
+        .clone()
+}
+impl Bank {
+    fn namespace(&self) -> Result<&'static str, PluginFault> {
+        SLOTS
+            .get(self.slot)
+            .copied()
+            .ok_or_else(|| fault("指纹库存储位置无效"))
+    }
+}
+pub fn stored_size(chunks: &[String]) -> usize {
+    chunks.iter().map(|s| s.len() + 2).sum()
 }
 /// Decodes and self-checks packed data without touching the scoring cache.
 fn inspect(packed: &[u8]) -> Result<Bank, PluginFault> {
@@ -138,6 +170,9 @@ fn inspect(packed: &[u8]) -> Result<Bank, PluginFault> {
             })
             .collect(),
         chunks: 0,
+        slot: 0,
+        stored_bytes: 0,
+        raw_bytes: packed.len(),
         format: FORMAT.into(),
         calibrated: detector.calibrated(),
     })
@@ -153,8 +188,15 @@ pub fn encode(data: &[u8]) -> Result<Vec<String>, PluginFault> {
     enc.write_all(data).map_err(|_| fault("指纹库压缩失败"))?;
     let bytes = enc.finish().map_err(|_| fault("指纹库压缩失败"))?;
     let text = STANDARD.encode(bytes);
+    split_encoded(&text)
+}
+fn split_encoded(text: &str) -> Result<Vec<String>, PluginFault> {
     if text.len() > MAX_ENCODED_BYTES {
-        return Err(fault("指纹库压缩后超过存储预算"));
+        return Err(fault(format!(
+            "指纹库压缩后超过存储预算（编码后 {} 字节，上限 {} 字节）",
+            text.len(),
+            MAX_ENCODED_BYTES
+        )));
     }
     Ok(text
         .as_bytes()
@@ -165,8 +207,8 @@ pub fn encode(data: &[u8]) -> Result<Vec<String>, PluginFault> {
 pub async fn persist(host: &HostClient, bank: &Bank, chunks: &[String]) -> Result<(), PluginFault> {
     for (i, chunk) in chunks.iter().enumerate() {
         let key = format!("{}-{i}", bank.hash);
-        let old = host::state_get(host, "banks", &key).await?;
-        host::state_put(host, "banks", &key, chunk, old.map(|r| r.version)).await?;
+        let old = host::state_get(host, bank.namespace()?, &key).await?;
+        host::state_put(host, bank.namespace()?, &key, chunk, old.map(|r| r.version)).await?;
     }
     Ok(())
 }
@@ -174,12 +216,15 @@ pub async fn read(host: &HostClient, bank: &Bank) -> Result<Vec<u8>, PluginFault
     if bank.hash == builtin().hash {
         return Ok(builtin_bytes().to_vec());
     }
+    if bank.chunks == 0 && bank.hash == legacy().hash {
+        return Ok(legacy_bytes().to_vec());
+    }
     if bank.chunks == 0 || bank.chunks > MAX_CHUNKS {
         return Err(fault("指纹库分块数量无效"));
     }
     let mut encoded = String::new();
     for i in 0..bank.chunks {
-        let r = host::state_get(host, "banks", &format!("{}-{i}", bank.hash))
+        let r = host::state_get(host, bank.namespace()?, &format!("{}-{i}", bank.hash))
             .await?
             .ok_or_else(|| fault("指纹库数据缺失，请回退或恢复内置库"))?;
         encoded.push_str(
@@ -203,7 +248,7 @@ pub async fn read(host: &HostClient, bank: &Bank) -> Result<Vec<u8>, PluginFault
 }
 pub async fn remove(host: &HostClient, bank: &Bank) -> Result<(), PluginFault> {
     for i in 0..bank.chunks {
-        host::state_delete(host, "banks", &format!("{}-{i}", bank.hash)).await?;
+        host::state_delete(host, bank.namespace()?, &format!("{}-{i}", bank.hash)).await?;
     }
     Ok(())
 }
@@ -320,27 +365,36 @@ pub async fn download(
 mod tests {
     use super::*;
     #[test]
-    fn two_full_banks_fit_host_quotas() {
+    fn each_slot_fits_one_full_bank() {
         let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
-        let limits = manifest["state"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["namespace"] == "banks")
-            .unwrap();
-        let chunks = MAX_ENCODED_BYTES.div_ceil(CHUNK);
-        assert_eq!(chunks, MAX_CHUNKS);
-        let value_bytes = serde_json::to_vec(&"A".repeat(CHUNK)).unwrap().len();
-        let bank_bytes = MAX_ENCODED_BYTES + chunks * (value_bytes - CHUNK);
-        assert!(value_bytes as u64 <= limits["maximumValueBytes"].as_u64().unwrap());
-        assert!((chunks * MAX_STORED_BANKS) as u64 <= limits["maximumRecords"].as_u64().unwrap());
-        assert!((bank_bytes * MAX_STORED_BANKS) as u64 <= limits["maximumBytes"].as_u64().unwrap());
+        for slot in SLOTS {
+            let limits = manifest["state"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["namespace"] == slot)
+                .unwrap();
+            let chunks = MAX_ENCODED_BYTES.div_ceil(CHUNK);
+            assert_eq!(chunks, MAX_CHUNKS);
+            let value_bytes = serde_json::to_vec(&"A".repeat(CHUNK)).unwrap().len();
+            let bank_bytes = MAX_ENCODED_BYTES + chunks * (value_bytes - CHUNK);
+            assert!(value_bytes as u64 <= limits["maximumValueBytes"].as_u64().unwrap());
+            assert!(chunks as u64 <= limits["maximumRecords"].as_u64().unwrap());
+            assert!(bank_bytes as u64 <= limits["maximumBytes"].as_u64().unwrap());
+        }
     }
 
+    #[test]
+    fn over_budget_is_rejected_before_any_write() {
+        assert!(split_encoded(&"A".repeat(MAX_ENCODED_BYTES + 1)).is_err());
+        let boundary = split_encoded(&"A".repeat(MAX_ENCODED_BYTES)).unwrap();
+        assert_eq!(stored_size(&boundary), BANK_BUDGET);
+    }
     #[test]
     fn compressed_roundtrip_and_builtin_identity() {
         let data = builtin_bytes();
         let c = encode(data).unwrap();
+        assert!(stored_size(&c) > 8 * 1024 * 1024);
         let b = STANDARD.decode(c.join("")).unwrap();
         let mut out = vec![];
         GzDecoder::new(b.as_slice()).read_to_end(&mut out).unwrap();
