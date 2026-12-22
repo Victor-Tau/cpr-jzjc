@@ -11,13 +11,14 @@
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Surfaces */
-  --canvas: #f5f5f7;
+  /* The host injects its page colour on <html>; using it hides the iframe edge. */
+  --canvas: var(--z-color-bg-layout, #f5f5f7);
   --surface: #ffffff;
   --surface-raised: #ffffff;
   --surface-fill: #f2f2f5;          /* inset wells, read-only values */
-  --material: rgb(245 245 247 / 72%);
+  --material: color-mix(in srgb, var(--canvas) 72%, transparent);
   --material-raised: rgb(255 255 255 / 86%);
-  --material-solid: #f5f5f7;
+  --material-solid: var(--canvas);
 
   /* Labels */
   --label: #1d1d1f;
@@ -118,11 +119,10 @@
 
 :root[data-theme=dark] {
   color-scheme: dark;
-  --canvas: #111113;
+  --canvas: var(--z-color-bg-layout, #111113);
   --surface: #1c1c1e;
   --surface-raised: #2c2c2e;
   --surface-fill: #242427;
-  --material: rgb(17 17 19 / 72%);
   --material-raised: rgb(44 44 46 / 86%);
   --material-solid: #1c1c1e;
   --label: #f5f5f7;

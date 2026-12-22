@@ -119,6 +119,19 @@ try {
   const triggerText=(await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' ')
   assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近检查 刚刚/)
   assert.match(triggerText,/最近命中 user@example\.com · 503 · 3 分钟前/)
+  // Long accounts and codes shorten themselves; the time of the last hit stays readable at every width.
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.locator('.last-hit').filter({hasText:'server_is_overloaded'}).waitFor({timeout:2500})
+  for(const width of [1440,1100,390]) {
+    await page.setViewportSize({width,height:1050})
+    assert.ok(await page.locator('.last-hit').evaluate(el=>{
+      const line=el.getBoundingClientRect(),time=el.lastElementChild.getBoundingClientRect(),code=el.querySelector('.hit-code').getBoundingClientRect()
+      return time.width>0 && time.right<=line.right+1 && code.width>=40 && line.height<=60
+    }),`last trigger hit is clipped at ${width}px`)
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.locator('.last-hit').filter({hasText:'user@example.com'}).waitFor({timeout:2500})
   await page.evaluate(()=>{window.__fixture.bootstrap.errorTrigger.error='读取请求错误日志失败：模拟错误';document.dispatchEvent(new Event('visibilitychange'))})
   await page.locator('.trigger-tile .text-warning').filter({hasText:'读取请求错误日志失败：模拟错误'}).waitFor({timeout:2500})
   assert.match(await page.locator('.trigger-tile').getAttribute('class'),/\btone-warning\b/)
@@ -297,7 +310,8 @@ try {
   await toggleOptions('检测前移入待测试分组',['测试组'])
   await page.getByText('待测试分组将',{exact:false}).waitFor()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  await toggleOptions('正常分组',['正常组'])
+  // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
+  await toggleOptions('正常分组',['测试组','正常组'])
   await selectSection('schedule')
   await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
@@ -429,7 +443,7 @@ try {
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
   await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  await toggleOptions('正常分组',['正常组'])
+  // The copied plan already carries 正常组; toggling it here would clear it.
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
   const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
@@ -628,6 +642,15 @@ try {
   })
   await page.locator('.detection-source').filter({hasText:/^定时$/}).waitFor({timeout:2500})
   await page.screenshot({path:resolve(shots,'detection-source.png'),fullPage:true})
+  // A long schedule name stays on one line inside its cell, with the full text in the tooltip.
+  const setPlan=plan=>page.evaluate(plan=>{const f=window.__fixture;f.bootstrap.jobs.find(j=>j.id==='auto-ui').plan=plan;f.revision++;document.dispatchEvent(new Event('visibilitychange'))},plan)
+  await setPlan({id:'long-plan',name:'名称特别长的正常账号夜间定时测试计划'})
+  const longSource=page.locator('.detection-source').filter({hasText:'名称特别长'})
+  await longSource.waitFor({timeout:2500})
+  assert.equal(await longSource.getAttribute('title'),'定时 · 名称特别长的正常账号夜间定时测试计划')
+  assert.ok(await longSource.evaluate(el=>el.getBoundingClientRect().height<=20 && el.getBoundingClientRect().right<=el.closest('td').getBoundingClientRect().right))
+  await setPlan(null)
+  await page.locator('.detection-source').filter({hasText:/^定时$/}).waitFor({timeout:2500})
   assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isDisabled(),true)
   await page.getByRole('button',{name:'停止手动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'manual'})
