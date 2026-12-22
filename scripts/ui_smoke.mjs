@@ -43,9 +43,9 @@ try {
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
       else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
-        const {accountIds,targetGroupId}=JSON.parse(input.body)
+        const {accountIds,targetGroupIds}=JSON.parse(input.body)
         if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
-        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=[b.groups.find(g=>g.id===targetGroupId)]
+        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
         result={movedIds:accountIds}
       }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
@@ -354,7 +354,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupId),'group-normal')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
@@ -436,7 +436,7 @@ try {
   assert.notEqual(plans[0].id,plans[1].id)
   assert.equal(plans[1].autoRestore,true)
   assert.equal(plans[1].detection.detectionMethod,'audio')
-  assert.equal(plans[1].detection.normalGroupId,'group-normal')
+  assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
   const copy=page.getByRole('article',{name:'隔离组复测'})
@@ -794,7 +794,7 @@ try {
   await batchDialog.getByText('降智隔离组',{exact:true}).waitFor()
   await batchButton('确认移组').click()
   await page.getByText('已将 2 个账户移入「降智隔离组」。',{exact:true}).waitFor()
-  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupId:'group-degraded'}]])
+  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupIds:['group-degraded']}]])
   assert.equal(await batchButton('全部移入降智').count(),0)
   await page.setViewportSize({width:1440,height:1050})
   await selectAccount(12)
@@ -810,7 +810,7 @@ try {
   await batchButton('全部移回正常').click()
   await batchButton('确认移组').click()
   await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
-  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupId:'group-test'}])
+  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupIds:['group-test']}])
   assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')

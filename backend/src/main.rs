@@ -178,6 +178,7 @@ async fn handle(
             let mut cfg: domain::Config =
                 serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
             cfg.migrate_schedule();
+            cfg.normalize_normal_groups();
             cfg.validate(
                 &m.active_bank()
                     .models
@@ -265,10 +266,17 @@ async fn handle(
                 }
                 let ids: Vec<String> = serde_json::from_value(ids.clone())
                     .map_err(|_| host::fault("账户列表格式错误"))?;
-                let target = body["targetGroupId"]
-                    .as_str()
-                    .ok_or_else(|| host::fault("缺少目标分组"))?;
-                let moved = m.move_accounts(h, &ids, to_degraded, target).await?;
+                let targets: Vec<String> = match body.get("targetGroupIds") {
+                    Some(value) => serde_json::from_value(value.clone())
+                        .map_err(|_| host::fault("目标分组格式错误"))?,
+                    None => vec![
+                        body["targetGroupId"]
+                            .as_str()
+                            .ok_or_else(|| host::fault("缺少目标分组"))?
+                            .to_owned(),
+                    ],
+                };
+                let moved = m.move_accounts(h, &ids, to_degraded, &targets).await?;
                 return Ok(json!({"movedIds":moved}));
             }
             let id = body["accountId"].as_str().unwrap_or("");

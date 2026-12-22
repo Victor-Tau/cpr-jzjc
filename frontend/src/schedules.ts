@@ -4,6 +4,19 @@ export function copyDetection(config: Config): DetectionConfig {
   return JSON.parse(JSON.stringify(Object.fromEntries(detectionFields.map(k => [k, config[k]]))))
 }
 
+type NormalGroups = Pick<Config, 'normalGroupId' | 'normalGroupIds'>
+
+// The backend keeps one selection in normalGroupId and several in normalGroupIds.
+export function normalGroups(c: NormalGroups): string[] {
+  return c.normalGroupIds?.length ? c.normalGroupIds : c.normalGroupId ? [c.normalGroupId] : []
+}
+
+/** The settings form edits the list only; saving collapses a single selection again. */
+export function useNormalGroupList(c: NormalGroups) {
+  c.normalGroupIds = normalGroups(c)
+  c.normalGroupId = ''
+}
+
 export function emptySchedule(): Config['schedule'] {
   return {
     enabled: false, kind: 'interval', intervalMinutes: 1440, time: '03:00',

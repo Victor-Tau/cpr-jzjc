@@ -1,7 +1,7 @@
 use chrono::{Duration, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 旧版按天保留的固定值，仅为兼容旧配置与导入文件而保留，不再参与清理。
 pub const HISTORY_RETENTION_DAYS: u32 = 3;
@@ -192,9 +192,14 @@ pub struct DetectionConfig {
     pub detection_method: DetectionMethod,
     #[serde(default)]
     pub degrade_rule: DegradeRule,
-    /// Group used by the "移回正常" action; empty disables it.
+    /// The only group used by the "移回正常" action; empty disables it.
     #[serde(default)]
     pub normal_group_id: String,
+    /// Set instead of `normal_group_id` when two or more groups are selected.
+    /// Omitted otherwise so older versions, which reject unknown fields, can
+    /// still read the state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normal_group_ids: Vec<String>,
     pub aliases: BTreeMap<String, String>,
     pub low_confidence_percent: f64,
     pub degraded_percent: f64,
@@ -238,6 +243,7 @@ impl Default for DetectionConfig {
             detection_method: DetectionMethod::Fingerprint,
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
+            normal_group_ids: vec![],
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
             degraded_percent: 90.0,
@@ -252,6 +258,33 @@ impl Default for DetectionConfig {
             max_concurrency: 4,
             challenges_per_round: default_challenges_per_round(),
         }
+    }
+}
+impl DetectionConfig {
+    /// Groups an account joins when it is moved back to normal.
+    pub fn normal_groups(&self) -> &[String] {
+        selections(&self.normal_group_ids, &self.normal_group_id)
+    }
+    fn set_normal_groups(&mut self, mut ids: Vec<String>) {
+        if ids.len() > 1 {
+            self.normal_group_id.clear();
+            self.normal_group_ids = ids;
+        } else {
+            self.normal_group_id = ids.pop().unwrap_or_default();
+            self.normal_group_ids.clear();
+        }
+    }
+    /// Removes duplicates and stores a single selection in the legacy field.
+    pub fn normalize_normal_groups(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut ids = self.normal_groups().to_vec();
+        ids.retain(|id| seen.insert(id.clone()));
+        self.set_normal_groups(ids);
+    }
+    /// Downgrade preparation: older versions only know one normal group.
+    pub fn keep_first_normal_group(&mut self) {
+        let ids = self.normal_groups().iter().take(1).cloned().collect();
+        self.set_normal_groups(ids);
     }
 }
 impl Default for Config {
@@ -290,6 +323,13 @@ impl Config {
         retired
     }
 
+    pub fn normalize_normal_groups(&mut self) {
+        self.detection.normalize_normal_groups();
+        for plan in &mut self.schedules {
+            plan.detection.normalize_normal_groups();
+        }
+    }
+
     pub fn migrate_schedule(&mut self) {
         if self.schedules.is_empty() && self.schedule != Schedule::default() {
             self.schedules.push(Plan {
@@ -325,9 +365,9 @@ impl Config {
             {
                 return Err("计划名称应为 1–64 个字符".into());
             }
+            let normal = p.detection.normal_groups();
             if p.auto_restore
-                && (p.detection.normal_group_id.is_empty()
-                    || p.detection.normal_group_id == p.detection.target_group_id)
+                && (normal.is_empty() || normal.contains(&p.detection.target_group_id))
             {
                 return Err(format!(
                     "{}：自动移回需要选择不同于降智目标的正常分组",
@@ -356,21 +396,23 @@ impl Config {
         {
             return Err("待测试分组无效".into());
         }
+        let normal = self.normal_groups();
         if self.trigger_auto_restore
             && (self.trigger_pending_group_id.is_empty()
-                || self.normal_group_id.is_empty()
-                || self.normal_group_id == self.trigger_pending_group_id
-                || self.normal_group_id == self.target_group_id)
+                || normal.is_empty()
+                || normal.contains(&self.trigger_pending_group_id)
+                || normal.contains(&self.target_group_id))
         {
             return Err(
                 "自动移回需要选择待测试分组和正常分组，正常分组须与待测试、降智目标分组不同".into(),
             );
         }
-        if self.normal_group_id.len() > 128
-            || self
-                .normal_group_id
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+        if normal.len() > 100
+            || normal.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || id.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
         {
             return Err("正常分组无效".into());
         }

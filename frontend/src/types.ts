@@ -3,7 +3,7 @@ export type TriggerCode = number | string
 export type AudioSignal = 'too_short' | 'accepted' | 'unsupported'
 export interface Config {
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
-  degradedModels: string[]; detectionMethod: 'fingerprint' | 'audio'; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
+  degradedModels: string[]; detectionMethod: 'fingerprint' | 'audio'; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; normalGroupIds?: string[]; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[]; triggerPendingGroupId: string; triggerAutoRestore: boolean;
   lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
   schedules?: SchedulePlan[]; skipDetectConfirm?: boolean;
@@ -12,7 +12,7 @@ export interface Config {
 }
 export const detectionFields = [
   'requestModel','keyId','temperature','reasoningEffort','maxOutputTokens','timeoutSeconds',
-  'degradedModels','detectionMethod','degradeRule','normalGroupId','aliases','lowConfidencePercent',
+  'degradedModels','detectionMethod','degradeRule','normalGroupId','normalGroupIds','aliases','lowConfidencePercent',
   'degradedPercent','confirmationRounds','lowConfidenceRetries','failureRetries','requestRejectedAction',
   'retryDelaySeconds','autoDisable','autoMoveGroup','targetGroupId','maxConcurrency','challengesPerRound'
 ] as const

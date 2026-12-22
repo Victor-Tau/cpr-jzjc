@@ -10,7 +10,7 @@ import {
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { createRequestId } from '../request-id'
-import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, period } from '../schedules'
+import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
 import type { Account, Bank, Banks, Config, DetectionConfig, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
@@ -49,6 +49,8 @@ function normalizeFilters(config: Config) {
   config.triggerGroups ??= []
   config.skipDetectConfirm ??= false
   normalizeSchedules(config)
+  useNormalGroupList(config)
+  for (const p of config.schedules!) useNormalGroupList(p.detection)
 }
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
 const aliasText = (config: DetectionConfig) => Object.entries(config.aliases).map(([a, b]) => `${a}=${b}`).join('\n')
@@ -155,6 +157,7 @@ function snapshot(config: Config, aliasMap: Record<string, string>) {
   c.triggerErrorCodes = uniqueCodes(c.triggerErrorCodes)
   // Order of these lists carries no meaning; ignore it for change detection.
   for (const list of [c.degradedModels, c.triggerPlans, c.triggerGroups, c.schedule.filter.plans, c.schedule.filter.groups]) list.sort()
+  for (const d of [c, ...c.schedules!.map(p => p.detection)]) d.normalGroupIds!.sort()
   return stable(c)
 }
 const savedSnapshot = computed(() => snapshot(props.config, props.config.aliases))
@@ -201,7 +204,15 @@ const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].
 const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
 const pendingOptions = computed(() => [{ value: '', label: '不移组（默认）' }, ...groupChoices.value])
 const targetOptions = computed(() => [{ value: '', label: editing.value ? '不使用' : '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
-const normalOptions = computed(() => [{ value: '', label: editing.value ? '不使用' : '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
+// The 日志触发 section has no plan open, so params is the global config there.
+const normalSelection = computed({
+  get: () => params.value.normalGroupIds ?? [],
+  set: (ids: string[]) => { params.value.normalGroupIds = ids },
+})
+// A selected group that was deleted in the host still needs a tag so it can be removed.
+const normalOptions = computed(() => [...groupChoices.value, ...normalSelection.value
+  .filter(id => !props.groups.some(g => g.id === id))
+  .map(id => ({ value: id, label: `已删除的分组 ${id}` }))])
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
 const targetModel = computed(() => params.value.aliases?.[params.value.requestModel] || params.value.requestModel)
 const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
@@ -239,8 +250,9 @@ watch(() => cfg.value.triggerPendingGroupId, group => {
 const restoreError = computed(() => {
   const c = cfg.value
   if (!c.triggerAutoRestore) return ''
-  if (!c.normalGroupId) return '请选择未降智后移回的正常分组'
-  if ([c.triggerPendingGroupId, c.targetGroupId].includes(c.normalGroupId)) return '正常分组须与待测试、降智目标分组不同'
+  const normal = c.normalGroupIds ?? []
+  if (!normal.length) return '请选择未降智后移回的正常分组'
+  if (normal.some(g => [c.triggerPendingGroupId, c.targetGroupId].includes(g))) return '正常分组须与待测试、降智目标分组不同'
   return ''
 })
 const invalidCodes = computed(() => splitCodes(codesText.value).filter(code => /^\d+$/.test(code)
@@ -584,8 +596,8 @@ function save() {
       </div>
       <div class="normal-group">
         <span class="field-label">正常分组</span>
-        <ZSelect v-model="params.normalGroupId" class="normal-select" :options="normalOptions" placeholder="选择已有分组" aria-label="正常分组" />
-        <span class="help">{{ editing ? '仅供此计划自动移回使用。' : '手动“移回正常”和日志触发的自动移回共用此分组。移组不改变账户调度状态。' }}</span>
+        <ZSelect v-model="normalSelection" multiple clearable class="normal-select" :options="normalOptions" :placeholder="editing ? '不使用' : '不使用（隐藏移回正常按钮）'" aria-label="正常分组" />
+        <span class="help">可多选，移回时账户同时加入所选的全部分组。{{ editing ? '仅供此计划自动移回使用。' : '手动“移回正常”和日志触发的自动移回共用此设置。移组不改变账户调度状态。' }}</span>
       </div>
       <div v-if="editing" class="normal-group">
         <ZSwitch v-model="editing.autoRestore" label="未降智时自动移回正常分组" />
@@ -637,11 +649,11 @@ function save() {
         </div>
         <div v-if="cfg.triggerAutoRestore" class="normal-group">
           <span class="field-label">正常分组</span>
-          <ZSelect v-model="cfg.normalGroupId" class="normal-select" :options="groupChoices" placeholder="选择正常分组" aria-label="正常分组" />
-          <span class="help">与账户列表的“移回正常”共用。确认降智时按“降智处理”设置执行。</span>
+          <ZSelect v-model="normalSelection" multiple clearable class="normal-select" :options="normalOptions" placeholder="选择正常分组（可多选）" aria-label="正常分组" />
+          <span class="help">与账户列表的“移回正常”共用，账户同时加入所选的全部分组。确认降智时按“降智处理”设置执行。</span>
           <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
         </div>
-        <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。移回时只加入指定的正常分组。</span></div>
+        <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。移回时只加入所选的正常分组。</span></div>
       </template>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>

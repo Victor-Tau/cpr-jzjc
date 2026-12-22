@@ -1435,6 +1435,95 @@ class Integration(unittest.TestCase):
         self.host.memberships=['group-degraded'];self.submit()
         busy=self.host.request('api/move-normal',{'accountId':'acct-test'},ok=False)
         self.assertIn('正在检测',busy['error']['message']);self.assertEqual(self.host.memberships,['group-degraded'])
+    def memberships(self):return sorted(self.host.memberships)
+    def normal_group_setup(self):
+        self.host.groups.extend([{'id':'group-extra','name':'第二正常组'},{'id':'pending','name':'待测试'}])
+
+    def test_multiple_normal_groups_are_normalized_on_save(self):
+        self.normal_group_setup()
+        self.config(normalGroupIds=['group-test','group-extra','group-test'])
+        saved=self.host.request('api/bootstrap')['config']
+        self.assertEqual(saved['normalGroupIds'],['group-test','group-extra'])
+        self.assertEqual(saved['normalGroupId'],'')
+        # One selection keeps the wire format older versions understand.
+        self.config(normalGroupIds=['group-extra'])
+        saved=self.host.request('api/bootstrap')['config']
+        self.assertEqual(saved['normalGroupId'],'group-extra')
+        self.assertNotIn('normalGroupIds',saved)
+        b=self.host.request('api/bootstrap')
+        bad=self.host.request('api/config',{'config':dict(b['config'],normalGroupIds=['group-test','missing-group']),
+                                           'revision':b['configRevision']},ok=False)
+        self.assertIn('正常分组不存在',bad['error']['message'])
+        for invalid in (['group-test',''],['group-test','has space'],[f'g{i}' for i in range(101)]):
+            self.host.request('api/config/preview',{'config':{'normalGroupIds':invalid}},ok=False)
+        restore=dict(triggerPendingGroupId='pending',triggerAutoRestore=True,targetGroupId='group-degraded')
+        for overlap in ('pending','group-degraded'):
+            self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test',overlap])},ok=False)
+        self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test','group-extra'])})
+        plan=self.plan('recover','group-test',normalGroupIds=['group-test','group-degraded'],targetGroupId='group-degraded')
+        plan['autoRestore']=True
+        self.host.request('api/config/preview',{'config':{'schedules':[plan]}},ok=False)
+
+    def test_move_normal_joins_every_selected_group(self):
+        self.normal_group_setup();self.config(normalGroupIds=['group-test','group-extra'])
+        # Membership of only one selected group still needs the move.
+        self.assertTrue(self.host.request('api/move-normal',{'accountId':'acct-test'})['moved'])
+        self.assertEqual(self.memberships(),['group-extra','group-test'])
+        self.assertEqual(self.host.updates[-1],{'accountIds':['acct-test'],'groupIds':['group-test','group-extra']})
+        updates=len(self.host.updates)
+        self.host.memberships=['group-extra','group-test']  # CPR may return another order.
+        self.assertFalse(self.host.request('api/move-normal',{'accountId':'acct-test'})['moved'])
+        move={'accountIds':['acct-test'],'targetGroupIds':['group-extra','group-test']}
+        self.assertEqual(self.host.request('api/move-normal',move)['movedIds'],[])
+        self.assertEqual(len(self.host.updates),updates)
+        self.host.memberships=['group-degraded','group-test','group-extra']
+        for stale in (['group-test'],['group-test','group-degraded']):
+            self.host.request('api/move-normal',dict(move,targetGroupIds=stale),ok=False)
+        self.host.request('api/move-normal',{'accountIds':['acct-test'],'targetGroupId':'group-test'},ok=False)
+        self.assertEqual(len(self.host.updates),updates)
+        self.assertEqual(self.host.request('api/move-normal',move)['movedIds'],['acct-test'])
+        self.assertEqual(self.memberships(),['group-extra','group-test'])
+        # A selected group deleted in the host stops the move.
+        self.host.memberships=['group-degraded']
+        self.host.groups=[g for g in self.host.groups if g['id']!='group-extra']
+        self.host.request('api/move-normal',{'accountId':'acct-test'},ok=False)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+
+    def test_request_log_restore_multiple_normal_groups(self):
+        self.host.groups.append({'id':'group-extra','name':'第二正常组'})
+        job=self.run_restore_check(normalGroupId='',normalGroupIds=['group-test','group-extra'])
+        self.assertEqual((job['verdict'],job['groupState']),('no_match','moved'))
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-test','group-extra']])
+        report=self.host.request('api/report?id='+job['id'])
+        self.assertEqual(report['config']['normalGroupIds'],['group-test','group-extra'])
+
+    def test_plan_restores_multiple_normal_groups(self):
+        self.normal_group_setup()
+        plan=self.plan('recovery','group-degraded',detectionMethod='audio',normalGroupIds=['group-test','group-extra'])
+        plan['autoRestore']=True
+        self.config(schedules=[plan]);self.host.memberships=['group-degraded']
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.assertEqual(self.run_plan('recovery')['submitted'],1)
+        self.host.tick(2)
+        self.assertEqual(self.memberships(),['group-extra','group-test'])
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['groupState'],'moved')
+
+    def test_manual_job_snapshot_omits_normal_group_list_and_downgrade_keeps_one(self):
+        self.normal_group_setup();self.config(normalGroupIds=['group-test','group-extra'])
+        identity=self.submit()
+        self.assertNotIn('normalGroupIds',self.host.request('api/report?id='+identity)['config'])
+        self.host.tick(2)
+        b=self.host.request('api/bootstrap')
+        self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':b['configRevision']})
+        saved=self.host.request('api/bootstrap')['config']
+        self.assertEqual(saved['normalGroupId'],'group-test')
+        self.assertNotIn('normalGroupIds',saved)
+
     def test_manual_move_to_degraded_with_automation_disabled(self):
         missing=self.host.request('api/move-degraded',{'accountId':'acct-test'},ok=False)
         self.assertIn('选择降智目标分组',missing['error']['message'])

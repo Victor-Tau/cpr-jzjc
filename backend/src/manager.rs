@@ -66,6 +66,13 @@ const TRIGGER_OVERLAP_MS: u64 = 5 * 60 * 1000;
 const TRIGGER_LOOKBACK_MS: u64 = 15 * 60 * 1000;
 const TRIGGER_MAX_LOOKBACK_MS: u64 = 60 * 60 * 1000;
 const TRIGGER_SEEN_LIMIT: usize = 1024;
+/// Account group memberships are unordered.
+fn group_set(ids: &[String]) -> BTreeSet<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+fn all_exist(ids: &[String], groups: &[Group]) -> bool {
+    ids.iter().all(|id| groups.iter().any(|g| &g.id == id))
+}
 impl Default for Control {
     fn default() -> Self {
         let b = banks::builtin();
@@ -424,6 +431,7 @@ impl Manager {
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
         config.migrate_schedule();
+        config.normalize_normal_groups();
         config
             .validate(
                 &self
@@ -444,7 +452,7 @@ impl Manager {
         let groups = if !config.trigger_pending_group_id.is_empty()
             || detections
                 .clone()
-                .any(|d| !d.target_group_id.is_empty() || !d.normal_group_id.is_empty())
+                .any(|d| !d.target_group_id.is_empty() || !d.normal_groups().is_empty())
         {
             host::groups(host).await?
         } else {
@@ -530,6 +538,11 @@ impl Manager {
                 ..Config::default()
             }
         };
+        // A job that cannot move accounts back has no use for the group list, and
+        // leaving it out keeps the record readable by older versions.
+        if !cfg.trigger_auto_restore && !plan.is_some_and(|p| p.auto_restore) {
+            cfg.normal_group_ids.clear();
+        }
         // Only the job snapshot uses Astra. Keep the saved fingerprint model intact.
         if cfg.detection_method == DetectionMethod::Audio {
             cfg.request_model = "gpt-6.3-astra".into();
@@ -910,6 +923,7 @@ impl Manager {
         compatible.schedules.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
+        compatible.keep_first_normal_group();
         compatible
             .validate(
                 &legacy
@@ -919,6 +933,13 @@ impl Manager {
                     .collect::<Vec<_>>(),
             )
             .map_err(fault)?;
+        // History records carry their own configuration snapshots.
+        for i in 0..self.jobs.len() {
+            if !self.jobs[i].0.config.normal_group_ids.is_empty() {
+                self.jobs[i].0.config.keep_first_normal_group();
+                self.save_job(host, i).await?;
+            }
+        }
         if !self.control.banks.iter().any(|b| b.hash == legacy.hash) {
             self.control.banks.push(legacy.clone());
         }
@@ -985,7 +1006,7 @@ impl Manager {
         include_trigger: bool,
     ) -> Result<(), PluginFault> {
         let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
-        if !check_pending && config.target_group_id.is_empty() && config.normal_group_id.is_empty()
+        if !check_pending && config.target_group_id.is_empty() && config.normal_groups().is_empty()
         {
             return Ok(());
         }
@@ -1010,24 +1031,28 @@ impl Manager {
         {
             return Err(fault("降智目标分组不存在，请重新选择"));
         }
-        if !config.normal_group_id.is_empty()
-            && !groups.iter().any(|g| g.id == config.normal_group_id)
-        {
+        if !all_exist(config.normal_groups(), groups) {
             return Err(fault("正常分组不存在，请重新选择"));
         }
         Ok(())
     }
-    fn manual_group(&self, to_degraded: bool) -> Result<(&str, &'static str), PluginFault> {
+    /// The saved destination of a manual move. Only 移回正常 can list several.
+    fn manual_groups(&self, to_degraded: bool) -> Result<(&[String], &'static str), PluginFault> {
         let config = &self.control.config;
-        let (group, label) = if to_degraded {
-            (&config.target_group_id, "降智目标分组")
+        let (groups, label) = if !to_degraded {
+            (config.normal_groups(), "正常分组")
+        } else if config.target_group_id.is_empty() {
+            (Default::default(), "降智目标分组")
         } else {
-            (&config.normal_group_id, "正常分组")
+            (
+                std::slice::from_ref(&config.target_group_id),
+                "降智目标分组",
+            )
         };
-        if group.is_empty() {
+        if groups.is_empty() {
             return Err(fault(format!("请先在参数配置中选择{label}")));
         }
-        Ok((group, label))
+        Ok((groups, label))
     }
 
     /// Keep one CPR transaction per batch. Never accept a client-supplied
@@ -1037,10 +1062,11 @@ impl Manager {
         host: &HostClient,
         ids: &[String],
         to_degraded: bool,
-        expected_group: &str,
+        expected_groups: &[String],
     ) -> Result<Vec<String>, PluginFault> {
-        let (group, label) = self.manual_group(to_degraded)?;
-        if group != expected_group {
+        let (groups, label) = self.manual_groups(to_degraded)?;
+        let target = group_set(groups);
+        if target != group_set(expected_groups) {
             return Err(fault("目标分组已改变，请刷新页面后重新确认"));
         }
         let selected: BTreeSet<_> = ids.iter().map(String::as_str).collect();
@@ -1063,14 +1089,18 @@ impl Manager {
                 selected.contains(a.id.as_str())
                     && a.supported
                     && !processing.contains(a.id.as_str())
-                    && !(a.groups.len() == 1 && a.groups[0].id == group)
+                    && a.groups
+                        .iter()
+                        .map(|g| g.id.as_str())
+                        .collect::<BTreeSet<_>>()
+                        != target
             })
             .map(|a| a.id)
             .collect();
         if eligible.is_empty() {
             return Ok(eligible);
         }
-        Self::write_groups(host, &eligible, group, label).await?;
+        Self::write_groups(host, &eligible, groups, label).await?;
         Ok(eligible)
     }
 
@@ -1081,7 +1111,7 @@ impl Manager {
         account_id: &str,
         to_degraded: bool,
     ) -> Result<bool, PluginFault> {
-        let (group, label) = self.manual_group(to_degraded)?;
+        let (groups, label) = self.manual_groups(to_degraded)?;
         if self
             .jobs
             .iter()
@@ -1093,20 +1123,20 @@ impl Manager {
         if a.account_id != account_id || a.provider_id != "openai" {
             return Err(fault("账户不存在或提供方不受支持"));
         }
-        Self::replace_group(host, account_id, group, label).await
+        Self::replace_groups(host, account_id, groups, label).await
     }
-    async fn replace_group(
+    async fn replace_groups(
         host: &HostClient,
         account_id: &str,
-        group: &str,
+        groups: &[String],
         label: &str,
     ) -> Result<bool, PluginFault> {
-        let target = [group];
-        if host::account_groups(host, account_id).await? == target {
+        let target = group_set(groups);
+        if group_set(&host::account_groups(host, account_id).await?) == target {
             return Ok(false);
         }
-        Self::write_groups(host, &[account_id.to_owned()], group, label).await?;
-        if host::account_groups(host, account_id).await? != target {
+        Self::write_groups(host, &[account_id.to_owned()], groups, label).await?;
+        if group_set(&host::account_groups(host, account_id).await?) != target {
             return Err(fault(format!("移入{label}后校验未通过")));
         }
         Ok(true)
@@ -1114,17 +1144,17 @@ impl Manager {
     async fn write_groups(
         host: &HostClient,
         ids: &[String],
-        group: &str,
+        groups: &[String],
         label: &str,
     ) -> Result<(), PluginFault> {
-        if !host::groups(host).await?.iter().any(|g| g.id == *group) {
+        if !all_exist(groups, &host::groups(host).await?) {
             return Err(fault(format!("{label}不存在，请重新选择")));
         }
         host::admin(
             host,
             "POST",
             "/api/admin/accounts/batch-update",
-            Some(json!({"accountIds":ids,"groupIds":[group]})),
+            Some(json!({"accountIds":ids,"groupIds":groups})),
         )
         .await?;
         Ok(())
@@ -1231,17 +1261,17 @@ impl Manager {
                 }
                 Self::action_account(host, j).await?;
             }
-            let target = [if restore {
-                &j.config.normal_group_id
+            let target = if restore {
+                j.config.normal_groups()
             } else {
-                &j.config.target_group_id
-            }
-            .as_str()];
+                std::slice::from_ref(&j.config.target_group_id)
+            };
+            let wanted = group_set(target);
             // Re-detection of an account that already sits in the target group
             // is a no-op. Check membership first so a late callback does not
             // spend its remaining budget on redundant identity/update calls.
             let current = host::account_groups(host, &j.account_id).await?;
-            if current == target {
+            if group_set(&current) == wanted {
                 return Ok(());
             }
             if let Some(plan) = &j.plan
@@ -1254,11 +1284,7 @@ impl Manager {
                 if j.plan.is_none() && current != [j.config.trigger_pending_group_id.as_str()] {
                     return Err(fault("账户分组已变化，已停止自动移回"));
                 }
-                if !host::groups(host)
-                    .await?
-                    .iter()
-                    .any(|g| g.id == j.config.normal_group_id)
-                {
+                if !all_exist(target, &host::groups(host).await?) {
                     return Err(fault("正常分组不存在，请重新选择"));
                 }
             } else {
@@ -1274,7 +1300,7 @@ impl Manager {
             )
             .await?;
             Self::action_account(host, j).await?;
-            if host::account_groups(host, &j.account_id).await? != target {
+            if group_set(&host::account_groups(host, &j.account_id).await?) != wanted {
                 return Err(fault("账户移组后校验未通过"));
             }
             Ok(())
@@ -1319,10 +1345,10 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
             let j = &self.jobs[i].0;
-            Self::replace_group(
+            Self::replace_groups(
                 host,
                 &j.account_id,
-                &j.config.trigger_pending_group_id,
+                std::slice::from_ref(&j.config.trigger_pending_group_id),
                 "待测试分组",
             )
             .await?;

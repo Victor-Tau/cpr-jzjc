@@ -10,6 +10,7 @@ import { ZPagination } from '@codex-proxy/ui/pagination'
 import { ZDialog } from '@codex-proxy/ui/dialog'
 import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
+import { normalGroups } from './schedules'
 import Settings from './components/Settings.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
@@ -91,7 +92,10 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(config.value?.normalGroupId || config.value?.targetGroupId))
+// Manual move destinations. Only 移回正常 can list several groups.
+const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
+const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
   const ids = new Set(selected.value)
@@ -271,7 +275,7 @@ const snapshot = computed(() => {
   const planRows = r.plan ? [
     ['定时计划', r.plan.name], ['计量 Key', c.keyId], ['并行上限', c.maxConcurrency],
     ['确认降智后停用', c.autoDisable?'是':'否'], ['降智移组',c.autoMoveGroup?groupName(c.targetGroupId):'关闭'],
-    ['未降智自动移回', r.plan.autoRestore?groupName(c.normalGroupId):'关闭']
+    ['未降智自动移回', r.plan.autoRestore?groupNames(normalGroups(c)):'关闭']
   ] : []
   if (audioReport.value) return [
     ...planRows,
@@ -408,25 +412,26 @@ async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
-const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
+const groupNames = (ids: string[]) => ids.map(groupName).join('、')
+const inGroups = (a: Account, ids: string[]) => a.groups.length === ids.length && a.groups.every(g => ids.includes(g.id))
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
-const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
+const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
 type MoveGroup = 'normal' | 'degraded'
 const moveOpen = ref(false)
 useVisibleArea(computed(() => confirmOpen.value || reportOpen.value || deleteOpen.value || moveOpen.value || !!error.value || !!notice.value))
-const pendingMove = ref<{ group: MoveGroup; target: string; rows: Account[]; skipped: number }>()
+const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number }>()
 const moveOptions = computed(() => ([
-  { group: 'normal', label: '全部移回正常', target: config.value?.normalGroupId, setting: '正常分组' },
-  { group: 'degraded', label: '全部移入降智', target: config.value?.targetGroupId, setting: '降智目标分组' },
+  { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
+  { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
 ] as const).map(option => {
-  const target = option.target || ''
-  const rows = target ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
+  const { target } = option
+  const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
   return {
-    ...option, target, rows,
-    hint: !target ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupName(target)}」` : '所选账户已在目标分组或暂不可移组',
+    ...option, rows,
+    hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
   }
 }))
-async function openMove(group: MoveGroup, target: string, rows: Account[]) {
+async function openMove(group: MoveGroup, target: string[], rows: Account[]) {
   await measureVisibleArea()
   pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
   moveOpen.value = true
@@ -456,10 +461,10 @@ async function moveSelected() {
     } catch (e) {
       throw new Error(`${failure} 无法核对移组结果，请刷新账户后确认。${(e as Error).message}`)
     }
-    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroup(a, move.target)).map(a => a.id))
+    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroups(a, move.target)).map(a => a.id))
     selected.value = selected.value.filter(id => !verified.has(id))
     const skipped = move.skipped + submitted - updated.size
-    const summary = `已将 ${verified.size} 个账户移入「${groupName(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
+    const summary = `已将 ${verified.size} 个账户移入「${groupNames(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
     if (failure || updated.size !== verified.size) {
       error.value = `${summary}${ids.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
     } else {
@@ -467,12 +472,12 @@ async function moveSelected() {
     }
   }, 'move-selected')
 }
-async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
+async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', ids: string[]) {
   await action(async () => {
     const { moved } = await api.moveAccountGroup(a.id, group)
     await loadAccounts()
     const name = a.email || a.name
-    notice.value = moved ? `已将 ${name} 移入「${groupName(id)}」。` : `${name} 已在「${groupName(id)}」。`
+    notice.value = moved ? `已将 ${name} 移入「${groupNames(ids)}」。` : `${name} 已在「${groupNames(ids)}」。`
   }, `move:${a.id}:${group}`)
 }
 async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-group') }
@@ -607,8 +612,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #actions="{row}">
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
-              <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :loading="pending===`move:${row.id}:normal`" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
-              <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :loading="pending===`move:${row.id}:degraded`" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
+              <ZButton v-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="groupNames(normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
+              <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="groupNames(degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
           </template>
@@ -694,7 +699,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
 
     <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
-        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupName(pendingMove.target) }}</b>」。</p>
+        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
         <div class="dlg-accounts">
           <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
           <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
@@ -772,7 +777,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
           <dl class="rpt-kv">
             <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
-            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupName(report.config.normalGroupId) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
             <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
             <div v-if="report.trigger.message"><dt>错误信息</dt><dd>{{ report.trigger.message }}</dd></div>
           </dl>
