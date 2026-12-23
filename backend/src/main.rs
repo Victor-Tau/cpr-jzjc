@@ -95,7 +95,7 @@ fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "modeltrace-health".into(),
             title: "账号降智检测".into(),
-            description: Some("lm-detector 指纹检测与定时检查".into()),
+            description: None,
             entry: "web/index.html".into(),
             icon: None,
         }],

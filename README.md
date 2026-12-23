@@ -11,7 +11,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.68.0 RC / 正式版](https://img.shields.io/badge/CPR-3.68.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.68.0-rc.1)
+[![CPR 3.69.0 RC / 正式版](https://img.shields.io/badge/CPR-3.69.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测和音频输入能力检测。
 
@@ -50,8 +50,8 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.6.1** |
-| CPR 宿主 | **3.68.0-rc.N 和 3.68.0 正式版**，使用 3.68.0-rc.1 SDK 构建 |
+| 插件版本 | **2.6.2** |
+| CPR 宿主 | **3.69.0-rc.N 和 3.69.0 正式版**（清单支持），使用 3.68.0-rc.1 SDK 构建 |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -73,6 +73,8 @@
 评分在插件进程内完成，首次使用时解码参考库，后续任务可复用已解码的检测器。
 
 ### 更新现有实例
+
+**[2.6.2 变更说明](docs/releases/v2.6.2.md)** · 适配 CPR 3.69.0 版本线，优化队列、提示和账户分组的显示。
 
 **[2.6.1 变更说明](docs/releases/v2.6.1.md)** · 优化账户列表与概览卡片，检测来源单行显示，确认降智更醒目。
 

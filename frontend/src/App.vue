@@ -95,6 +95,10 @@ const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSiz
 // Manual move destinations. Only 移回正常 can list several groups.
 const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
+const degradedGroupIds = computed(() => new Set([
+  ...degradedTargets.value,
+  ...(config.value?.schedules ?? []).map(plan => plan.detection.targetGroupId).filter(Boolean),
+]))
 const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
@@ -186,7 +190,7 @@ watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.len
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
-const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:280},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:84},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:110},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:112},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:240},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:196},{key:'actions',label:'操作',kind:'actions',width:276}]
+const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:280},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:84},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:170},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:112},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:240},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:196},{key:'actions',label:'操作',kind:'actions',width:276}]
 const mobileSortOptions = [{value:'',label:'默认排序'}, ...columns.filter(c => c.sortable).flatMap(c => [
   { value:c.key, label:c.label + '升序' }, { value:'-' + c.key, label:c.label + '降序' },
 ])]
@@ -566,14 +570,6 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
-        <Transition name="ui-reveal"><div v-if="activeJobs" class="queue-bar" role="region" aria-label="检测队列">
-          <span class="queue-text"><Activity :size="15" aria-hidden="true" /><span>队列中 <b class="tabular">{{ activeJobs }}</b> 个检测任务</span><span class="queue-parts">{{ queueBreakdown }}</span></span>
-          <span class="queue-actions">
-            <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
-            <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
-            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
-          </span>
-        </div></Transition>
         <div class="selection-bar" :class="{ 'has-selection': selectedAccounts.length }">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
           <span class="selection-count">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
@@ -590,7 +586,13 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="busy || (!selected.includes(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.email && row.name && row.name !== row.email ? `${row.name} · ${row.provider}` : row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
-          <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
+          <template #groups="{row}">
+            <div class="tag-list">
+              <span v-for="g in row.groups" :key="g.id" class="pill group-pill" :title="g.name"
+                :class="degradedGroupIds.has(g.id) ? 'tone-danger' : g.id === config?.triggerPendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
+              <span v-if="!row.groups.length" class="cell-empty">未分组</span>
+            </div>
+          </template>
           <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span></template>
           <template #result="{row}">
             <span v-if="!row.supported" class="cell-empty">暂不支持此提供方</span>
@@ -621,6 +623,14 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="page" v-model:page-size="pageSize" :total="filtered.length" :page-sizes="[10,20,50,100]" /></div>
+        <Transition name="ui-reveal"><div v-if="activeJobs" class="queue-bar" role="region" aria-label="检测队列">
+          <span class="queue-text"><Activity :size="15" aria-hidden="true" /><span>队列中 <b class="tabular">{{ activeJobs }}</b> 个检测任务</span><span class="queue-parts">{{ queueBreakdown }}</span></span>
+          <span class="queue-actions">
+            <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
+            <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
+            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
+          </span>
+        </div></Transition>
       </section>
     </div>
 

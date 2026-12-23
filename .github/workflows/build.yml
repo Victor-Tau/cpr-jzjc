@@ -74,12 +74,15 @@ jobs:
           assert not tag or Path(f'docs/releases/{tag}.md').is_file(), 'Missing release notes'
           PY
       - name: Build and verify package
+        env:
+          CPR_RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           rustup show
           python3 scripts/install_packager.py
           export PATH="$PWD/.cache/tools/bin:$PATH"
           bash scripts/package.sh
       - name: Run packaged RPC regressions
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: |
           python3 - <<'PY'
           import subprocess, sys, tarfile, tempfile

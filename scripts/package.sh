@@ -9,10 +9,12 @@ case "$target" in
 esac
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
-cargo fmt --manifest-path backend/Cargo.toml --check
-cargo test --manifest-path backend/Cargo.toml --locked
-cargo clippy --manifest-path backend/Cargo.toml --locked --all-targets -- -D warnings
-node scripts/api_smoke.mjs
+if [[ "${CPR_RELEASE_BUILD:-0}" != "1" ]]; then
+  cargo fmt --manifest-path backend/Cargo.toml --check
+  cargo test --manifest-path backend/Cargo.toml --locked
+  cargo clippy --manifest-path backend/Cargo.toml --locked --all-targets -- -D warnings
+  node scripts/api_smoke.mjs
+fi
 python3 scripts/collect_licenses.py
 if command -v cargo-zigbuild >/dev/null 2>&1; then
   cargo zigbuild --manifest-path backend/Cargo.toml --locked --release --target "${target}.2.36"

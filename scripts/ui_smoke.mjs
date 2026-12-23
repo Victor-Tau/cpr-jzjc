@@ -19,6 +19,11 @@ try {
   await page.addInitScript(f=>{
     f.revision=1
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
+    if(location.search==='?group-badges') {
+      f.bootstrap.config.targetGroupId='group-degraded'
+      f.bootstrap.config.triggerPendingGroupId='group-test'
+      f.accounts[0].groups=f.bootstrap.groups.slice(0,2)
+    }
     window.__calls=[];window.__fixture=f
     // RS plugin pages may run outside a secure context where randomUUID is absent.
     try { Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable:true, value:undefined }) } catch {}
@@ -64,6 +69,18 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  await page.goto('http://plugin.test/?group-badges')
+  const groupBadges=page.locator('tbody tr').first().locator('.tag-list .group-pill')
+  await groupBadges.last().waitFor()
+  assert.deepEqual(await groupBadges.allTextContents(),['测试组','降智隔离组'])
+  assert.match(await groupBadges.first().getAttribute('class'),/\btest-group\b/)
+  assert.match(await groupBadges.last().getAttribute('class'),/\btone-danger\b/)
+  for (const viewport of [{width:1440,height:1050},{width:390,height:780}]) {
+    await page.setViewportSize(viewport)
+    const [first,last]=await groupBadges.evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().toJSON()))
+    assert(first.y===last.y && first.right<=last.left,`group badges not side by side at ${viewport.width}px`)
+  }
+  await page.setViewportSize({width:1440,height:1050})
   await page.goto('http://plugin.test/')
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).waitFor()
   await page.getByText('未降智',{exact:true}).first().waitFor()
@@ -586,12 +603,19 @@ try {
   assert.match(await page.locator('.next-run').getAttribute('title'),/下次自动检测/)
   // Starting manual work must leave the enabled automatic schedule unchanged.
   const plannedNextRun=await nextRunText()
+  const accountTableTop=()=>page.locator('.account-table').evaluate(el=>{
+    let top=0
+    for(let node=el;node;node=node.offsetParent) top+=node.offsetTop
+    return top
+  })
+  const tableTopBeforeQueue=await accountTableTop()
   await page.evaluate(()=>{
     const f=window.__fixture,j=f.bootstrap.jobs[0]
     j.status='running';j.nextAt=Date.now()
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
   await page.getByRole('button',{name:'停止手动队列',exact:true}).waitFor({timeout:2500})
+  assert.equal(await accountTableTop(),tableTopBeforeQueue)
   assert.equal(await nextRunText(),plannedNextRun)
   await page.evaluate(()=>{
     const f=window.__fixture
@@ -599,6 +623,7 @@ try {
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
   await page.getByRole('button',{name:'停止手动队列',exact:true}).waitFor({state:'hidden',timeout:2500})
+  assert.equal(await accountTableTop(),tableTopBeforeQueue)
   // Disabling the schedule must flip the summary to the closed state.
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await selectSection('schedule')
@@ -891,7 +916,8 @@ try {
     await page.waitForTimeout(500)
     assert.equal(await dialog.count(),0)
     const toastBox=await toast.boundingBox()
-    assert(toastBox.y>=80&&toastBox.y+toastBox.height<=viewport.height,`toast off screen: ${JSON.stringify(toastBox)}`)
+    assert(toastBox.y>=80&&toastBox.y<=160,`toast not at top: ${JSON.stringify(toastBox)}`)
+    assert(Math.abs(toastBox.x+toastBox.width/2-viewport.width/2)<=2,`toast not centred: ${JSON.stringify(toastBox)}`)
     await host.evaluate(n=>{n.scrollTop=0})
     await tall.getByRole('button',{name:'参数配置',exact:true}).click()
     const confirmSwitch=tall.getByRole('switch',{name:'手动检测前弹出确认窗口'})
