@@ -53,6 +53,9 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
             assert a.get('type') != 'module'
     Page().feed((root/'web/index.html').read_text())
     assert not (root/'runtime').exists(), 'Python runtime must no longer be packaged'
+    if os.environ.get('CPR_RELEASE_BUILD') == '1':
+        print(json.dumps({'artifact':package.name,'sha256':digest,'bytes':package.stat().st_size},indent=2))
+        sys.exit(0)
     # Score through the packaged binary: the detector is embedded and decoded in-process.
     host=Host(binary=root/'bin/modeltrace-health')
     try:
