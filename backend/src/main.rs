@@ -7,7 +7,6 @@ mod management;
 mod manager;
 mod passive;
 mod progress;
-mod ws;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -412,9 +411,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
-    let observer = manager.ws.clone();
     let passive = manager.passive.clone();
-    let ws_requests = observer.clone();
     let completion = passive.clone();
     let management_reload = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
@@ -504,7 +501,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })?
         .middleware(move |call: gateway_plugin_sdk::client::RequestCall| {
-            passive.clone().inspect(call, ws_requests.clone())
+            passive.clone().inspect(call)
         })?
         // Keep existing CPR scheduler bindings valid on upgrade. Passive
         // observations can only enqueue tests, never exclude candidates.
@@ -515,9 +512,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?
         .on(methods::OBSERVE, move |call| {
             use gateway_plugin_sdk::call::observation::Event;
-            match call.request {
-                Event::WebSocketResponse(frame) => observer.observe(&frame, &call.payload),
-                Event::RequestCompleted(event) => completion.complete(&event),
+            // Older CPR instances may still deliver standalone WebSocket frames.
+            if let Event::RequestCompleted(event) = call.request {
+                completion.complete(&event);
             }
             async { Ok(TypedReply::new(Empty {})) }
         })?

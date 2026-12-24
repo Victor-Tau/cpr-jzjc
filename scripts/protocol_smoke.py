@@ -1000,12 +1000,10 @@ class Integration(unittest.TestCase):
         jobs=self.host.request('api/jobs')['jobs']
         self.assertEqual([job['source'] for job in jobs],['error_code'])
 
-    def test_passive_per_model_and_legacy_ws_trigger(self):
+    def test_passive_per_model_http_and_ws(self):
         rule=dict(model='custom-model',safety='disabled',httpTopP=0.97,wsTopP=0.93)
-        self.config(triggerErrorCodes=[],triggerWs=dict(enabled=True,consecutive=1),
-                    passive=dict(enabled=True,rules=[rule]))
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True,rules=[rule]))
         self.passive_sample('chosen',explicit=True,skip=True)
-        self.ws('chosen')
         self.host.tick()
         self.assertFalse(self.host.executions)
         def sample(req,value,transport='websocket',**kwargs):
@@ -2249,129 +2247,36 @@ class Integration(unittest.TestCase):
         self.error_log('log-new',account='acct-free',upstreamStatusCode=503)
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],3)
-    def ws(self, request, value=0.98, kind='response.completed', account='acct-test',
-           model='gpt-6.3-astra', attempt=1, provider='openai', payload=True):
-        event=dict(event_id=request+':'+kind,request_id=request,config_revision=1,operation='generate',
-                   protocol='openai',provider=provider,attempt_index=attempt,sequence=1,
-                   payload_included=payload,requested_model=model,account_id=account,event_type=kind)
-        response={'output':'DO_NOT_STORE_WS_BODY'}
-        if value is not None: response['top_p']=value
-        self.host.call('observer.observe',{'event':'websocket_response','data':event},
-                       raw({'type':kind,'response':response}) if payload else b'',stage='observation',timeout_ms=2000)
-
-    def test_ws_trigger_uses_existing_detection_pipeline(self):
-        self.config(triggerErrorCodes=[],triggerWs={'enabled':True},triggerPendingGroupId='group-degraded')
-        self.ws('a',1.0,'response.created')
-        self.ws('a')
-        self.ws('a')
-        self.host.tick()
-        self.assertFalse(self.host.executions)
-        self.ws('b',kind='response.created')
-        self.ws('b',None)
-        self.assertFalse(self.host.executions)
-        self.host.tick(2)
-        result=self.host.request('api/jobs')
-        self.assertEqual(self.host.error_log_queries,[])
-        self.assertEqual(len(result['jobs']),1)
-        job=result['jobs'][0]
-        self.assertEqual(job['source'],'error_code')
-        self.assertEqual(job['triggerCode'],'WS top_p=0.98')
-        self.assertEqual(job['detectionMethod'],'fingerprint')
-        self.assertTrue(job['triggerGroupVerified'])
-        self.assertEqual(len(self.host.executions),1)
-        report=self.host.request('api/report?id='+job['id'])
-        self.assertEqual(report['trigger']['requestId'],'b')
-        self.assertIn('连续命中 2 次',report['trigger']['message'])
-        self.assertNotIn('DO_NOT_STORE_WS_BODY',str(self.host.state))
-        status=result['errorTrigger']
-        self.assertTrue(status['enabled'] and status['wsObservedAt'])
-        self.assertEqual(status['matchedTotal'],1)
-        self.config(triggerErrorCodes=[503])
-        self.error_log('during-ws-cooldown',upstreamStatusCode=503)
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),1)
-
-    def test_ws_trigger_filters_and_resets(self):
-        self.config(triggerErrorCodes=[])
-        self.ws('disabled')
-        self.config(triggerWs=dict(enabled=True,model='custom',topP=0.9,consecutive=2),
-                    triggerPlans=['plus'],triggerGroups=['group-test'])
-        def observe(req,**kwargs): self.ws(req,0.9,model='custom',**kwargs)
-        for name,options in [('free',dict(planType='free')),('other',dict(groups=[])),('api',dict(authenticationKind='api_key'))]:
-            account=dict(id=name,provider='openai',enabled=True,planType='plus',authenticationKind='oauth',groups=self.host.groups)
-            self.host.additional_accounts.append({**account,**options})
-            for i in range(2): observe(name+str(i),account=name)
-        observe('x')
-        self.ws('reset',1.0,model='custom')
-        observe('discard',kind='response.created')
-        self.ws('discard',None,attempt=2,model='custom')
-        observe('y')
-        observe('y')
-        observe('no-data',payload=False)
-        observe('wrong-provider',provider='xai')
-        self.ws('wrong-model',0.9)
-        observe('failed',kind='response.failed')
-        self.host.tick()
-        self.assertFalse(self.host.executions)
-        observe('z')
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),1)
-        self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedCode'],'WS top_p=0.9')
-
-    def test_ws_trigger_shared_dedupe_and_error_log_outage(self):
-        self.config(triggerErrorCodes=[503],triggerWs=dict(enabled=True,consecutive=1),triggerCooldownMinutes=0)
-        self.error_log('same-account',upstreamStatusCode=503)
-        self.ws('duplicate-source')
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),1)
-        self.host.fail_error_log=True
-        self.ws('request-1')
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),1)
-        self.ws('next')
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),2)
-        self.assertIn('读取请求错误日志失败',self.host.request('api/jobs')['errorTrigger']['error'])
-        self.ws('next')
-        self.host.tick()
-        self.assertEqual(len(self.host.executions),2)
-
-    def test_ws_trigger_cold_start_and_restart_deduplication(self):
-        self.config(triggerErrorCodes=[],triggerWs=dict(enabled=True,consecutive=1),triggerCooldownMinutes=0)
-        for expected in [1,0]:
-            state=copy.deepcopy(self.host.state)
-            self.host.close()
-            self.host=Host(state=state)
-            self.addCleanup(self.host.close)
-            # Events can arrive before management or maintenance loads saved config.
-            self.ws('same-request')
-            self.host.tick()
-            self.assertEqual(len(self.host.executions),expected)
-            self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],1)
-
-    def test_ws_trigger_validation_and_pending_reset(self):
+    def test_removed_ws_trigger_ignores_legacy_events_and_settings(self):
+        self.config(triggerErrorCodes=[],triggerPendingGroupId='group-degraded',
+                    passive=dict(enabled=True,plans=['plus']))
+        state=self.host.state
+        self.host.close()
+        old=state['control','main']['value']['config']
+        old['triggerWs']=dict(enabled=True,model='gpt-6.3-astra',topP=0.98,consecutive=1)
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
         b=self.host.request('api/bootstrap')
-        for bad in [dict(topP=-0.01),dict(topP=1.01),dict(consecutive=0),dict(consecutive=101),dict(model=' ')]:
-            cfg={**b['config'],'triggerWs':bad}
-            self.host.request('api/config/preview',{'config':cfg},ok=False)
-        self.config(triggerErrorCodes=[],triggerWs=dict(enabled=True,consecutive=1))
-        self.ws('before-disable')
-        self.config(triggerWs=dict(enabled=False))
-        self.config(triggerWs=dict(enabled=True,consecutive=1))
+        self.assertNotIn('triggerWs',b['config'])
+        self.assertNotIn('ws',b['errorTrigger'])
+        self.assertNotIn('wsObservedAt',b['errorTrigger'])
+        self.assertTrue(b['config']['passive']['enabled'])
+        preview=self.host.request('api/config/preview',dict(config=old))['config']
+        self.assertNotIn('triggerWs',preview)
+        self.assertEqual(preview['passive'],b['config']['passive'])
+        event=dict(event_id='legacy-event',request_id='legacy',config_revision=1,operation='generate',
+                   protocol='openai',provider='openai',attempt_index=1,sequence=1,payload_included=True,
+                   requested_model='gpt-6.3-astra',account_id='acct-test',event_type='response.completed')
+        self.host.call('observer.observe',{'event':'websocket_response','data':event},
+                       raw({'type':'response.completed','response':{'top_p':0.98}}),stage='observation',timeout_ms=2000)
         self.host.tick()
-        self.assertFalse(self.host.executions)
-        self.ws('retry-account')
-        original=self.host.callback
-        def callback(method,p,body):
-            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
-                raise SimulatedFault('unavailable')
-            return original(method,p,body)
-        self.host.callback=callback
-        self.host.tick()
-        self.assertFalse(self.host.executions)
-        self.host.callback=original
-        self.host.tick()
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertFalse(self.host.request('api/passive')['accounts'])
+        self.assertTrue(self.passive_sample('current-ws')[0]['matched'])
+        self.host.tick(2)
+        self.assertEqual([job['source'] for job in self.host.request('api/jobs')['jobs']],['passive'])
         self.assertEqual(len(self.host.executions),1)
+        self.assertFalse(self.host.updates)
 
     def test_request_error_log_triggers_immediate_check(self):
         # The reported case: the status exists only in the diagnostic message.

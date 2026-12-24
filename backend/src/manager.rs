@@ -97,7 +97,6 @@ impl Default for Control {
 }
 pub struct Manager {
     pub control: Control,
-    pub ws: Arc<crate::ws::Monitor>,
     pub passive: Arc<crate::passive::Monitor>,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
@@ -115,7 +114,6 @@ impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
         Self {
             control: Control::default(),
-            ws: Arc::default(),
             passive: Arc::default(),
             version: None,
             jobs: vec![],
@@ -149,16 +147,10 @@ impl Manager {
                 return Err(error);
             }
         }
-        self.configure_observers();
+        self.passive
+            .configure(self.control.config.passive_settings());
         self.publish(changed_job);
         Ok(())
-    }
-    fn configure_observers(&self) {
-        let config = &self.control.config;
-        let mut ws = config.trigger_ws.clone();
-        ws.enabled &= !config.trigger_paused;
-        self.ws.configure(&ws);
-        self.passive.configure(config.passive_settings());
     }
     fn publish(&self, index: Option<usize>) {
         let reports = self
@@ -224,7 +216,8 @@ impl Manager {
             self.control = Control::default();
             self.version = None;
         }
-        self.configure_observers();
+        self.passive
+            .configure(self.control.config.passive_settings());
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
         for id in self.control.job_ids.clone() {
@@ -948,7 +941,6 @@ impl Manager {
             compatible.trigger_error_codes.clear();
         }
         compatible.trigger_paused = false;
-        compatible.trigger_ws = WsTrigger::default();
         compatible.passive = None;
         compatible.keep_first_normal_group();
         compatible.keep_legacy_method();
@@ -1711,9 +1703,8 @@ impl Manager {
             return Ok(());
         }
         let poll_logs = !self.control.config.trigger_error_codes.is_empty();
-        let ws = &self.control.config.trigger_ws;
         let passive = self.control.config.passive.as_ref().filter(|p| p.enabled);
-        if !poll_logs && !ws.enabled && passive.is_none() {
+        if !poll_logs && passive.is_none() {
             return Ok(());
         }
         if self.remaining() < std::time::Duration::from_secs(8) {
@@ -1751,9 +1742,6 @@ impl Manager {
             .flat_map(|(j, _)| j.attempts.iter())
             .filter_map(|a| a.request_id.as_deref())
             .collect();
-        if ws.enabled {
-            records.extend(self.ws.candidates(ws, &own_requests));
-        }
         let hits = self.passive.candidates();
         let mut fresh = vec![];
         // Prefer a passive recheck when both sources match one account.
@@ -1836,9 +1824,8 @@ impl Manager {
                         TriggerOrigin::Passive(_) => {
                             passive.is_some_and(|p| a.matches_scope(&p.plans, &p.groups))
                         }
-                        origin => {
-                            (!matches!(origin, TriggerOrigin::WebSocket(_)) || a.oauth)
-                                && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+                        TriggerOrigin::Log => {
+                            a.matches_scope(&config.trigger_plans, &config.trigger_groups)
                         }
                     }
             }) else {
@@ -1926,12 +1913,10 @@ impl Manager {
             self.progress.set_trigger(self.trigger_status());
         }
         self.passive.acknowledge(&hits);
-        self.ws.acknowledge();
         Ok(())
     }
     pub fn trigger_status(&self) -> Value {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
-        let ws = &self.control.config.trigger_ws;
         let paused = self.control.config.trigger_paused;
         let passive = !paused
             && self
@@ -1941,14 +1926,8 @@ impl Manager {
                 .as_ref()
                 .is_some_and(|p| p.enabled);
         status["passive"] = json!(passive);
-        status["enabled"] = json!(
-            !paused
-                && (passive || ws.enabled || !self.control.config.trigger_error_codes.is_empty())
-        );
-        if ws.enabled && !paused {
-            status["ws"] = json!(ws);
-            status["wsObservedAt"] = json!(self.ws.last_at());
-        }
+        status["enabled"] =
+            json!(!paused && (passive || !self.control.config.trigger_error_codes.is_empty()));
         status["codes"] = json!(self.control.config.trigger_error_codes);
         status
     }

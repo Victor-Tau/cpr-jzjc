@@ -689,7 +689,6 @@ impl Monitor {
     pub async fn inspect(
         self: Arc<Self>,
         call: RequestCall,
-        ws: Arc<crate::ws::Monitor>,
     ) -> Result<MiddlewareResponse, PluginFault> {
         let head = &call.request.head;
         if head.provider.as_deref() != Some("openai") {
@@ -711,10 +710,6 @@ impl Monitor {
                 .request
                 .as_ref()
                 .is_some_and(|ctx| ctx.uri.split('?').next().unwrap_or("").contains("/admin/"));
-        let explicit = head.body_omitted || (!skip && explicit(&call.request.body));
-        if skip || explicit {
-            ws.ignore(&head.request_id);
-        }
         if skip || self.warm(&call.host).await.is_err() {
             return call.next.run(call.request).await;
         }
@@ -734,6 +729,7 @@ impl Monitor {
         let Some(epoch) = epoch else {
             return call.next.run(call.request).await;
         };
+        let explicit = head.body_omitted || explicit(&call.request.body);
         let request = head.request_id.clone();
         let model = head.model.clone();
         let mut response = call.next.run(call.request).await?;

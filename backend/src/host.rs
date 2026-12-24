@@ -189,7 +189,6 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
                 name: a["name"].as_str().unwrap_or_default().into(),
                 email: a["email"].as_str().map(str::to_string),
                 provider: a["provider"].as_str().unwrap_or_default().into(),
-                oauth: a["authenticationKind"] == "oauth",
                 enabled: a["enabled"].as_bool().unwrap_or(false),
                 status: a["status"].as_str().unwrap_or("unknown").into(),
                 plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
@@ -223,14 +222,13 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TriggerOrigin {
     Log,
-    WebSocket(u64),
     Passive(u64),
 }
 impl TriggerOrigin {
     pub fn observed_at(self, fallback: u64) -> u64 {
         match self {
             Self::Log => fallback,
-            Self::WebSocket(at) | Self::Passive(at) => at,
+            Self::Passive(at) => at,
         }
     }
 }
