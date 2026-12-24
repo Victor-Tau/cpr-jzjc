@@ -111,6 +111,20 @@ pub enum DetectionMethod {
     Fingerprint,
     /// Check audio support on the fixed Astra model.
     Audio,
+    /// Inspect the sampling parameter returned by Astra.
+    TopP,
+}
+
+pub const ASTRA_MODEL: &str = "gpt-6.3-astra";
+
+impl DetectionMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "指纹检测",
+            Self::Audio => "音频检测",
+            Self::TopP => "top_p 检测",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +204,10 @@ pub struct DetectionConfig {
     pub degraded_models: Vec<String>,
     #[serde(default)]
     pub detection_method: DetectionMethod,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detection_methods: Vec<DetectionMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_method: Option<DetectionMethod>,
     #[serde(default)]
     pub degrade_rule: DegradeRule,
     /// The only group used by the "移回正常" action; empty disables it.
@@ -241,6 +259,8 @@ impl Default for DetectionConfig {
             timeout_seconds: 120,
             degraded_models: vec!["gpt-5.6-luna".into()],
             detection_method: DetectionMethod::Fingerprint,
+            detection_methods: vec![],
+            confirmation_method: None,
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
             normal_group_ids: vec![],
@@ -261,6 +281,34 @@ impl Default for DetectionConfig {
     }
 }
 impl DetectionConfig {
+    pub fn methods(&self) -> &[DetectionMethod] {
+        if self.detection_methods.is_empty() {
+            std::slice::from_ref(&self.detection_method)
+        } else {
+            &self.detection_methods
+        }
+    }
+
+    pub fn uses_fingerprint(&self) -> bool {
+        self.methods().contains(&DetectionMethod::Fingerprint)
+            || self.confirmation_method == Some(DetectionMethod::Fingerprint)
+    }
+
+    pub fn keep_legacy_method(&mut self) -> bool {
+        let changed = !self.detection_methods.is_empty()
+            || self.confirmation_method.is_some()
+            || self.detection_method == DetectionMethod::TopP;
+        self.detection_method = self
+            .methods()
+            .iter()
+            .copied()
+            .find(|method| *method != DetectionMethod::TopP)
+            .unwrap_or_default();
+        self.detection_methods.clear();
+        self.confirmation_method = None;
+        changed
+    }
+
     /// Groups an account joins when it is moved back to normal.
     pub fn normal_groups(&self) -> &[String] {
         selections(&self.normal_group_ids, &self.normal_group_id)
@@ -462,7 +510,16 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if (self.detection_method == DetectionMethod::Fingerprint
+        if self.methods().len() > 3
+            || self
+                .methods()
+                .iter()
+                .enumerate()
+                .any(|(i, method)| self.methods()[..i].contains(method))
+        {
+            return Err("检测方法最多三种，且不可重复".into());
+        }
+        if (self.uses_fingerprint()
             && self.degrade_rule == DegradeRule::DegradedModel
             && self.degraded_models.is_empty())
             || self.degraded_models.len() > 128
@@ -479,7 +536,7 @@ impl Config {
             return Err("日志触发冷却时间须为0至1440分钟".into());
         }
         validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
-        if self.detection_method == DetectionMethod::Fingerprint {
+        if self.uses_fingerprint() {
             let mut referenced = self.degraded_models.iter().chain(self.aliases.values());
             if let Some(missing) = referenced.find(|m| !model_ids.contains(m)) {
                 return Err(format!("当前指纹库不存在模型：{missing}"));
@@ -698,6 +755,12 @@ pub struct Round {
     pub verdict: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<DetectionMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmation: bool,
     pub score: Option<Score>,
     pub finished_at: u64,
 }
@@ -723,6 +786,10 @@ pub struct ProbeFailure {
 pub struct ProbeDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<DetectionMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     pub kind: String,
     pub elapsed_ms: u64,
     pub received_bytes: usize,
@@ -783,6 +850,8 @@ pub struct Job {
     pub engine_commit: String,
     pub identity: Option<Identity>,
     pub rounds: Vec<Round>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_results: Vec<MethodResult>,
     pub samples: Vec<Sample>,
     pub challenges: Vec<Challenge>,
     pub attempts: Vec<Attempt>,
@@ -804,6 +873,14 @@ pub struct Job {
     /// Request-log entry that enqueued this job (source `error_code`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodResult {
+    pub method: DetectionMethod,
+    pub verdict: String,
+    pub confirmation: bool,
+    pub message: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -855,6 +932,53 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn has_method_workflow(&self) -> bool {
+        self.config.methods().len() > 1 || self.config.confirmation_method.is_some()
+    }
+
+    pub fn confirming_method(&self) -> bool {
+        self.method_results.len() == self.config.methods().len()
+            && self.config.confirmation_method.is_some()
+    }
+
+    pub fn current_method(&self) -> DetectionMethod {
+        self.config
+            .methods()
+            .get(self.method_results.len())
+            .copied()
+            .or(self.config.confirmation_method)
+            .unwrap_or(self.config.methods()[0])
+    }
+
+    pub fn has_primary_hit(&self) -> bool {
+        self.method_results
+            .iter()
+            .any(|result| !result.confirmation && result.verdict == "degraded")
+    }
+
+    pub fn method_verdict(&self) -> &'static str {
+        if self.has_primary_hit() {
+            if self.config.confirmation_method.is_none()
+                || self
+                    .method_results
+                    .iter()
+                    .any(|result| result.confirmation && result.verdict == "degraded")
+            {
+                "degraded"
+            } else {
+                "inconclusive"
+            }
+        } else if self
+            .method_results
+            .iter()
+            .all(|result| result.verdict == "no_match")
+        {
+            "no_match"
+        } else {
+            "inconclusive"
+        }
+    }
+
     pub fn from_stored(mut value: serde_json::Value, now: u64) -> serde_json::Result<Self> {
         let retired = value
             .get_mut("config")
@@ -982,6 +1106,21 @@ impl Job {
         self.pending_outcome = None;
         self.samples.clear();
         self.challenges.clear();
+    }
+    pub fn finish_detection(&mut self, verdict: &str, message: impl Into<String>, now: u64) {
+        self.finish("completed", verdict, message, now);
+        if verdict == "degraded" {
+            if self.config.auto_disable {
+                self.disable_state = "pending".into();
+            }
+            if self.config.auto_move_group {
+                self.group_state = "pending".into();
+            }
+            self.action_message();
+        } else if self.should_restore_group() {
+            self.group_state = "pending".into();
+            self.action_message();
+        }
     }
     /// Whether every challenge of the current round has a validated sample.
     pub fn round_ready(&self) -> bool {

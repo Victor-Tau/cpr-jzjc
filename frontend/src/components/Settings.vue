@@ -6,13 +6,14 @@ import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
-  ArchiveRestore, AudioLines, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
+  ArchiveRestore, ArrowDown, ArrowUp, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { createRequestId } from '../request-id'
 import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
-import type { Account, Bank, Banks, Config, DetectionConfig, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
+import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from '../types'
+import type { Account, Bank, Banks, Config, DetectionConfig, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
 const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
@@ -22,7 +23,7 @@ const id = (name: string) => `${uid}-${name}`
 
 const sections = [
   { key: 'request', label: '检测请求', icon: SlidersHorizontal },
-  { key: 'rules', label: '判定与复测', icon: ShieldAlert },
+  { key: 'rules', label: '降智检测', icon: ShieldAlert },
   { key: 'actions', label: '降智处理', icon: UserX },
   { key: 'trigger', label: '日志触发', icon: BellRing },
   { key: 'schedule', label: '定时检测', icon: CalendarClock },
@@ -73,10 +74,36 @@ const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, 
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
 const planTab = ref('scope')
-const planTabs = [{key:'scope', label:'时间与范围'}, {key:'request',label:'检测请求'}, {key:'rules',label:'判定与复测'}, {key:'actions',label:'账户处理'}]
+const planTabs = [{key:'scope', label:'时间与范围'}, {key:'request',label:'检测请求'}, {key:'rules',label:'降智检测'}, {key:'actions',label:'账户处理'}]
 const section = computed(() => editing.value ? planTab.value : currentSection.value)
 const params = computed(() => editing.value?.detection ?? cfg.value)
-const audioMode = computed(() => params.value.detectionMethod === 'audio')
+const methodOptions = (Object.keys(detectionMethodLabels) as DetectionMethod[]).map(value => ({value, label: detectionMethodLabels[value]}))
+const confirmationOptions = [{value: '', label: '不要求额外复检'}, ...methodOptions]
+const selectedMethods = computed(() => detectionMethodsOf(params.value))
+const fingerprintEnabled = computed(() => usesDetectionMethod(params.value, 'fingerprint'))
+const audioEnabled = computed(() => usesDetectionMethod(params.value, 'audio'))
+const topPEnabled = computed(() => usesDetectionMethod(params.value, 'top_p'))
+const confirmationMethod = computed({
+  get: () => params.value.confirmationMethod ?? '',
+  set: (value: DetectionMethod | '') => { params.value.confirmationMethod = value || undefined },
+})
+function setMethods(methods: DetectionMethod[]) {
+  params.value.detectionMethod = methods[0]
+  params.value.detectionMethods = methods.length > 1 ? methods : undefined
+}
+function toggleMethod(method: DetectionMethod) {
+  const methods = selectedMethods.value
+  if (!methods.includes(method)) setMethods([...methods, method])
+  else if (methods.length > 1) setMethods(methods.filter(item => item !== method))
+}
+function moveMethod(index: number, shift: number) {
+  const methods = [...selectedMethods.value]
+  const target = index + shift
+  if (target < 0 || target >= methods.length) return
+  const [method] = methods.splice(index, 1)
+  methods.splice(target, 0, method)
+  setMethods(methods)
+}
 const aliases = ref(aliasText(cfg.value))
 const planAliasText = ref(new Map<string,string>())
 const activeAliases = computed({
@@ -188,15 +215,15 @@ const requestNumbers: NumberField[] = [
 const ruleNumbers: NumberField[] = [
   { key: 'lowConfidencePercent', label: '低置信度复测阈值（%）', min: 0, max: 100, step: 0.1, help: '最高候选概率低于此值时自动复测。' },
   { key: 'degradedPercent', label: '降智判定阈值（%）', min: 0, max: 100, step: 0.1, help: '命中降级名单且概率达到此值即判定降智。' },
-  { key: 'confirmationRounds', label: '连续确认轮数', min: 1, max: 5, help: '连续判定降智达到该轮数才确认（1–5）。' },
+  { key: 'confirmationRounds', label: '连续确认轮数', min: 1, max: 5, help: '每种方法独立计算连续命中轮数（1–5）。' },
   { key: 'lowConfidenceRetries', label: '低置信度额外复测次数', min: 0, max: 5, help: '低置信度时最多追加的复测次数（0–5）。' },
   { key: 'failureRetries', label: '失败后重试（次）', min: 0, max: 99, step: 1, help: '每轮采样失败后额外重试 0–99 次，默认 4；0 表示只请求一次。认证、权限、参数拒绝也计入。' },
   { key: 'retentionPerAccount', label: '每账号保留检测记录数', min: 1, max: 100, help: '每个账户只保留最近 N 条检测记录（1–100），超出的旧记录在提交检测、保存参数和后台维护时清理。' },
   { key: 'retryDelaySeconds', label: '复测与失败重试间隔（秒）', min: 0, max: 3600, help: '最短间隔为 0–3600 秒。设为 0 时，时间预算充足即可连续执行。' },
 ]
 const visibleRules = computed(()=>ruleNumbers.filter(f=>(!editing.value || f.key!=='retentionPerAccount') &&
-  (!audioMode.value || !['lowConfidencePercent','degradedPercent','lowConfidenceRetries'].includes(f.key))))
-const audioRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency'].includes(f.key))
+  (fingerprintEnabled.value || !['lowConfidencePercent','degradedPercent','lowConfidenceRetries'].includes(f.key))))
+const commonRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency'].includes(f.key))
 
 const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.name })))
 const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m })))
@@ -276,7 +303,7 @@ const bankMeta = computed(() => [
 function useDefaults() {
   if(editing.value){
     Object.assign(params.value,{lowConfidencePercent:20,degradedPercent:90,confirmationRounds:1,lowConfidenceRetries:1,failureRetries:4,requestRejectedAction:'continue',retryDelaySeconds:10})
-    rulesNotice.value='已填入当前计划的默认判定与复测参数。'
+    rulesNotice.value='已填入当前计划的默认检测参数。'
     return
   }
   Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '', triggerAutoRestore: false })
@@ -340,7 +367,7 @@ function save() {
   if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
-  if (!mapping) { cfg.value.detectionMethod = 'fingerprint'; showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
+  if (!mapping) { showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
   emit('save', clone(cfg.value))
@@ -389,7 +416,7 @@ function save() {
         </div>
         <div class="plan-line">
           <span>{{ scopeLabel(p) }}</span><span>{{ period(p) }}</span>
-          <span class="pill tone-primary">{{ p.detection.detectionMethod==='audio'?'音频检测':'指纹检测' }}</span>
+          <span class="pill tone-primary">{{ detectionMethodsOf(p.detection).map(m => detectionMethodLabels[m]).join(' → ') }}</span>
           <span v-if="p.autoRestore" class="pill tone-success">正常后自动移回</span>
         </div>
         <div class="plan-line help">
@@ -479,12 +506,12 @@ function save() {
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="params.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
-        <div v-if="audioMode" class="field">
+        <div v-if="audioEnabled || topPEnabled" class="field">
           <span class="field-label">请求模型</span>
           <strong class="mono">gpt-6.3-astra</strong>
-          <span class="help">音频检测固定使用此模型。切回指纹检测可继续使用原模型和生成参数。</span>
+          <span class="help">音频和 top_p 检测固定使用此模型。</span>
         </div>
-        <template v-else>
+        <template v-if="fingerprintEnabled">
           <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="params.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
           <div class="field">
             <span class="field-label">从模型目录选择</span>
@@ -497,7 +524,7 @@ function save() {
           </div>
           <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="params.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
         </template>
-        <div v-for="f in (audioMode ? audioRequestNumbers : requestNumbers)" :key="f.key" class="field">
+        <div v-for="f in (fingerprintEnabled ? requestNumbers : commonRequestNumbers)" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="numericValue(f.key)" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
@@ -508,25 +535,42 @@ function save() {
     <!-- 2. Verdict rules -->
     <section v-if="section === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>{{ audioMode ? '每轮发送一次短音频，连续命中指定轮数后确认降智。' : '按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。' }}</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智检测</h3><p>每次检测按顺序执行所有已启用的方法。</p></div></div>
         <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
 
       <div class="field rule-field detection-method-field">
-        <span :id="id('method')" class="field-label">检查方法</span>
+        <span :id="id('method')" class="field-label">检测方法</span>
         <div class="method-toggle" role="group" :aria-labelledby="id('method')">
-          <button type="button" :aria-pressed="!audioMode" @click="params.detectionMethod = 'fingerprint'"><Fingerprint :size="16" />指纹检测</button>
-          <button type="button" :aria-pressed="audioMode" @click="params.detectionMethod = 'audio'"><AudioLines :size="16" />音频检测</button>
+          <button v-for="option in methodOptions" :key="option.value" type="button"
+            :aria-pressed="selectedMethods.includes(option.value)"
+            :disabled="selectedMethods.length === 1 && selectedMethods[0] === option.value"
+            @click="toggleMethod(option.value)">{{ option.label }}</button>
         </div>
-        <div v-if="audioMode" class="help">
-          <p>固定向 <b class="mono">gpt-6.3-astra</b> 发送 10 ms 的 demo.wav。请确认账户和计量 Key 有权使用该模型。</p>
-          <p>模型明确不支持音频时计入降智。返回「音频太短」或完整回复 AUDIO 时判为未降智。其他错误按失败重试。</p>
-        </div>
-        <span v-else class="help">发送数字挑战并使用当前指纹库分析模型输出。</span>
+        <span v-if="fingerprintEnabled" class="help">指纹检测发送数字挑战，使用当前指纹库分析模型输出。</span>
+        <span v-if="audioEnabled" class="help">音频检测向 gpt-6.3-astra 发送 10 ms 的 demo.wav。明确拒绝音频时命中。「音频太短」或回复 AUDIO 表示未命中。</span>
+        <span v-if="topPEnabled" class="help">top_p 检测读取 gpt-6.3-astra 的上游响应。0.98 命中，1.0 未命中，缺失或其他数值为证据不足。</span>
       </div>
 
-      <div v-if="!audioMode" class="field rule-field">
+      <div v-if="selectedMethods.length > 1" class="field rule-field">
+        <span :id="id('method-order')" class="field-label">检测顺序</span>
+        <ol class="method-order" :aria-labelledby="id('method-order')">
+          <li v-for="(method, index) in selectedMethods" :key="method">
+            <span>{{ index + 1 }}. {{ detectionMethodLabels[method] }}</span>
+            <ZButton size="small" :disabled="index === 0" :aria-label="'上移' + detectionMethodLabels[method]" @click="moveMethod(index, -1)"><ArrowUp :size="14" /></ZButton>
+            <ZButton size="small" :disabled="index === selectedMethods.length - 1" :aria-label="'下移' + detectionMethodLabels[method]" @click="moveMethod(index, 1)"><ArrowDown :size="14" /></ZButton>
+          </li>
+        </ol>
+      </div>
+
+      <div class="field rule-field">
+        <span class="field-label">确认降智前的复检方法</span>
+        <ZSelect v-model="confirmationMethod" :options="confirmationOptions" aria-label="确认降智前的复检方法" />
+        <span class="help">任一方法命中连续确认轮数后，按需发起独立复检。只有指定方法也命中才确认降智。未指定复检时，任一方法命中即确认。</span>
+      </div>
+
+      <div v-if="fingerprintEnabled" class="field rule-field">
         <span :id="id('rule')" class="field-label">降智判定规则</span>
         <ZSegmented v-model="params.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
         <span v-if="params.degradeRule === 'degraded_model'" class="help">最高候选出现在下方降级模型名单中即视为降智；请求模型本身在名单内时不判定。</span>
@@ -534,7 +578,7 @@ function save() {
           <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
       </div>
 
-      <div v-if="!audioMode && params.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
+      <div v-if="fingerprintEnabled && params.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
         <div class="models-head">
           <span :id="id('models')" class="field-label">降级模型名单</span>
           <span class="pill" :class="params.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ params.degradedModels.length }} / {{ banks.active.models.length }}</span>
@@ -562,7 +606,7 @@ function save() {
           <ZSelect v-model="params.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
           <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
-        <div v-if="!audioMode" class="field span-all">
+        <div v-if="fingerprintEnabled" class="field span-all">
           <label class="field-label" :for="id('aliases')">模型别名</label>
           <textarea :id="id('aliases')" v-model="activeAliases" class="control mono" rows="3" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
           <span :id="id('aliases-help')" class="help">每行一条：请求名称=指纹库模型ID，用于自定义请求模型名映射到指纹库模型。</span>
@@ -705,7 +749,7 @@ function save() {
       </div>
       <details class="plan-preview disclosure danger-zone">
         <summary>准备降级至 2.2.1</summary>
-        <p>此操作会清空所有定时计划与在线指纹库，切回 2.2.1 内置库。保留检测历史和全局参数。仅在降级插件前使用，请先导出配置。</p>
+        <p>此操作会清空所有定时计划和在线指纹库，切回 2.2.1 内置库。检测配置只保留按顺序第一个旧版支持的方法；仅启用 top_p 时改用指纹检测。仅在降级插件前使用，请先导出配置。</p>
         <label class="confirm-check"><input type="checkbox" v-model="confirmDowngrade"> 我已备份，确认清理计划与在线库</label>
         <ZButton type="danger" variant="plain" :disabled="dirty || busy || !confirmDowngrade" :loading="pending==='downgrade'" @click="emit('downgrade')">清理并准备降级</ZButton>
       </details>
@@ -925,9 +969,8 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .normal-group .help { flex-basis: 100%; }
 .rule-field { margin-bottom: 16px; }
 .detection-method-field { gap: 8px; margin-bottom: 20px; }
-/* Method switch: red marks the choice as consequential (audio probes a different model). */
 .method-toggle {
-  display: inline-grid; grid-template-columns: 1fr 1fr; align-self: start; width: min(100%, 300px);
+  display: inline-grid; grid-template-columns: repeat(3, 1fr); align-self: start; width: min(100%, 360px);
   gap: 2px; padding: 2px; border-radius: 9px; box-shadow: inset 0 0 0 1px #dc4046;
   color: var(--red-text);
 }
@@ -941,7 +984,10 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .method-toggle button:hover { background: color-mix(in srgb, #dc4046 10%, transparent); }
 .method-toggle button:active { transform: scale(var(--press-scale)); }
 .method-toggle button[aria-pressed="true"] { background: #c42934; color: white; }
+.method-toggle button:disabled { cursor: default; }
 .method-toggle button:focus-visible { outline: 3px solid color-mix(in srgb, #dc4046 55%, transparent); outline-offset: 1px; }
+.method-order { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; width: min(100%, 360px); }
+.method-order li { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 6px; }
 
 /* ---------- Trigger status ---------- */
 .stats { display: grid; gap: 6px; padding: 10px 14px; border-radius: var(--radius-md); background: var(--surface-fill); font-size: var(--text-footnote); }

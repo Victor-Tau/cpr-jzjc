@@ -310,7 +310,7 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
-  const sections = {request:'检测请求',rules:'判定与复测',actions:'降智处理',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
+  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
     await nav.getByRole('button',{name:sections[key],exact:true}).click()
@@ -334,13 +334,15 @@ try {
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
-  const method=page.getByRole('group',{name:'检查方法'})
+  const method=page.getByRole('group',{name:'检测方法',exact:true})
   const audio=method.getByRole('button',{name:'音频检测'})
   const fingerprint=method.getByRole('button',{name:'指纹检测'})
   assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
   await audio.click()
   assert.equal(await audio.getAttribute('aria-pressed'),'true')
+  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
   assert.equal(await audio.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(196, 41, 52)')
+  await fingerprint.click()
   assert.equal(await page.getByText('降智判定规则',{exact:true}).count(),0)
   assert.equal(await page.getByText('低置信度额外复测次数',{exact:true}).count(),0)
   await page.getByText('连续确认轮数',{exact:true}).waitFor()
@@ -350,6 +352,7 @@ try {
   assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
   await selectSection('rules')
   await fingerprint.click()
+  await audio.click()
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -455,9 +458,12 @@ try {
   await page.getByRole('button',{name:'复制',exact:true}).click()
   await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
   await page.getByLabel('优先级',{exact:true}).fill('10')
-  await page.locator('.plan-tab').filter({hasText:'判定与复测'}).click()
+  await page.locator('.plan-tab').filter({hasText:'降智检测'}).click()
 
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
+  await page.getByRole('button',{name:'top_p 检测',exact:true}).click()
+  await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
+  await toggleOptions('确认降智前的复检方法',['指纹检测'])
   await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
   // The copied plan already carries 正常组; toggling it here would clear it.
@@ -467,6 +473,8 @@ try {
   assert.notEqual(plans[0].id,plans[1].id)
   assert.equal(plans[1].autoRestore,true)
   assert.equal(plans[1].detection.detectionMethod,'audio')
+  assert.deepEqual(plans[1].detection.detectionMethods,['audio','fingerprint','top_p'])
+  assert.equal(plans[1].detection.confirmationMethod,'fingerprint')
   assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
@@ -538,6 +546,7 @@ try {
   await page.evaluate(()=>{
     const r=window.__fixture.report
     r.config={...window.__fixture.originalReport.config,detectionMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds[0].method='audio'
     r.rounds[0].audio='too_short'
     r.attempts=[{requestId:'req-audio',at:Date.now(),error:null,diagnostics:{audio:'too_short',kind:'audio',receivedBytes:161,elapsedMs:200}}]
   })
@@ -546,6 +555,17 @@ try {
   await reportDialog.getByText('配置快照与版本',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/audio_too_short/)
   assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    const r=f.report
+    r.config={...f.originalReport.config,detectionMethod:'top_p',detectionMethods:['top_p','audio'],confirmationMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds=[{...r.rounds[0],method:'top_p',audio:undefined,topP:0.98,verdict:'degraded'}]
+    r.methodResults=[{method:'top_p',confirmation:false,verdict:'degraded',message:'命中降智信号'}]
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('top_p = 0.98',{exact:true}).waitFor()
+  await reportDialog.getByText('命中降智信号',{exact:true}).waitFor()
   await page.keyboard.press('Escape')
   await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})

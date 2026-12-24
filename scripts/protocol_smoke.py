@@ -750,6 +750,73 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['rounds'],[])
                     self.assertEqual(len(report['attempts']),2)
 
+    def test_ordered_detection_and_independent_confirmation(self):
+        self.config(detectionMethods=['top_p','audio'],confirmationMethod='top_p',timeoutSeconds=5,
+                    autoMoveGroup=True,targetGroupId='group-degraded')
+        original=self.host.callback
+        for initial, confirmation, verdict in [(0.98,1.0,'inconclusive'),(1.0,None,'no_match'),
+                                                (0.98,0.98,'degraded')]:
+            with self.subTest(initial=initial,confirmation=confirmation):
+                offset=len(self.host.executions)
+                def callback(method,p,body):
+                    if method!='host.model.stream_read':return original(method,p,body)
+                    request=len(self.host.executions)-offset
+                    self.assertEqual(self.host.move_calls,0)
+                    if request==2:
+                        return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
+                    top_p=initial if request==1 else confirmation
+                    return model_events({'type':'response.created','response':{'top_p':1.0}},
+                                        {'type':'response.completed','response':{'top_p':top_p}},
+                                        wire_kind='web_socket',parsed=False,end=True)
+                self.host.callback=callback
+                request_id=f'ordered-{initial}-{confirmation}'
+                identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':request_id})['submitted'][0]
+                self.host.tick()
+                report=self.host.request('api/report?id='+identity)
+                order=['top_p','audio']+(['top_p'] if confirmation is not None else [])
+                self.assertEqual(report['verdict'],verdict)
+                self.assertEqual([item['method'] for item in report['methodResults']],order)
+                self.assertEqual([item['method'] for item in report['rounds']],order)
+                self.assertEqual(report['rounds'][0]['topP'],initial)
+                if confirmation is not None:
+                    self.assertTrue(report['methodResults'][-1]['confirmation'])
+                    self.assertEqual(report['rounds'][-1]['topP'],confirmation)
+                self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
+                for index,(params,body) in enumerate(self.host.executions[offset:]):
+                    self.assertEqual(params['model'],'gpt-6.3-astra')
+                    self.assertNotIn('top_p',body)
+                    self.assertEqual(body['input'][0]['content'][0]['type'],'input_audio' if index==1 else 'input_text')
+        bootstrap=self.host.request('api/bootstrap')
+        self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':bootstrap['configRevision']})
+        saved=self.host.request('api/bootstrap')['config']
+        self.assertEqual(saved['detectionMethod'],'audio')
+        self.assertNotIn('detectionMethods',saved)
+        self.assertNotIn('confirmationMethod',saved)
+        snapshot=self.host.request('api/report?id='+identity)['config']
+        self.assertEqual(snapshot['detectionMethod'],'audio')
+        self.assertNotIn('detectionMethods',snapshot)
+        self.assertNotIn('confirmationMethod',snapshot)
+
+    def test_top_p_uses_created_fallback_and_preserves_unknown(self):
+        self.config(detectionMethod='top_p',autoDisable=True)
+        original=self.host.callback
+        for created,response,verdict in [(None,{},'inconclusive'),
+                                         (None,{'top_p':0.95},'inconclusive'),
+                                         (1.0,{},'no_match')]:
+            def callback(method,p,body):
+                if method=='host.model.stream_read':
+                    events=[] if created is None else [{'type':'response.created','response':{'top_p':created}}]
+                    return model_events(*events,{'type':'response.completed','response':response},end=True)
+                return original(method,p,body)
+            self.host.callback=callback
+            identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':f'{created}-{response}'})['submitted'][0]
+            self.host.tick()
+            report=self.host.request('api/report?id='+identity)
+            self.assertEqual(report['verdict'],verdict)
+            self.assertEqual(report['rounds'][0].get('topP'),response.get('top_p',created))
+            self.assertEqual(len(report['attempts']),1)
+            self.assertEqual(self.host.disable_calls,0)
+
     def test_overload_details_reach_jobs_and_reports(self):
         self.config(failureRetries=0)
         original=self.host.callback

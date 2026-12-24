@@ -404,7 +404,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"detectionMethod":j.config.detection_method,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"detectionMethod":j.config.methods()[0],"detectionMethods":j.config.methods(),"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -543,9 +543,8 @@ impl Manager {
         if !cfg.trigger_auto_restore && !plan.is_some_and(|p| p.auto_restore) {
             cfg.normal_group_ids.clear();
         }
-        // Only the job snapshot uses Astra. Keep the saved fingerprint model intact.
-        if cfg.detection_method == DetectionMethod::Audio {
-            cfg.request_model = "gpt-6.3-astra".into();
+        if !cfg.uses_fingerprint() {
+            cfg.request_model = ASTRA_MODEL.into();
         }
         cfg.validate(
             &self
@@ -641,6 +640,7 @@ impl Manager {
                 engine_commit: banks::engine_commit(),
                 identity: None,
                 rounds: vec![],
+                method_results: vec![],
                 samples: vec![],
                 challenges: vec![],
                 attempts: vec![],
@@ -924,6 +924,7 @@ impl Manager {
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
         compatible.keep_first_normal_group();
+        compatible.keep_legacy_method();
         compatible
             .validate(
                 &legacy
@@ -935,8 +936,10 @@ impl Manager {
             .map_err(fault)?;
         // History records carry their own configuration snapshots.
         for i in 0..self.jobs.len() {
-            if !self.jobs[i].0.config.normal_group_ids.is_empty() {
-                self.jobs[i].0.config.keep_first_normal_group();
+            let config = &mut self.jobs[i].0.config;
+            let methods_changed = config.keep_legacy_method();
+            if methods_changed || !config.normal_group_ids.is_empty() {
+                config.keep_first_normal_group();
                 self.save_job(host, i).await?;
             }
         }
@@ -1933,32 +1936,51 @@ impl Manager {
     ) -> Result<(), PluginFault> {
         let j = &mut self.jobs[i].0;
         let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
+        let method = j.current_method();
+        let confirmation = j.confirming_method();
         j.rounds.push(Round {
             number: j.rounds.len() as u32 + 1,
             verdict: verdict.into(),
             score,
             audio,
+            method: Some(method),
+            confirmation,
+            top_p: j
+                .attempts
+                .last()
+                .and_then(|a| a.diagnostics.as_ref())
+                .and_then(|d| d.top_p),
             finished_at: now(),
         });
         j.samples.clear();
         j.challenges.clear();
         j.round_attempts = 0;
+        let method_rounds = j
+            .rounds
+            .iter()
+            .rev()
+            .take_while(|r| r.method.unwrap_or(method) == method && r.confirmation == confirmation)
+            .count() as u32;
+        let exhausted = method_rounds
+            >= j.config.confirmation_rounds + j.config.low_confidence_retries
+            || verdict == "low_confidence" && j.low_retries_used >= j.config.low_confidence_retries;
+        if j.has_method_workflow()
+            && (!matches!(verdict, "suspected" | "low_confidence") || exhausted)
+        {
+            let verdict = match verdict {
+                "suspected" | "low_confidence" => "inconclusive",
+                other => other,
+            };
+            let message = match verdict {
+                "degraded" => "命中降智信号",
+                "no_match" => "未命中降智信号",
+                _ => "证据不足",
+            };
+            return self.finish_method(host, i, verdict, message.into()).await;
+        }
         match verdict {
-            "degraded" => {
-                j.finish("completed", "degraded", "已确认降智", now());
-                if j.config.auto_disable {
-                    j.disable_state = "pending".into();
-                }
-                if j.config.auto_move_group {
-                    j.group_state = "pending".into();
-                }
-                j.action_message();
-            }
+            "degraded" => j.finish_detection(verdict, "已确认降智", now()),
             "suspected" | "low_confidence" => {
-                let exhausted = j.rounds.len() as u32
-                    >= j.config.confirmation_rounds + j.config.low_confidence_retries
-                    || verdict == "low_confidence"
-                        && j.low_retries_used >= j.config.low_confidence_retries;
                 if exhausted {
                     j.finish(
                         "completed",
@@ -1982,23 +2004,80 @@ impl Manager {
                     j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
                 }
             }
-            "no_match" => {
-                j.finish("completed", "no_match", "未降智", now());
-                if j.should_restore_group() {
-                    j.group_state = "pending".into();
-                    j.action_message();
-                }
-            }
+            "no_match" => j.finish_detection(verdict, "未降智", now()),
             _ => j.finish(
                 "completed",
                 "inconclusive",
-                "概率未达到降智判定阈值，证据不足",
+                if method == DetectionMethod::TopP {
+                    "上游 top_p 缺失或无法判定，证据不足"
+                } else {
+                    "概率未达到降智判定阈值，证据不足"
+                },
                 now(),
             ),
         }
         if j.active() {
             self.progress
                 .phase(&j.id, "waiting_retest", json!({"nextAt":j.next_at}));
+        }
+        self.save_probe_job(host, i).await
+    }
+
+    async fn finish_method(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+        verdict: &str,
+        message: String,
+    ) -> Result<(), PluginFault> {
+        let j = &mut self.jobs[i].0;
+        let confirmation = j.confirming_method();
+        j.method_results.push(MethodResult {
+            method: j.current_method(),
+            verdict: verdict.into(),
+            confirmation,
+            message,
+        });
+        j.samples.clear();
+        j.challenges.clear();
+        j.round_attempts = 0;
+        j.consecutive = 0;
+        j.low_retries_used = 0;
+        let primary_left = j.method_results.len() < j.config.methods().len();
+        let needs_confirmation = j.confirming_method() && j.has_primary_hit();
+        if primary_left || needs_confirmation {
+            j.verdict = if needs_confirmation { "suspected" } else { "" }.into();
+            j.message = format!(
+                "等待{}：{}",
+                if needs_confirmation {
+                    "复检"
+                } else {
+                    "检测"
+                },
+                j.current_method().label()
+            );
+            j.next_at = now();
+            self.progress.phase(&j.id, "next_challenge", json!({}));
+        } else if j
+            .method_results
+            .iter()
+            .all(|result| result.verdict == "failed")
+        {
+            let reason = j.method_results.last().unwrap().message.clone();
+            j.finish("failed", "inconclusive", reason, now());
+            if j.can_disable() {
+                j.disable_state = "pending".into();
+                j.action_message();
+            }
+        } else {
+            let verdict = j.method_verdict();
+            let message = match verdict {
+                "degraded" => "已确认降智",
+                "no_match" => "未降智",
+                _ if confirmation => "复检未确认降智，证据不足",
+                _ => "检测证据不足",
+            };
+            j.finish_detection(verdict, message, now());
         }
         self.save_probe_job(host, i).await
     }
@@ -2031,7 +2110,7 @@ impl Manager {
         if self.jobs[i].0.status == "queued" {
             let ident = self.check_identity(host, i).await?;
             self.jobs[i].0.identity = Some(ident);
-            if self.jobs[i].0.config.detection_method == DetectionMethod::Fingerprint {
+            if self.jobs[i].0.config.uses_fingerprint() {
                 let bank = self.active_bank();
                 self.jobs[i].0.bank_hash = Some(bank.hash);
                 self.jobs[i].0.bank_commit = Some(bank.commit);
@@ -2043,18 +2122,23 @@ impl Manager {
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            if self.jobs[i].0.config.detection_method == DetectionMethod::Audio {
-                self.jobs[i].0.challenges = vec![Challenge {
-                    id: format!("audio-probe-{}", uuid::Uuid::new_v4()),
-                    prompt:
+            let job = &mut self.jobs[i].0;
+            let method = job.current_method();
+            if method == DetectionMethod::Fingerprint {
+                job.challenges = crate::engine::challenges(job.config.challenges_per_round)?;
+                self.prepare_score(host, i).await?;
+            } else {
+                let prompt = match method {
+                    DetectionMethod::Audio => {
                         "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
-                            .into(),
+                    }
+                    _ => "Reply with only OK.",
+                };
+                job.challenges = vec![Challenge {
+                    id: format!("probe-{}", uuid::Uuid::new_v4()),
+                    prompt: prompt.into(),
                     expected_count: 0,
                 }];
-            } else {
-                self.jobs[i].0.challenges =
-                    crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
-                self.prepare_score(host, i).await?;
             }
             self.save_job(host, i).await?;
         }
@@ -2182,7 +2266,9 @@ impl Manager {
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
         let audio = outcome.diagnostics.audio;
-        let (numbers, error) = if j.config.detection_method == DetectionMethod::Audio {
+        let method = j.current_method();
+        let top_p = outcome.diagnostics.top_p;
+        let (numbers, error) = if method != DetectionMethod::Fingerprint {
             (None, outcome.error)
         } else if let Some(text) = &outcome.text {
             match crate::engine::sample(text, outcome.expected_count, outcome.diagnostics.partial) {
@@ -2210,11 +2296,20 @@ impl Manager {
             error: error.clone(),
             diagnostics: Some(outcome.diagnostics),
         });
-        if j.config.detection_method == DetectionMethod::Audio
+        if method == DetectionMethod::Audio
             && let Some(signal) = audio
         {
             let verdict = j.confirm_hit(signal == AudioSignal::Unsupported);
             self.finish_round(host, i, verdict, None, audio).await?;
+            return Ok(false);
+        }
+        if method == DetectionMethod::TopP && error.is_none() {
+            let verdict = match top_p {
+                Some(0.98) => j.confirm_hit(true),
+                Some(1.0) => j.confirm_hit(false),
+                _ => "inconclusive",
+            };
+            self.finish_round(host, i, verdict, None, None).await?;
             return Ok(false);
         }
         let sampled;
@@ -2250,6 +2345,17 @@ impl Manager {
             .into();
             sampled = true;
         } else if permanent || j.round_attempts > j.config.failure_retries {
+            if j.has_method_workflow() && !permanent {
+                return self
+                    .finish_method(
+                        host,
+                        i,
+                        "failed",
+                        error.unwrap_or_else(|| "采样失败".into()),
+                    )
+                    .await
+                    .map(|()| false);
+            }
             j.finish(
                 "failed",
                 "inconclusive",
