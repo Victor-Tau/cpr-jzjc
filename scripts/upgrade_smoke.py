@@ -74,7 +74,9 @@ def main():
             cross_engine = "format" not in before["banks"]["active"]
             new_models = {m["id"] for m in after["banks"]["active"]["models"]}
             for key, value in before["config"].items():
-                if key == "schedule" and after["config"].get("schedules"):
+                # Only pre-multi-plan versions need the legacy schedule mapped.
+                # Otherwise compare both the empty legacy slot and saved plans as-is.
+                if key == "schedule" and not before["config"].get("schedules") and after["config"].get("schedules"):
                     plan = after["config"]["schedules"][0]
                     equivalent(value, plan["schedule"])
                     assert plan["detection"]["keyId"] == cfg["keyId"]

@@ -97,6 +97,7 @@ impl Default for Control {
 }
 pub struct Manager {
     pub control: Control,
+    pub ws: Arc<crate::ws::Monitor>,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
@@ -113,6 +114,7 @@ impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
         Self {
             control: Control::default(),
+            ws: Arc::default(),
             version: None,
             jobs: vec![],
             loaded: false,
@@ -145,6 +147,7 @@ impl Manager {
                 return Err(error);
             }
         }
+        self.ws.configure(&self.control.config.trigger_ws);
         self.publish(changed_job);
         Ok(())
     }
@@ -209,6 +212,7 @@ impl Manager {
             self.control = Control::default();
             self.version = None;
         }
+        self.ws.configure(&self.control.config.trigger_ws);
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
         for id in self.control.job_ids.clone() {
@@ -923,6 +927,7 @@ impl Manager {
         compatible.schedules.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
+        compatible.trigger_ws = WsTrigger::default();
         compatible.keep_first_normal_group();
         compatible.keep_legacy_method();
         compatible
@@ -1667,7 +1672,9 @@ impl Manager {
     /// for accounts whose configured status or error code was observed. Failures to
     /// read the log are recorded for the page but never stop other work.
     async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        if self.control.config.trigger_error_codes.is_empty() {
+        let poll_logs = !self.control.config.trigger_error_codes.is_empty();
+        let ws = &self.control.config.trigger_ws;
+        if !poll_logs && !ws.enabled {
             return Ok(());
         }
         if self.remaining() < std::time::Duration::from_secs(8) {
@@ -1685,25 +1692,29 @@ impl Manager {
         let previous_error = self.control.error_trigger.error.clone();
         let previous_since = self.control.error_trigger.since;
         self.control.error_trigger.checked_at = Some(started);
-        let records = match host::request_logs(host, since).await {
-            Ok(records) => records,
-            Err(e) => {
-                self.control.error_trigger.error =
-                    Some(format!("读取请求错误日志失败：{}", e.message));
-                if previous_error != self.control.error_trigger.error {
-                    self.save(host).await?;
-                }
-                return Ok(());
-            }
-        };
         self.control.error_trigger.error = None;
-        self.control.error_trigger.since = Some(started);
+        let mut records = vec![];
+        if poll_logs {
+            match host::request_logs(host, since).await {
+                Ok(logs) => {
+                    records = logs;
+                    self.control.error_trigger.since = Some(started);
+                }
+                Err(e) => {
+                    self.control.error_trigger.error =
+                        Some(format!("读取请求错误日志失败：{}", e.message));
+                }
+            }
+        }
         let own_requests: BTreeSet<&str> = self
             .jobs
             .iter()
             .flat_map(|(j, _)| j.attempts.iter())
             .filter_map(|a| a.request_id.as_deref())
             .collect();
+        if ws.enabled {
+            records.extend(self.ws.candidates(ws, &own_requests));
+        }
         let mut fresh = vec![];
         for record in records {
             if self.control.error_trigger_seen.contains(&record.key) {
@@ -1716,7 +1727,12 @@ impl Manager {
                     .is_some_and(|id| own_requests.contains(id));
             let codes = &self.control.config.trigger_error_codes;
             let matched = (!own)
-                .then(|| record.codes.iter().find(|c| codes.contains(c)))
+                .then(|| {
+                    record
+                        .codes
+                        .iter()
+                        .find(|c| record.ws_observed_at.is_some() || codes.contains(c))
+                })
                 .flatten()
                 .cloned();
             fresh.push((record, matched));
@@ -1725,8 +1741,9 @@ impl Manager {
         // Persist the watermark when entries arrive, an error clears, or the
         // stored value is old enough that a restart would re-read too much.
         let changed = !fresh.is_empty()
-            || previous_error.is_some()
-            || previous_since.is_none_or(|at| started.saturating_sub(at) >= TRIGGER_OVERLAP_MS);
+            || (self.control.error_trigger.since == Some(started)
+                && previous_since
+                    .is_none_or(|at| started.saturating_sub(at) >= TRIGGER_OVERLAP_MS));
         let accounts = if fresh.iter().any(|(_, matched)| matched.is_some()) {
             match host::accounts(host).await {
                 Ok(accounts) => accounts,
@@ -1768,6 +1785,7 @@ impl Manager {
             let Some(account) = account.filter(|a| {
                 a.enabled
                     && a.supported
+                    && (record.ws_observed_at.is_none() || a.oauth)
                     && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
             }) else {
                 continue;
@@ -1778,7 +1796,11 @@ impl Manager {
                 j.account_id == account.id
                     && (j.active()
                         || (j.source == "error_code"
-                            && started.saturating_sub(j.created_at) < cooldown))
+                            && record
+                                .ws_observed_at
+                                .unwrap_or(started)
+                                .saturating_sub(j.created_at)
+                                < cooldown))
             });
             if busy {
                 continue;
@@ -1799,7 +1821,14 @@ impl Manager {
         for (account_id, (record, code, label)) in candidates {
             let request = format!("request-log-{}", &banks::hash(record.key.as_bytes())[..32]);
             match self
-                .submit(host, vec![account_id], &request, "error_code")
+                .submit_from(
+                    host,
+                    vec![account_id],
+                    &request,
+                    "error_code",
+                    None,
+                    &accounts,
+                )
                 .await
             {
                 Ok(ids) => {
@@ -1812,7 +1841,7 @@ impl Manager {
                             code: code.clone(),
                             request_id: record.request_id,
                             message: record.message,
-                            observed_at: started,
+                            observed_at: record.ws_observed_at.unwrap_or(started),
                         });
                         self.jobs[i].0.message = format!("请求日志出现 {code}，已自动排队检测");
                         self.save_job(host, i).await?;
@@ -1837,11 +1866,18 @@ impl Manager {
         } else {
             self.progress.set_trigger(self.trigger_status());
         }
+        self.ws.acknowledge();
         Ok(())
     }
     pub fn trigger_status(&self) -> Value {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
-        status["enabled"] = json!(!self.control.config.trigger_error_codes.is_empty());
+        let ws = &self.control.config.trigger_ws;
+        status["enabled"] =
+            json!(ws.enabled || !self.control.config.trigger_error_codes.is_empty());
+        if ws.enabled {
+            status["ws"] = json!(ws);
+            status["wsObservedAt"] = json!(self.ws.last_at());
+        }
         status["codes"] = json!(self.control.config.trigger_error_codes);
         status
     }

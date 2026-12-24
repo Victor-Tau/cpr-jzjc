@@ -44,7 +44,9 @@ async function showSection(key: string) {
   }
 }
 
+const defaultWs = () => ({ enabled: false, model: 'gpt-6.3-astra', topP: 0.98, consecutive: 2 })
 function normalizeFilters(config: Config) {
+  config.triggerWs ??= defaultWs()
   config.detectionMethod ??= 'fingerprint'
   config.triggerPlans ??= []
   config.triggerGroups ??= []
@@ -70,6 +72,7 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
+const ws = computed(() => cfg.value.triggerWs!)
 const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, set: on => { cfg.value.skipDetectConfirm = !on } })
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
@@ -288,7 +291,8 @@ const invalidCodes = computed(() => splitCodes(codesText.value).filter(code => /
 const triggerState = computed(() => {
   const t = props.errorTrigger
   if (!t) return null
-  return t.enabled ? { tone: 'tone-success', text: `监听中 · ${t.codes.join(', ')}` } : { tone: 'tone-neutral', text: '未开启' }
+  const labels = [...t.codes, ...(t.ws ? [`WS top_p=${t.ws.topP}`] : [])]
+  return t.enabled ? { tone: 'tone-success', text: `监听中 · ${labels.join(', ')}` } : { tone: 'tone-neutral', text: '未开启' }
 })
 
 const bankMeta = computed(() => [
@@ -306,7 +310,7 @@ function useDefaults() {
     rulesNotice.value='已填入当前计划的默认检测参数。'
     return
   }
-  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '', triggerAutoRestore: false })
+  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerWs: defaultWs(), triggerPendingGroupId: '', triggerAutoRestore: false })
   codesText.value = 'server_is_overloaded'
   rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟、检测前不移组。保存后生效。'
 }
@@ -363,6 +367,14 @@ function save() {
       currentSection.value='schedule'; editPlan(p); planTab.value='rules'
       emit('error','请修正计划的模型别名，每行一条 请求名称=指纹库模型ID');return
     }
+  }
+  const { model, topP, consecutive } = ws.value
+  if (!model || /\s/.test(model) || new TextEncoder().encode(model).length > 128 ||
+      !Number.isFinite(topP) || topP < 0 || topP > 1 ||
+      !Number.isInteger(consecutive) || consecutive < 1 || consecutive > 100) {
+    showSection('trigger')
+    emit('error', '请检查 WS 监测模型、触发 top_p（0–1）和连续命中次数（1–100）。')
+    return
   }
   if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
@@ -654,7 +666,7 @@ function save() {
     <!-- 4. Request log trigger -->
     <section v-if="currentSection === 'trigger'" ref="panel" class="panel trigger" tabindex="-1" :aria-labelledby="id('trigger')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中错误码时，只为符合筛选条件的账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>错误码或上游 WebSocket 的 top_p 命中时，按全局检测配置排队一次。两种来源共用账户筛选、冷却和移组规则，跳过插件自身的检测请求。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
       </div>
       <div class="grid">
@@ -662,7 +674,7 @@ function save() {
           <label class="field-label" :for="id('codes')">触发错误码</label>
           <input :id="id('codes')" v-model="codesText" class="control" placeholder="例如 503, server_is_overloaded" :aria-describedby="id('codes-help')" :aria-invalid="invalidCodes.length > 0 || undefined">
           <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger field-error"><CircleAlert :size="12" aria-hidden="true" />无效错误码 · {{ invalidCodes.join('、') }}</span>
-          <span v-else :id="id('codes-help')" class="help">可混填 100–599 的 HTTP 状态码和上游错误码，用逗号或空格分隔，最多 32 个。留空关闭。</span>
+          <span v-else :id="id('codes-help')" class="help">可混填 100–599 的 HTTP 状态码和上游错误码，用逗号或空格分隔，最多 32 个。留空仅关闭错误码触发。</span>
         </div>
         <div class="field">
           <label class="field-label" :for="id('cooldown')">冷却时间（分钟）</label>
@@ -672,7 +684,8 @@ function save() {
         <div v-if="errorTrigger" class="field">
           <span class="field-label">运行状态</span>
           <dl class="stats">
-            <div><dt>最近读取</dt><dd class="tabular">{{ date(errorTrigger.checkedAt) }}</dd></div>
+            <div v-if="errorTrigger.ws"><dt>最近 WS 响应</dt><dd class="tabular">{{ errorTrigger.wsObservedAt ? date(errorTrigger.wsObservedAt) : '等待匹配的响应' }}</dd></div>
+            <div><dt>最近检查</dt><dd class="tabular">{{ date(errorTrigger.checkedAt) }}</dd></div>
             <div><dt>最近命中</dt><dd v-if="errorTrigger.matchedAt" :title="`${errorTrigger.matchedAccount || '未知账户'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}`">{{ errorTrigger.matchedAccount || '未知账户' }} · <b>{{ errorTrigger.matchedCode }}</b> · <span class="tabular">{{ date(errorTrigger.matchedAt) }}</span></dd><dd v-else class="muted">暂无</dd></div>
             <div><dt>累计触发</dt><dd class="tabular">{{ errorTrigger.matchedTotal }} 次</dd></div>
           </dl>
@@ -680,6 +693,27 @@ function save() {
         <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="日志触发订阅筛选" /></div>
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
         <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
+      </div>
+      <div class="field pending-group">
+        <ZSwitch v-model="ws.enabled" label="监测上游 WebSocket 的 top_p" />
+        <span class="help">仅监测 OpenAI OAuth 账户。请在 CPR 实例的「事件观察」中启用「上游 WebSocket 事件」。上游 HTTP/SSE 请求不计入。命中后在下次后台维护时排队。</span>
+        <div v-if="ws.enabled" class="grid ws-settings">
+          <div class="field">
+            <label class="field-label" :for="id('ws-model')">WS 监测模型</label>
+            <input :id="id('ws-model')" v-model.trim="ws.model" class="control" required maxlength="128">
+            <span class="help">精确匹配客户端请求的模型名，默认 gpt-6.3-astra。</span>
+          </div>
+          <div class="field">
+            <label class="field-label" :for="id('ws-value')">触发 top_p</label>
+            <input :id="id('ws-value')" v-model.number="ws.topP" class="control" type="number" required min="0" max="1" step="any">
+            <span class="help">等于该值时命中。默认 0.98，范围 0–1。</span>
+          </div>
+          <div class="field">
+            <label class="field-label" :for="id('ws-count')">连续命中次数</label>
+            <input :id="id('ws-count')" v-model.number="ws.consecutive" class="control" type="number" required min="1" max="100" step="1">
+            <span class="help">按账户累计，默认 2 次。设为 1 可单次触发。未命中或缺少数值时重新计数。</span>
+          </div>
+        </div>
       </div>
       <div class="field pending-group">
         <span class="field-label">检测前移入待测试分组</span>
@@ -1028,6 +1062,7 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .json { min-height: 160px; }
 
 @media (prefers-reduced-motion: reduce) { .tick svg { animation: none; } }
+@media (min-width: 900px) { .grid.ws-settings { grid-template-columns: 1.4fr 1fr 1fr; } }
 @media (min-width: 600px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 1200px) { .grid, .meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 599px) {

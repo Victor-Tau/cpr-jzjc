@@ -189,6 +189,7 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
                 name: a["name"].as_str().unwrap_or_default().into(),
                 email: a["email"].as_str().map(str::to_string),
                 provider: a["provider"].as_str().unwrap_or_default().into(),
+                oauth: a["authenticationKind"] == "oauth",
                 enabled: a["enabled"].as_bool().unwrap_or(false),
                 status: a["status"].as_str().unwrap_or("unknown").into(),
                 plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
@@ -224,6 +225,7 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
 pub struct RequestLog {
     /// Stable identity of the log entry, used for persistent deduplication.
     pub key: String,
+    pub ws_observed_at: Option<u64>,
     pub request_id: Option<String>,
     pub account_id: Option<String>,
     pub account_name: Option<String>,
@@ -372,6 +374,7 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
     matches.extend(codes.into_iter().map(TriggerCode::Http));
     Some(RequestLog {
         key: format!("{source}:{id}"),
+        ws_observed_at: None,
         request_id: first(item, &["requestId", "request_id"])
             .and_then(value_string)
             .or_else(|| (source != "ops_event").then(|| id.clone())),

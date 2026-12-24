@@ -134,6 +134,8 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Plan>,
+    #[serde(skip_serializing_if = "WsTrigger::is_default")]
+    pub trigger_ws: WsTrigger,
     /// Request-log error codes that should enqueue an immediate detection.
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
@@ -335,11 +337,36 @@ impl DetectionConfig {
         self.set_normal_groups(ids);
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct WsTrigger {
+    pub enabled: bool,
+    pub model: String,
+    pub top_p: f64,
+    pub consecutive: u8,
+}
+impl Default for WsTrigger {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: ASTRA_MODEL.into(),
+            top_p: 0.98,
+            consecutive: 2,
+        }
+    }
+}
+impl WsTrigger {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             detection: DetectionConfig::default(),
             schedules: vec![],
+            trigger_ws: WsTrigger::default(),
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
             trigger_plans: vec![],
             trigger_groups: vec![],
@@ -527,6 +554,17 @@ impl Config {
         {
             return Err("请配置1至128个降级模型，别名最多64条".into());
         }
+        let ws = &self.trigger_ws;
+        if ws.model.is_empty()
+            || ws.model.len() > 128
+            || ws.model.contains(char::is_whitespace)
+            || ws.model.contains(char::is_control)
+        {
+            return Err("WS 监测模型须为 1–128 字节，不能包含空白或控制字符".into());
+        }
+        if !(0.0..=1.0).contains(&ws.top_p) || !(1..=100).contains(&ws.consecutive) {
+            return Err("WS 触发 top_p 须在 0–1 之间，连续命中次数须为 1–100".into());
+        }
         if self.trigger_error_codes.len() > 32
             || self.trigger_error_codes.iter().any(|code| !code.is_valid())
         {
@@ -632,6 +670,8 @@ pub struct Account {
     pub name: String,
     pub email: Option<String>,
     pub provider: String,
+    #[serde(skip)]
+    pub oauth: bool,
     pub enabled: bool,
     pub status: String,
     pub plan_type: Option<String>,
@@ -1408,6 +1448,7 @@ mod tests {
             name: "a".into(),
             email: None,
             provider: "openai".into(),
+            oauth: true,
             enabled: true,
             status: "normal".into(),
             plan_type: Some("pro".into()),

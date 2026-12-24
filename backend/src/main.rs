@@ -6,6 +6,7 @@ mod lmfpd;
 mod management;
 mod manager;
 mod progress;
+mod ws;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -387,6 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
+    let observer = manager.ws.clone();
     let management_reload = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
     let background = manager.clone();
@@ -473,6 +475,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 management::reply(result, &method, &request_query)
             }
+        })?
+        .on(methods::OBSERVE, move |call| {
+            if let gateway_plugin_sdk::call::observation::Event::WebSocketResponse(frame) =
+                call.request
+            {
+                observer.observe(&frame, &call.payload);
+            }
+            async { Ok(TypedReply::new(Empty {})) }
         })?
         .on(methods::RECONCILE, move |call| {
             let manager = background.clone();
