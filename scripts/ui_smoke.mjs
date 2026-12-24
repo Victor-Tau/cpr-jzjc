@@ -39,7 +39,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
-      else if(input.path==='api/passive')result={accounts:[{accountId:'acct-test',requestId:'request-passive',model:'gpt-6.3-astra',at:Date.now(),reason:'top_p_098',consecutive:3,restricted:true,degraded:true,lastDegraded:true,signals:{websocket:true,topP:0.98}}],dropped:0}
+      else if(input.path==='api/passive')result={accounts:Array.from({length:65},(_,i)=>({accountId:i?'sample-'+i:'acct-test',requestId:i?'request-'+i:'request-passive',model:'gpt-6.3-astra',at:Date.now()-i*1000,reason:'top_p 命中',matched:true,inScope:true,signals:{websocket:true,topP:0.98}})),dropped:0}
       else if(input.path==='api/passive/reset')result={ok:true}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
@@ -324,14 +324,36 @@ try {
   }
   await page.locator('section.request').waitFor()
   await selectSection('passive')
-  assert.equal(await page.getByLabel('连续降智阈值').inputValue(),'3')
-  await page.getByLabel('连续降智阈值').fill('4')
-  await toggleOptions('被动判定方式',['仅识别 top_p'])
+  assert.equal(await page.getByText('连续降智阈值').count(),0)
+  await page.getByText('启用被动检测',{exact:true}).click()
+  await toggleOptions('被动检测订阅筛选',['plus','pro'])
+  await toggleOptions('被动检测分组筛选',['未分组','测试组'])
+  assert.equal(await page.getByLabel('HTTP top_p 1',{exact:true}).inputValue(),'0.98')
+  assert.equal(await page.getByLabel('WS top_p 3',{exact:true}).inputValue(),'')
+  await page.getByRole('button',{name:'添加模型',exact:true}).click()
+  await page.getByLabel('上游模型 5',{exact:true}).fill('custom-upstream')
+  await toggleOptions('HTTP Safety Buffering 5',['为 false'])
+  await page.getByLabel('HTTP top_p 5',{exact:true}).fill('')
+  await page.getByLabel('WS top_p 5',{exact:true}).fill('0.93')
+  const list=page.getByRole('region',{name:'账户观测列表'})
+  for (const width of [1440,390]) {
+    await page.setViewportSize({width,height:900})
+    await list.waitFor()
+    assert.ok(await list.evaluate(el=>el.scrollHeight>el.clientHeight && el.clientHeight<=300 && el.scrollWidth<=el.clientWidth))
+    assert.ok(await page.locator('section.passive').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await page.screenshot({path:resolve(shots,'passive-'+width+'.png'),fullPage:true})
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  await list.evaluate(el=>{el.scrollTop=el.scrollHeight})
+  await page.getByText('sample-32',{exact:true}).waitFor()
+  await page.getByLabel('筛选被动观测').fill('request-passive')
+  await list.locator('summary').click()
   await page.getByText('request-passive',{exact:true}).waitFor()
   await page.screenshot({path:resolve(shots,'passive.png'),fullPage:true})
   await page.getByRole('button',{name:'重置观测'}).click()
-  await page.getByRole('button',{name:'确认清除状态和限制'}).click()
+  await page.getByRole('button',{name:'确认清除观测'}).click()
   await page.getByText('暂无匹配的有效观测。').waitFor()
+  await page.getByText('旧版 WebSocket 日志触发',{exact:true}).click()
   await page.getByText('监测上游 WebSocket 的 top_p',{exact:true}).click()
   assert.equal(await page.getByLabel('WS 监测模型').inputValue(),'gpt-6.3-astra')
   assert.equal(await page.getByLabel('触发 top_p').inputValue(),'0.98')
@@ -405,7 +427,11 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.timeoutSeconds),3600)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.failureRetries),99)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.passive),{enabled:true,mode:'top_p',degradedThreshold:4,restrictOnDegraded:true})
+  const passive=await page.evaluate(()=>window.__fixture.bootstrap.config.passive)
+  assert.equal(passive.enabled,true)
+  assert.deepEqual(passive.plans,['plus','pro'])
+  assert.deepEqual(passive.groups,['__ungrouped__','group-test'])
+  assert.deepEqual(passive.rules[4],{model:'custom-upstream',safety:'disabled',httpTopP:null,wsTopP:0.93})
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerWs),{enabled:true,model:'gpt-6.3-astra',topP:0.97,consecutive:1})
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
@@ -753,6 +779,15 @@ try {
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
   assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    f.bootstrap.jobs.unshift({...f.bootstrap.jobs[0],id:'passive-ui',source:'passive',status:'queued',createdAt:Date.now()})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.locator('.detection-source').filter({hasText:/^被动触发$/}).waitFor({timeout:2500})
+  await page.getByRole('button',{name:'停止被动触发队列',exact:true}).click()
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'passive'})
+  await page.evaluate(()=>window.__fixture.bootstrap.jobs.shift())
   await page.evaluate(()=>{
     const f=window.__fixture,j={...f.bootstrap.jobs.find(j=>j.source==='manual')}
     delete j.progress

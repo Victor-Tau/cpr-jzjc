@@ -427,6 +427,21 @@ impl Config {
             return false;
         };
         fields.remove("audioProbe");
+        // v3.0.0 observed passively without spending tokens. Never enable
+        // metered rechecks just because the legacy observer was enabled.
+        if let Some(p) = fields.get_mut("passive").and_then(|p| p.as_object_mut())
+            && (p.contains_key("mode")
+                || p.contains_key("degradedThreshold")
+                || p.contains_key("restrictOnDegraded"))
+        {
+            let sample_only = p.remove("mode").is_some_and(|v| v == "top_p");
+            p.remove("degradedThreshold");
+            p.remove("restrictOnDegraded");
+            p.insert("enabled".into(), false.into());
+            p.entry("rules").or_insert_with(|| {
+                serde_json::json!(crate::passive::Settings::upgrade(sample_only).rules)
+            });
+        }
         if let Some(plans) = fields.get_mut("schedules").and_then(|v| v.as_array_mut()) {
             for plan in plans {
                 if let Some(d) = plan.get_mut("detection").and_then(|v| v.as_object_mut()) {
@@ -448,6 +463,12 @@ impl Config {
         for plan in &mut self.schedules {
             plan.detection.normalize_normal_groups();
         }
+    }
+
+    pub fn passive_settings(&self) -> crate::passive::Settings {
+        let mut settings = self.passive.clone().unwrap_or_default();
+        settings.enabled &= !self.trigger_paused;
+        settings
     }
 
     pub fn migrate_passive(&mut self, had_settings: bool) {
@@ -603,12 +624,12 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if self
-            .passive
-            .as_ref()
-            .is_some_and(|p| !(1..=20).contains(&p.degraded_threshold))
-        {
-            return Err("被动检测限制阈值须为 1–20".into());
+        if let Some(p) = &self.passive {
+            p.validate()?;
+            if p.enabled && self.key_id.is_empty() {
+                return Err("启用被动检测前请选择主动检测的计量 Key".into());
+            }
+            validate_scope("被动检测", &p.plans, &p.groups)?;
         }
         if self.detection_method == DetectionMethod::TopP
             || self.methods().contains(&DetectionMethod::TopP)
@@ -990,7 +1011,7 @@ pub struct Job {
     pub group_error: Option<String>,
     #[serde(default)]
     pub trigger_group_verified: bool,
-    /// Request-log entry that enqueued this job (source `error_code`).
+    /// Log entry or passive observation that enqueued this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
 }

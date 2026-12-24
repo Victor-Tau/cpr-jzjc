@@ -4,7 +4,7 @@ use crate::{
     banks::{self, Bank, Update},
     domain::*,
     engine::Engine,
-    host::{self, ExecutionError, ExecutionResult, fault, now},
+    host::{self, ExecutionError, ExecutionResult, TriggerOrigin, fault, now},
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use schedules::ScheduleState;
@@ -158,7 +158,7 @@ impl Manager {
         let mut ws = config.trigger_ws.clone();
         ws.enabled &= !config.trigger_paused;
         self.ws.configure(&ws);
-        self.passive.configure(config.passive.clone());
+        self.passive.configure(config.passive_settings());
     }
     fn publish(&self, index: Option<usize>) {
         let reports = self
@@ -508,6 +508,7 @@ impl Manager {
         }
         self.control.config_revision += 1;
         self.save(host).await?;
+        self.passive.refresh_scope(host).await;
         // 调小保留条数后立即生效。
         self.prune(host).await
     }
@@ -1439,7 +1440,7 @@ impl Manager {
         if maintenance {
             self.passive.flush(host).await?;
             self.prune(host).await?;
-            self.poll_error_triggers(host).await?;
+            self.poll_triggers(host).await?;
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.active() && self.progress.is_cancelled(&self.jobs[i].0.id) {
@@ -1703,16 +1704,16 @@ impl Manager {
             .min()
     }
 
-    /// Poll CPR's request error log and enqueue the normal detection workflow
-    /// for accounts whose configured status or error code was observed. Failures to
-    /// read the log are recorded for the page but never stop other work.
-    async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+    /// Merge live hits and CPR log entries before checking the shared cooldown.
+    /// Log read failures are reported without blocking live observations.
+    async fn poll_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         if self.control.config.trigger_paused {
             return Ok(());
         }
         let poll_logs = !self.control.config.trigger_error_codes.is_empty();
         let ws = &self.control.config.trigger_ws;
-        if !poll_logs && !ws.enabled {
+        let passive = self.control.config.passive.as_ref().filter(|p| p.enabled);
+        if !poll_logs && !ws.enabled && passive.is_none() {
             return Ok(());
         }
         if self.remaining() < std::time::Duration::from_secs(8) {
@@ -1753,8 +1754,10 @@ impl Manager {
         if ws.enabled {
             records.extend(self.ws.candidates(ws, &own_requests));
         }
+        let hits = self.passive.candidates();
         let mut fresh = vec![];
-        for record in records {
+        // Prefer a passive recheck when both sources match one account.
+        for record in hits.iter().cloned().chain(records) {
             if self.control.error_trigger_seen.contains(&record.key) {
                 continue;
             }
@@ -1769,7 +1772,7 @@ impl Manager {
                     record
                         .codes
                         .iter()
-                        .find(|c| record.ws_observed_at.is_some() || codes.contains(c))
+                        .find(|c| record.origin != TriggerOrigin::Log || codes.contains(c))
                 })
                 .flatten()
                 .cloned();
@@ -1782,10 +1785,16 @@ impl Manager {
             || (self.control.error_trigger.since == Some(started)
                 && previous_since
                     .is_none_or(|at| started.saturating_sub(at) >= TRIGGER_OVERLAP_MS));
-        let accounts = if fresh.iter().any(|(_, matched)| matched.is_some()) {
+        let accounts = if passive.is_some_and(|p| p.filtered())
+            || fresh.iter().any(|(_, matched)| matched.is_some())
+        {
             match host::accounts(host).await {
-                Ok(accounts) => accounts,
+                Ok(accounts) => {
+                    self.passive.update_scope(Some(&accounts));
+                    accounts
+                }
                 Err(e) => {
+                    self.passive.update_scope(None);
                     // Leave the entries unseen so the next poll retries them.
                     self.control.error_trigger.since = previous_since;
                     self.control.error_trigger.error = Some(format!("读取账户失败：{}", e.message));
@@ -1823,20 +1832,27 @@ impl Manager {
             let Some(account) = account.filter(|a| {
                 a.enabled
                     && a.supported
-                    && (record.ws_observed_at.is_none() || a.oauth)
-                    && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+                    && match record.origin {
+                        TriggerOrigin::Passive(_) => {
+                            passive.is_some_and(|p| a.matches_scope(&p.plans, &p.groups))
+                        }
+                        origin => {
+                            (!matches!(origin, TriggerOrigin::WebSocket(_)) || a.oauth)
+                                && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+                        }
+                    }
             }) else {
                 continue;
             };
             // One check per account: skip while any detection runs, and for
-            // the cooldown after the previous log-triggered check started.
+            // the cooldown after the previous log or passive trigger.
             let busy = self.jobs.iter().any(|(j, _)| {
                 j.account_id == account.id
                     && (j.active()
-                        || (j.source == "error_code"
+                        || (matches!(j.source.as_str(), "error_code" | "passive")
                             && record
-                                .ws_observed_at
-                                .unwrap_or(started)
+                                .origin
+                                .observed_at(started)
                                 .saturating_sub(j.created_at)
                                 < cooldown))
             });
@@ -1857,13 +1873,14 @@ impl Manager {
             self.control.error_trigger_seen.drain(..keep_from);
         }
         for (account_id, (record, code, label)) in candidates {
+            let is_passive = matches!(record.origin, TriggerOrigin::Passive(_));
             let request = format!("request-log-{}", &banks::hash(record.key.as_bytes())[..32]);
             match self
                 .submit_from(
                     host,
                     vec![account_id],
                     &request,
-                    "error_code",
+                    if is_passive { "passive" } else { "error_code" },
                     None,
                     &accounts,
                 )
@@ -1879,9 +1896,13 @@ impl Manager {
                             code: code.clone(),
                             request_id: record.request_id,
                             message: record.message,
-                            observed_at: record.ws_observed_at.unwrap_or(started),
+                            observed_at: record.origin.observed_at(started),
                         });
-                        self.jobs[i].0.message = format!("请求日志出现 {code}，已自动排队检测");
+                        self.jobs[i].0.message = if is_passive {
+                            format!("被动检测命中 {code}，已排队主动检测")
+                        } else {
+                            format!("请求日志出现 {code}，已自动排队检测")
+                        };
                         self.save_job(host, i).await?;
                     }
                     let status = &mut self.control.error_trigger;
@@ -1904,6 +1925,7 @@ impl Manager {
         } else {
             self.progress.set_trigger(self.trigger_status());
         }
+        self.passive.acknowledge(&hits);
         self.ws.acknowledge();
         Ok(())
     }
@@ -1911,8 +1933,18 @@ impl Manager {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
         let ws = &self.control.config.trigger_ws;
         let paused = self.control.config.trigger_paused;
-        status["enabled"] =
-            json!(!paused && (ws.enabled || !self.control.config.trigger_error_codes.is_empty()));
+        let passive = !paused
+            && self
+                .control
+                .config
+                .passive
+                .as_ref()
+                .is_some_and(|p| p.enabled);
+        status["passive"] = json!(passive);
+        status["enabled"] = json!(
+            !paused
+                && (passive || ws.enabled || !self.control.config.trigger_error_codes.is_empty())
+        );
         if ws.enabled && !paused {
             status["ws"] = json!(ws);
             status["wsObservedAt"] = json!(self.ws.last_at());

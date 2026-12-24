@@ -42,8 +42,10 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
     match body.get("source").filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => match value.as_str() {
-            Some(source @ ("manual" | "schedule" | "error_code")) => Ok(Some(source)),
-            _ => Err(host::fault("检测来源必须为 manual、schedule 或 error_code")),
+            Some(source @ ("manual" | "schedule" | "error_code" | "passive")) => Ok(Some(source)),
+            _ => Err(host::fault(
+                "检测来源必须为 manual、schedule、error_code 或 passive",
+            )),
         },
     }
 }
@@ -127,7 +129,12 @@ async fn handle(
         ("GET", "api/bootstrap") => Ok(
             json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
-        ("GET", "api/passive") => Ok(m.passive.status()),
+        ("GET", "api/passive") => {
+            if query("pageOffset").is_empty() {
+                m.passive.refresh_scope(h).await;
+            }
+            Ok(m.passive.status())
+        }
         ("POST", "api/passive/reset") => {
             let account = body["accountId"]
                 .as_str()
@@ -141,6 +148,7 @@ async fn handle(
         ("GET", "api/accounts") => {
             let offset = query("offset").parse::<usize>().unwrap_or(0);
             let rows = host::accounts(h).await?;
+            m.passive.update_scope(Some(&rows));
             let end = (offset + 500).min(rows.len());
             if offset > rows.len() {
                 return Err(host::fault("账户分页位置无效，请刷新"));
@@ -407,7 +415,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let observer = manager.ws.clone();
     let passive = manager.passive.clone();
     let ws_requests = observer.clone();
-    let scheduler = passive.clone();
     let completion = passive.clone();
     let management_reload = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
@@ -499,18 +506,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .middleware(move |call: gateway_plugin_sdk::client::RequestCall| {
             passive.clone().inspect(call, ws_requests.clone())
         })?
-        .on(methods::SCHEDULE_ACCOUNT, move |call| {
-            let scheduler = scheduler.clone();
-            async move {
-                let _ = scheduler.warm(&call.host).await;
-                let path = call
-                    .context
-                    .request
-                    .as_ref()
-                    .map(|r| r.uri.as_str())
-                    .unwrap_or_default();
-                Ok(TypedReply::new(scheduler.schedule(&call.request, path)))
-            }
+        // Keep existing CPR scheduler bindings valid on upgrade. Passive
+        // observations can only enqueue tests, never exclude candidates.
+        .on(methods::SCHEDULE_ACCOUNT, |_| async {
+            Ok(TypedReply::new(
+                gateway_plugin_sdk::call::policy::AccountScheduleDecision::Delegate,
+            ))
         })?
         .on(methods::OBSERVE, move |call| {
             use gateway_plugin_sdk::call::observation::Event;

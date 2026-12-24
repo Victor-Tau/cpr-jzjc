@@ -85,6 +85,11 @@ def main():
                     assert after["config"][key] == [m for m in value if m in new_models] or (not any(m in new_models for m in value)), (value, after["config"][key])
                 elif cross_engine and key == "aliases":
                     assert after["config"][key] == {k: v for k, v in value.items() if v in new_models}
+                elif key == "passive" and "mode" in value and "rules" in after["config"][key]:
+                    passive = after["config"][key]
+                    assert not passive["enabled"], "upgrade must not turn on metered rechecks"
+                    assert "restrictOnDegraded" not in passive and "degradedThreshold" not in passive
+                    assert passive["rules"][0]["safety"] == ("off" if value["mode"] == "top_p" else "auto")
                 elif key == "retentionDays":
                     # 1.7.1 fixes history retention to the most recent three days.
                     assert value in (3,47) and after["config"][key] == 3, (value, after["config"][key])

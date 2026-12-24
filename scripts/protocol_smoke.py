@@ -851,7 +851,7 @@ class Integration(unittest.TestCase):
                 self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
 
     def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
-                       headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200):
+                       headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False):
         # Run the actual SDK continuation and stream with source facts and credit.
         request={'model':'client-alias','input':'PRIVATE_PROMPT'}
         if explicit: request['top_p']=0.98
@@ -869,6 +869,10 @@ class Integration(unittest.TestCase):
         meta,data,body=self.host.receive()
         self.assertEqual(meta['type'],'result',meta)
         self.assertEqual(data['header_mutations'],[])
+        if skip:
+            self.assertEqual(data['body']['kind'],'pass_through')
+            self.assertEqual(self.host.receive()[0]['type'],'end')
+            return
         self.assertEqual(data['body']['kind'],'stream')
         frames=[b'data: '+raw(dict(type='response.created',response=dict(top_p=top,model='response-alias')))+b'\n\n',
                 b'data: '+raw(dict(type='response.completed',response=dict(top_p=1,output='PRIVATE_OUTPUT')))+b'\n\n']
@@ -900,63 +904,119 @@ class Integration(unittest.TestCase):
         return self.host.call('policy.schedule_account',dict(request_id='next',attempt_index=1,provider='openai',
                               model=model,candidates=[candidate]),stage='scheduling',timeout_ms=1000)[0]
 
-    def test_passive_stream_counter_schedule_and_restart(self):
-        self.config(triggerErrorCodes=[],passive={'enabled':True})
+    def test_passive_hit_only_queues_active_recheck_and_shares_cooldown(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True),triggerPendingGroupId='group-degraded')
         sample=self.passive_sample
-        a=sample('first')[0]
-        self.assertEqual((a['consecutive'],a['reason'],a['degraded'],a['restricted']),(1,'top_p_098',True,False))
-        self.assertEqual(a['signals']['responseModel'],'response-alias')
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
         for r,options in [('failed',dict(outcome='failed')),('bad',dict(status=429)),('explicit',dict(explicit=True)),
-                          ('sol',dict(model='gpt-6.2-sol')),('unknown',dict(top=0.92))]:
-            self.assertEqual(sample(r,**options),[a])
-        self.assertEqual(sample('second')[0]['consecutive'],2)
-        normal=sample('normal',1.0)[0]
-        self.assertEqual((normal['consecutive'],normal['degraded'],normal['lastDegraded']),(0,True,False))
-        for r in ['third','fourth','fifth']: a=sample(r)[0]
-        self.assertTrue(a['restricted'])
-        self.assertEqual(self.passive_schedule(),dict(decision='delegate_filtered',exclude_account_ids=['acct-test']))
-        self.assertEqual(self.passive_schedule('gpt-image-1')['decision'],'delegate')
-        self.assertEqual(self.passive_schedule(role='pinned')['decision'],'delegate')
-        self.assertTrue(sample('normal-again',1.0)[0]['restricted'])
-        self.host.tick()
-        self.assertFalse(self.host.executions or self.host.updates)
-        state=self.host.state
-        self.assertNotIn('PRIVATE_',str(state))
-        self.host.close()
-        self.host=Host(state=state);self.addCleanup(self.host.close)
-        self.assertEqual(self.passive_schedule()['decision'],'delegate_filtered')
-        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='first'),ok=False)
-        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='normal-again'))
+                          ('sol',dict(model='gpt-6.2-sol'))]:
+            self.assertFalse(sample(r,**options))
+        a=sample('first')[0]
+        self.assertTrue(a['matched'])
+        self.assertEqual(a['signals']['responseModel'],'response-alias')
+        self.assertFalse({'degraded','lastDegraded','restricted','consecutive'} & a.keys())
+        self.assertFalse(sample('next',1.0)[0]['matched'])
         self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.host.tick(2)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(jobs),1)
+        self.assertEqual(jobs[0]['source'],'passive')
+        report=self.host.request('api/report?id='+jobs[0]['id'])
+        self.assertEqual(report['trigger']['requestId'],'first')
+        self.assertIn('gpt-6.3-astra',report['trigger']['message'])
+        self.assertFalse(report['config']['triggerPendingGroupId'])
+        self.assertFalse(self.host.updates)
+        self.assertEqual(len(self.host.executions),1)
+        self.assertNotIn('PRIVATE_',str(self.host.state))
+        self.config(triggerErrorCodes=[503])
+        self.error_log('overlap',upstreamStatusCode=503)
+        sample('another')
+        self.host.tick()
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.host.close()
+        self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
+        self.host.tick()
+        self.assertFalse(self.host.executions)
+        self.assertEqual(self.host.request('api/passive')['accounts'][0]['requestId'],'another')
 
     def test_passive_http_facts_and_priority(self):
-        self.config(triggerErrorCodes=[],passive={'enabled':True,'degradedThreshold':1})
+        self.config(triggerErrorCodes=[],passive={'enabled':True})
         def sample(req,**kwargs):return self.passive_sample(req,transport='http_sse',**kwargs)[0]
         a=sample('yes',headers={'X-Codex-Safety-Buffering-Enabled':' YES '})
-        self.assertFalse(a['degraded'])
+        self.assertFalse(a['matched'])
         self.assertEqual(sample('conflict',top=1.0,headers={'cf-ray':'redacted'}),a)
         b=sample('no',top=1.0,headers={'x-codex-safety-buffering-enabled':'0'})
-        self.assertEqual(b['reason'],'safety_buffering_false')
-        self.assertTrue(b['restricted'])
-        self.assertEqual(sample('combined',headers={'request-id':'r'})['reason'],'safety_buffering_absent_and_top_p_098')
+        self.assertTrue(b['matched'])
+        self.assertIn('缺失',sample('combined',headers={'request-id':'r'})['reason'])
         self.assertFalse(self.host.executions or self.host.updates)
+        self.host.tick(2)
+        self.assertEqual(len(self.host.executions),1)
 
-    def test_passive_sampling_mode_and_legacy_ws_trigger(self):
+    def test_passive_scope_and_recheck_current_membership(self):
+        scope=dict(enabled=True,plans=['team','PLUS'],groups=['group-test','__ungrouped__'])
+        self.config(triggerErrorCodes=[],triggerPlans=['free'],triggerGroups=['group-degraded'],passive=scope)
+        self.assertTrue(self.passive_sample('inside')[0]['matched'])
+        self.host.memberships=['group-degraded']
+        self.host.tick()
+        self.assertFalse(self.host.executions)
+        self.assertFalse(self.host.request('api/passive')['accounts'][0]['inScope'])
+        self.passive_sample('outside',skip=True)
+        self.host.memberships=[]
+        self.host.tick()
+        self.config(passive=dict(scope,plans=['team']))
+        self.passive_sample('wrong-plan',skip=True)
+        self.config(passive=scope)
+        self.assertTrue(self.passive_sample('ungrouped')[0]['matched'])
+        self.host.tick(2)
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_passive_retries_account_lookup_without_expanding_scope(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True,plans=['plus']))
+        self.passive_sample('before-outage')
+        callback=self.host.callback
+        def outage(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                raise SimulatedFault('account list unavailable')
+            return callback(method,p,body)
+        self.host.callback=outage
+        self.host.tick()
+        self.assertTrue(self.host.request('api/passive')['scopePending'])
+        self.passive_sample('during-outage',skip=True)
+        self.assertFalse(self.host.executions)
+        self.host.callback=callback
+        self.host.tick(2)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(jobs),1)
+        report=self.host.request('api/report?id='+jobs[0]['id'])
+        self.assertEqual(report['trigger']['requestId'],'before-outage')
+
+    def test_passive_respects_log_cooldown(self):
+        self.config(triggerErrorCodes=[503],passive=dict(enabled=True))
+        self.error_log('log-first',upstreamStatusCode=503)
+        self.host.tick(2)
+        self.assertTrue(self.passive_sample('after-log')[0]['matched'])
+        self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual([job['source'] for job in jobs],['error_code'])
+
+    def test_passive_per_model_and_legacy_ws_trigger(self):
+        rule=dict(model='custom-model',safety='disabled',httpTopP=0.97,wsTopP=0.93)
         self.config(triggerErrorCodes=[],triggerWs=dict(enabled=True,consecutive=1),
-                    passive=dict(enabled=True,mode='top_p',degradedThreshold=1,restrictOnDegraded=False))
-        self.assertFalse(self.passive_sample('chosen',explicit=True))
+                    passive=dict(enabled=True,rules=[rule]))
+        self.passive_sample('chosen',explicit=True,skip=True)
         self.ws('chosen')
         self.host.tick()
         self.assertFalse(self.host.executions)
-        a=self.passive_sample('sample',transport='http_sse',headers={'x-codex-safety-buffering-enabled':'true'})[0]
-        self.assertTrue(a['degraded'])
-        self.assertFalse(a['restricted'])
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
-        self.assertEqual(self.passive_sample('sol',model='gpt-6.1-sol',transport='http_sse',
-                          headers={'x-codex-safety-buffering-enabled':'false'}),[a])
-        self.config(passive=dict(mode='vm2api',enabled=True,degradedThreshold=2))
-        self.assertEqual(self.host.request('api/passive')['accounts'][0]['consecutive'],0)
+        def sample(req,value,transport='websocket',**kwargs):
+            return self.passive_sample(req,value,model='openai/CUSTOM-MODEL-fast:test',transport=transport,**kwargs)[0]
+        self.assertFalse(sample('ws-no',0.97)['matched'])
+        self.assertFalse(sample('http-no',0.93,'http_sse')['matched'])
+        self.assertTrue(sample('ws',0.93)['matched'])
+        self.assertTrue(sample('http',0.97,'http_sse')['matched'])
+        self.config(passive=dict(enabled=False))
+        self.host.tick()
+        self.assertFalse(self.host.executions)
 
     def test_passive_disabled_internal_and_unsupported_models_pass_through(self):
         for enabled,model,transport,session in [(False,'gpt-6.3-astra','http_sse','business'),
@@ -979,13 +1039,13 @@ class Integration(unittest.TestCase):
             self.assertEqual(self.host.receive()[0]['type'],'end')
         self.assertFalse(self.host.request('api/passive')['accounts'])
 
-    def test_passive_reset_storage_failure_does_not_release_account(self):
-        self.config(triggerErrorCodes=[],passive=dict(degradedThreshold=1))
+    def test_passive_reset_storage_failure_preserves_observation(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
         self.passive_sample('hit')
         self.host.tick()
         self.host.fail_put=lambda key,value:key[0]=='passive'
         self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='hit'),ok=False)
-        self.assertEqual(self.passive_schedule()['decision'],'delegate_filtered')
+        self.assertEqual(self.host.request('api/passive')['accounts'][0]['requestId'],'hit')
         self.host.fail_put=None
         self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='hit'))
         self.assertFalse(self.host.request('api/passive')['accounts'])
@@ -1006,15 +1066,76 @@ class Integration(unittest.TestCase):
         cfg=self.host.request('api/bootstrap')['config']
         self.assertTrue(cfg['triggerPaused'])
         self.assertEqual(cfg['triggerErrorCodes'],[503])
-        self.assertEqual(cfg['passive']['mode'],'top_p')
+        self.assertFalse(cfg['passive']['enabled'])
+        self.assertEqual(cfg['passive']['rules'][0]['safety'],'off')
         self.assertNotIn('audioProbe',cfg)
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'interrupted')
         self.assertFalse(self.host.executions or self.host.updates)
 
+    def test_passive_upgrade_keeps_history_without_restriction_or_replay(self):
+        self.config(triggerErrorCodes=[])
+        state=self.host.state
+        self.host.close()
+        state['control','main']['value']['config']['passive']=dict(enabled=True,mode='top_p',degradedThreshold=1,restrictOnDegraded=True)
+        slot=dict(requestId='legacy',model='gpt-6.3-astra',at=1,reason='top_p_098',
+                  signals=dict(websocket=True,trustedHttp=False,explicit=False,topP=0.98),
+                  lastDegraded=True,degraded=True,restricted=True,consecutive=5)
+        state['passive','slots-0']=dict(value={'acct-test':slot},version=1,schema_version=1)
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        passive=self.host.request('api/bootstrap')['config']['passive']
+        self.assertFalse(passive['enabled'])
+        self.assertEqual(passive['rules'][0]['safety'],'off')
+        self.assertNotIn('mode',passive)
+        a=self.host.request('api/passive')['accounts'][0]
+        self.assertIsNone(a['matched'])
+        self.assertNotIn('restricted',a)
+        self.config(passive=dict(passive,enabled=True))
+        self.host.tick()
+        self.assertFalse(self.host.executions or self.host.updates)
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+
+    def test_passive_uses_active_verdict_and_independent_queue(self):
+        self.config(triggerErrorCodes=[503], triggerPendingGroupId='group-degraded',
+                    passive=dict(enabled=True),detectionMethod='audio',confirmationRounds=1)
+        self.error_log('simultaneous',upstreamStatusCode=503)
+        self.passive_sample('same-window')
+        original=self.host.callback
+        def callback(method,params,body):
+            if method=='host.model.stream_read':
+                self.assertFalse(self.host.updates)
+                return model_events({'type':'response.output_text.delta','delta':'AUDIO'},
+                                    {'type':'response.completed','response':{'output':[]}},end=True)
+            return original(method,params,body)
+        self.host.callback=callback
+        self.host.tick(2)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(jobs),1)
+        self.assertEqual((jobs[0]['source'],jobs[0]['verdict']),('passive','no_match'))
+        self.assertFalse(self.host.updates)
+        self.host.callback=original
+        self.config(triggerCooldownMinutes=0,triggerErrorCodes=[],detectionMethod='fingerprint',
+                    lowConfidencePercent=100,degradedPercent=100,lowConfidenceRetries=5,retryDelaySeconds=3600)
+        self.passive_sample('recheck')
+        self.host.tick()
+        def live():
+            return [j for j in self.host.request('api/jobs')['jobs'] if j['status'] in ('queued','running')]
+        self.assertEqual(len(live()),1)
+        self.host.request('api/cancel',{'source':'error_code'})
+        self.assertEqual(len(live()),1)
+        self.host.request('api/cancel',{'source':'passive'})
+        self.assertFalse(live())
+
     def test_passive_top_p_upgrade_and_validation(self):
         b=self.host.request('api/bootstrap')
-        for threshold in [0,21,1.5]:
-            self.host.request('api/config/preview',{'config':{'passive':{'degradedThreshold':threshold}}},ok=False)
+        default=b['config']['passive']
+        self.assertFalse(default['enabled'])
+        self.assertEqual(len(default['rules']),4)
+        for invalid in [dict(plans=[' ']),dict(groups=['bad id']),dict(rules=[dict(model='m',httpTopP=2)]),
+                        dict(rules=[dict(model='m')]),dict(rules=[dict(model='m',wsTopP=1),dict(model='openai/M-fast',wsTopP=0)])]:
+            self.host.request('api/config/preview',{'config':{'passive':invalid}},ok=False)
+        legacy=dict(enabled=True,mode='combined',degradedThreshold=3,restrictOnDegraded=True)
+        self.assertEqual(self.host.request('api/config/preview',{'config':{'passive':legacy}})['config']['passive'],default)
         self.host.request('api/config',{'config':{'detectionMethod':'top_p'},'revision':b['configRevision']},ok=False)
         old={'detectionMethods':['top_p','audio'],'confirmationMethod':'top_p','autoDisable':True,
              'schedules':[self.plan('old','group-test',detectionMethod='top_p')]}
@@ -1024,7 +1145,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(cfg['triggerErrorCodes'],['server_is_overloaded'])
         self.assertNotIn('confirmationMethod',cfg)
         self.assertFalse(cfg['autoDisable'] or cfg['schedules'][0]['schedule']['enabled'])
-        self.assertEqual(cfg['passive'],dict(enabled=True,mode='top_p',degradedThreshold=3,restrictOnDegraded=False))
+        self.assertFalse(cfg['passive']['enabled'])
+        self.assertEqual(len(cfg['passive']['rules']),2)
         self.assertEqual(cfg['schedules'][0]['detection']['detectionMethod'],'fingerprint')
 
     def test_overload_details_reach_jobs_and_reports(self):

@@ -111,9 +111,10 @@ const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
 const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
+const passiveJobs = computed(() => jobs.value.filter(j => j.source === 'passive' && active(j)).length)
 const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_code' && active(j)).length)
 const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
-const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
+const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value], ['被动触发', passiveJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
 const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
 const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'degraded').length)
@@ -174,7 +175,7 @@ const triggerTone = computed<Tone>(() => !errorTrigger.value?.enabled ? 'neutral
 const isActive = (s: string) => ['queued','running'].includes(s)
 const shownVerdict = (j: Job | Report) => isActive(j.status) || j.status !== 'completed' ? j.status : j.verdict
 const verdictTone = (v: string): Tone => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
-const sourceLabel = (source?: string, code?: TriggerCode | null, name?: string) => source === 'schedule' ? (name ? '定时 · '+name : '定时') : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
+const sourceLabel = (source?: string, code?: TriggerCode | null, name?: string) => source === 'schedule' ? (name ? '定时 · '+name : '定时') : source === 'passive' ? '被动触发' : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
 const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []))
 
 const history = computed(() => jobs.value.filter(j => (!historyPlan.value || j.plan?.id === historyPlan.value) && (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
@@ -425,7 +426,7 @@ async function downgrade() {
 }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }, 'bank:'+operation) }
 async function openReport(id:string) { await action(async () => { const next=await api.report(id); await measureVisibleArea(); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
-async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
+async function cancel(id?:string, source?:'manual'|'schedule'|'error_code'|'passive') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
 async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }, 'delete:'+id) }
 async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.value=ids; deleteOpen.value=true }
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
@@ -551,9 +552,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
         <div class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
-          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">日志触发</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
+          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">{{ errorTrigger?.passive ? '自动触发' : '日志触发' }}</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
           <template v-if="errorTrigger?.enabled">
-            <span class="ov-value ov-codes" title="命中任一条件时自动检测对应账户"><span v-if="errorTrigger.ws" class="code-chip mono">WS top_p={{ errorTrigger.ws.topP }}</span><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
+            <span class="ov-value ov-codes" title="命中任一条件时自动检测对应账户"><span v-if="errorTrigger.passive" class="code-chip">被动检测</span><span v-if="errorTrigger.ws" class="code-chip mono">WS top_p={{ errorTrigger.ws.topP }}</span><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
             <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
             <span class="ov-foot last-hit" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined"><template v-if="errorTrigger.matchedAt"><span>最近命中</span><span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span><span class="hit-code">· {{ errorTrigger.matchedCode }}</span><span>· {{ when(errorTrigger.matchedAt) }}</span></template><template v-else>暂无命中记录</template></span>
@@ -642,6 +643,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <span class="queue-actions">
             <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
             <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
+            <ZButton v-if="passiveJobs" size="small" :disabled="busy" :loading="pending==='cancel:passive'" @click="cancel(undefined,'passive')"><template #icon><Square :size="12" /></template>停止被动触发队列</ZButton>
             <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
           </span>
         </div></Transition>
@@ -806,7 +808,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
             <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
             <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
-            <div v-if="report.trigger.message"><dt>{{ String(report.trigger.code).startsWith('WS top_p=') ? '监测信息' : '错误信息' }}</dt><dd>{{ report.trigger.message }}</dd></div>
+            <div v-if="report.trigger.message"><dt>{{ report.source==='passive' || String(report.trigger.code).startsWith('WS top_p=') ? '监测信息' : '错误信息' }}</dt><dd>{{ report.trigger.message }}</dd></div>
           </dl>
         </section>
 

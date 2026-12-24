@@ -1,5 +1,5 @@
 //! Observe the attempt stream in place. Only the matching successful terminal
-//! event commits an observation. Scheduling never waits for the job manager.
+//! event commits an observation. A hit requests an active test, never a verdict.
 use crate::host::{self, fault};
 use gateway_plugin_sdk::{
     PluginFault,
@@ -7,81 +7,197 @@ use gateway_plugin_sdk::{
         middleware::{MiddlewareHeader, MiddlewareTransport},
         model::WirePayload,
         observation::{RequestCompleted, RequestOutcome},
-        policy::{
-            AccountScheduleDecision as Decision, AccountScheduleRequest, AccountScheduleRole,
-        },
     },
     client::{HostClient, MiddlewareResponse, RequestCall},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Mode {
+enum Safety {
     #[default]
-    Vm2api,
-    TopP,
+    Off,
+    Auto,
+    Disabled,
+    Missing,
+    DisabledOrMissing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Rule {
+    model: String,
+    #[serde(default)]
+    safety: Safety,
+    http_top_p: Option<f64>,
+    ws_top_p: Option<f64>,
+}
+
+// Compare borrowed slices on the request path, even with a long rule list.
+fn model_id(model: &str) -> &str {
+    let model = model.trim().split(':').next().unwrap_or_default();
+    let model = match model.split_at_checked("openai/".len()) {
+        Some((prefix, id)) if prefix.eq_ignore_ascii_case("openai/") => id,
+        _ => model,
+    };
+    match model.split_at_checked(model.len().saturating_sub("-fast".len())) {
+        Some((id, suffix)) if suffix.eq_ignore_ascii_case("-fast") => id,
+        _ => model,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
-    pub mode: Mode,
-    pub degraded_threshold: u8,
-    pub restrict_on_degraded: bool,
+    pub plans: Vec<String>,
+    pub groups: Vec<String>,
+    pub rules: Vec<Rule>,
 }
+
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            mode: Mode::Vm2api,
-            degraded_threshold: 3,
-            restrict_on_degraded: true,
-        }
+        Self::upgrade(false)
     }
 }
 impl Settings {
-    pub fn upgrade(top_p: bool) -> Self {
+    pub fn filtered(&self) -> bool {
+        self.enabled && (!self.plans.is_empty() || !self.groups.is_empty())
+    }
+
+    pub fn upgrade(top_p_only: bool) -> Self {
+        let rules = [
+            crate::domain::ASTRA_MODEL,
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+        ]
+        .into_iter()
+        .filter(|m| !top_p_only || m.ends_with("-astra"))
+        .map(|model| {
+            let target = model.ends_with("-astra").then_some(0.98);
+            Rule {
+                model: model.into(),
+                safety: if top_p_only {
+                    Safety::Off
+                } else {
+                    Safety::Auto
+                },
+                http_top_p: target,
+                ws_top_p: target,
+            }
+        })
+        .collect();
         Self {
-            enabled: top_p,
-            mode: if top_p { Mode::TopP } else { Mode::Vm2api },
-            restrict_on_degraded: false,
-            ..Self::default()
+            enabled: false,
+            plans: vec![],
+            groups: vec![],
+            rules,
         }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rules.len() > 128 || (self.enabled && self.rules.is_empty()) {
+            return Err("启用被动检测时至少配置一个模型，最多 128 个".into());
+        }
+        let mut seen = BTreeSet::new();
+        for rule in &self.rules {
+            let id = model_id(&rule.model);
+            if id.is_empty()
+                || bounded(&rule.model).is_none()
+                || rule.model.contains(char::is_whitespace)
+            {
+                return Err("被动检测模型名须为 1–128 字节，不能含空白或控制字符".into());
+            }
+            if !seen.insert(id.to_ascii_lowercase()) {
+                return Err(format!("被动检测模型重复，{}", rule.model));
+            }
+            if rule.safety == Safety::Off && rule.http_top_p.is_none() && rule.ws_top_p.is_none() {
+                return Err(format!("请为 {} 设置至少一项检测内容", rule.model));
+            }
+            if [rule.http_top_p, rule.ws_top_p]
+                .into_iter()
+                .flatten()
+                .any(|p| !(0.0..=1.0).contains(&p))
+            {
+                return Err("被动检测 top_p 须在 0–1 之间".into());
+            }
+        }
+        Ok(())
+    }
+    fn rule(&self, model: &str) -> Option<&Rule> {
+        let id = model_id(model);
+        self.rules
+            .iter()
+            .find(|r| model_id(&r.model).eq_ignore_ascii_case(id))
+    }
+    fn evaluate(&self, model: &str, signals: &Signals) -> Option<(bool, &'static str)> {
+        self.rule(model)?.evaluate(signals)
     }
 }
 
-#[derive(PartialEq, Eq, Debug, Copy, Clone)]
-enum Family {
-    Astra,
-    Sol,
-}
-
-fn family(model: &str) -> Option<Family> {
-    let model = model.trim().to_ascii_lowercase();
-    let model = model
-        .strip_prefix("openai/")
-        .unwrap_or(&model)
-        .split(':')
-        .next()?;
-    let model = model.strip_suffix("-fast").unwrap_or(model);
-    let mut result = None;
-    for token in model.split(['-', '_', '.', '/']) {
-        match token {
-            "luna" | "image" | "dall" | "mini" | "nano" | "spark" | "audio" | "realtime"
-            | "transcribe" | "tts" | "whisper" | "embedding" => return None,
-            "astra" => result = Some(Family::Astra),
-            "sol" if result.is_none() => result = Some(Family::Sol),
-            _ => {}
+impl Rule {
+    fn evaluate(&self, s: &Signals) -> Option<(bool, &'static str)> {
+        let target = if s.websocket {
+            self.ws_top_p
+        } else {
+            self.http_top_p
+        };
+        let sample = s.top_p.filter(|_| !s.explicit);
+        let hit = sample
+            .zip(target)
+            .is_some_and(|(v, t)| (v - t).abs() < 0.001);
+        if !s.websocket && self.safety != Safety::Off {
+            let missing = s.trusted_http && s.safety.is_none();
+            if self.safety == Safety::Auto {
+                if let Some(enabled) = s.safety {
+                    return Some(if enabled {
+                        (false, "Safety 已开启")
+                    } else {
+                        (true, "Safety 已关闭")
+                    });
+                }
+                if missing {
+                    // Preserve the default 1.0 conflict exception, even on Sol.
+                    if !hit && sample.is_some_and(|v| (v - 1.0).abs() < 0.001) {
+                        return None;
+                    }
+                    return Some((
+                        true,
+                        if hit {
+                            "Safety 缺失且 top_p 命中"
+                        } else {
+                            "Safety 缺失"
+                        },
+                    ));
+                }
+            } else {
+                if matches!(self.safety, Safety::Disabled | Safety::DisabledOrMissing)
+                    && s.safety == Some(false)
+                {
+                    return Some((true, "Safety 已关闭"));
+                }
+                if matches!(self.safety, Safety::Missing | Safety::DisabledOrMissing) && missing {
+                    return Some((true, "Safety 缺失"));
+                }
+                if !hit && (s.safety.is_some() || missing) {
+                    return Some((false, "HTTP 条件未命中"));
+                }
+            }
         }
+        sample.zip(target).map(|_| {
+            if hit {
+                (true, "top_p 命中")
+            } else {
+                (false, "top_p 未命中")
+            }
+        })
     }
-    result
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -225,45 +341,6 @@ impl Signals {
             WirePayload::RawJson { body } | WirePayload::RawBody { body } => self.bytes(body),
         }
     }
-    fn evaluate(&self, model: &str, mode: Mode) -> Option<(bool, &'static str)> {
-        let class = family(model)?;
-        let matches =
-            |target: f64| !self.explicit && self.top_p.is_some_and(|v| (v - target).abs() < 0.001);
-        let degraded = matches(0.98);
-        let normal = matches(1.0);
-        if mode == Mode::Vm2api && !self.websocket {
-            if let Some(enabled) = self.safety {
-                return Some(if enabled {
-                    (false, "safety_buffering_enabled")
-                } else {
-                    (true, "safety_buffering_false")
-                });
-            }
-            if self.trusted_http {
-                if normal {
-                    return None;
-                }
-                return Some((
-                    true,
-                    if class == Family::Astra && degraded {
-                        "safety_buffering_absent_and_top_p_098"
-                    } else {
-                        "safety_buffering_absent"
-                    },
-                ));
-            }
-        }
-        if class == Family::Sol {
-            return None;
-        }
-        if degraded {
-            Some((true, "top_p_098"))
-        } else if normal {
-            Some((false, "top_p_1_0"))
-        } else {
-            None
-        }
-    }
 }
 
 // Deserialize only parameter presence. Never keep prompt, tools, or output text.
@@ -309,10 +386,9 @@ struct Slot {
     model: String,
     signals: Signals,
     reason: String,
-    last_degraded: bool,
-    degraded: bool,
-    consecutive: u32,
-    restricted: bool,
+    // Old observations have no rule match and must never trigger a job.
+    #[serde(default)]
+    matched: Option<bool>,
 }
 #[derive(Default)]
 struct Bucket {
@@ -324,20 +400,28 @@ struct Bucket {
 #[derive(Default)]
 struct State {
     settings: Option<Settings>,
+    // Only keep matching IDs. A missing snapshot must never broaden a filter.
+    eligible: Option<BTreeSet<String>>,
     epoch: u64,
     pending: BTreeMap<String, Attempt>,
+    hits: BTreeMap<String, host::RequestLog>,
     buckets: Vec<Bucket>,
     dropped: u64,
 }
 impl State {
-    fn find(&self, id: &str) -> Option<&Slot> {
-        self.buckets.iter().find_map(|b| b.slots.get(id))
+    fn in_scope(&self, id: &str) -> bool {
+        !self.settings.as_ref().is_some_and(Settings::filtered)
+            || self.eligible.as_ref().is_some_and(|ids| ids.contains(id))
     }
     fn record(&mut self, id: &str, request: &str, at: u64, model: String, signals: Signals) {
-        let Some(settings) = self.settings.as_ref().filter(|p| p.enabled) else {
+        let Some(settings) = self
+            .settings
+            .as_ref()
+            .filter(|p| p.enabled && self.in_scope(id))
+        else {
             return;
         };
-        let Some((hit, reason)) = signals.evaluate(&model, settings.mode) else {
+        let Some((hit, reason)) = settings.evaluate(&model, &signals) else {
             return;
         };
         let index = self
@@ -362,23 +446,45 @@ impl State {
         if prev.is_some_and(|p| p.request_id == request || p.at > at) {
             return;
         }
-        let consecutive = if hit {
-            prev.map_or(1, |p| p.consecutive.saturating_add(1))
-        } else {
-            0
-        };
+        if hit {
+            let transport = if signals.websocket {
+                "WebSocket"
+            } else {
+                "HTTP"
+            };
+            let top_p = if signals.explicit {
+                "显式指定，已忽略".into()
+            } else {
+                signals.top_p.map_or("缺失".into(), |v| v.to_string())
+            };
+            let safety = signals.safety.map_or("无".into(), |v| v.to_string());
+            let message = format!(
+                "上游模型 {model} · {transport} · {reason} · top_p = {top_p} · Safety Buffering = {safety}"
+            );
+            self.hits.insert(
+                id.into(),
+                host::RequestLog {
+                    key: format!("passive:{}", &crate::banks::hash(request.as_bytes())[..32]),
+                    origin: host::TriggerOrigin::Passive(at),
+                    request_id: Some(request.into()),
+                    account_id: Some(id.into()),
+                    account_name: None,
+                    account_email: None,
+                    codes: vec![crate::domain::TriggerCode::Upstream(format!(
+                        "{transport} · {reason}"
+                    ))],
+                    plugin_instance: None,
+                    message: Some(message),
+                },
+            );
+        }
         let slot = Slot {
             request_id: request.into(),
             at,
             model,
             signals,
             reason: reason.into(),
-            last_degraded: hit,
-            degraded: hit || prev.is_some_and(|p| p.degraded),
-            consecutive,
-            restricted: prev.is_some_and(|p| p.restricted)
-                || (settings.restrict_on_degraded
-                    && consecutive >= u32::from(settings.degraded_threshold)),
+            matched: Some(hit),
         };
         b.slots.insert(id.into(), slot);
         b.revision += 1;
@@ -428,30 +534,61 @@ impl Monitor {
             let mut cfg: crate::domain::Config =
                 serde_json::from_value(v.take()).map_err(|_| fault("被动检测配置格式错误"))?;
             cfg.migrate_passive(had_settings);
-            cfg.passive.unwrap_or_else(|| Settings::upgrade(false))
+            cfg.passive_settings()
         } else {
             Settings::default()
         };
         self.state.lock().unwrap().settings.get_or_insert(settings);
         Ok(())
     }
-    pub fn configure(&self, settings: Option<Settings>) {
+    pub fn configure(&self, settings: Settings) {
         let mut s = self.state.lock().unwrap();
-        let settings = settings.unwrap_or_else(|| Settings::upgrade(false));
         if s.settings.as_ref() == Some(&settings) {
             return;
         }
-        if s.settings.as_ref().is_some_and(|p| p.mode != settings.mode) {
-            for b in &mut s.buckets {
-                for v in b.slots.values_mut() {
-                    v.consecutive = 0;
-                }
-                b.revision += 1;
-            }
+        s.hits.clear();
+        if s.settings.as_ref().is_none_or(|old| {
+            old.enabled != settings.enabled
+                || old.plans != settings.plans
+                || old.groups != settings.groups
+        }) {
+            s.eligible = None;
         }
         s.settings = Some(settings);
         s.epoch += 1;
         s.pending.clear();
+    }
+    // Called by the serialized management/maintenance handlers only. Neither
+    // scheduling nor attempt inspection should fetch the account directory.
+    pub async fn refresh_scope(&self, host: &HostClient) {
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .is_some_and(Settings::filtered)
+        {
+            return;
+        }
+        let rows = host::accounts(host).await.ok();
+        self.update_scope(rows.as_deref());
+    }
+    pub fn update_scope(&self, rows: Option<&[crate::domain::Account]>) {
+        let s = self.state.lock().unwrap();
+        let Some(p) = s.settings.as_ref().filter(|p| p.filtered()).cloned() else {
+            return;
+        };
+        drop(s);
+        let eligible = rows.map(|accounts| {
+            accounts
+                .iter()
+                .filter(|a| a.enabled && a.supported && a.matches_scope(&p.plans, &p.groups))
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        let mut s = self.state.lock().unwrap();
+        s.eligible = eligible;
     }
     pub async fn flush(&self, host: &HostClient) -> Result<(), PluginFault> {
         let n = self.state.lock().unwrap().buckets.len();
@@ -495,13 +632,29 @@ impl Monitor {
             .map(|(id, v)| {
                 let mut data = json!(v);
                 data["accountId"] = json!(id);
+                data["inScope"] = json!(s.in_scope(id));
                 data
             })
             .collect::<Vec<_>>();
-        json!({"accounts":accounts,"dropped":s.dropped})
+        let scope_pending =
+            s.settings.as_ref().is_some_and(Settings::filtered) && s.eligible.is_none();
+        json!({"accounts":accounts,"dropped":s.dropped,"scopePending":scope_pending})
     }
-    // Keep the scheduler's restriction in place until the host acknowledges
-    // the reset. A newer observation received during the write wins.
+    pub fn candidates(&self) -> Vec<host::RequestLog> {
+        self.state.lock().unwrap().hits.values().cloned().collect()
+    }
+    // New hits can arrive while the maintenance handler is awaiting CPR.
+    pub fn acknowledge(&self, batch: &[host::RequestLog]) {
+        let mut s = self.state.lock().unwrap();
+        for record in batch {
+            if let Some(id) = &record.account_id
+                && s.hits.get(id).is_some_and(|v| v.key == record.key)
+            {
+                s.hits.remove(id);
+            }
+        }
+    }
+    // A newer observation received during the write wins.
     pub async fn reset(
         &self,
         host: &HostClient,
@@ -527,63 +680,10 @@ impl Monitor {
         b.saved = revision;
         if b.slots.get(id).is_some_and(|v| v.request_id == request) {
             b.slots.remove(id);
+            s.hits.remove(id);
             Ok(())
         } else {
             Err(fault("写入期间收到更新的观测，请刷新后核对"))
-        }
-    }
-    pub fn schedule(&self, req: &AccountScheduleRequest, uri: &str) -> Decision {
-        let path = uri
-            .split('?')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if req.provider != "openai"
-            || path.contains("/admin/")
-            || path.contains("/images/")
-            || req.model.as_deref().is_some_and(|m| {
-                m.to_ascii_lowercase()
-                    .split(['-', '_', '.', '/', ':'])
-                    .any(|v| {
-                        matches!(
-                            v,
-                            "image"
-                                | "dall"
-                                | "whisper"
-                                | "tts"
-                                | "audio"
-                                | "transcribe"
-                                | "embedding"
-                                | "realtime"
-                        )
-                    })
-            })
-        {
-            return Decision::Delegate;
-        }
-        let s = self.state.lock().unwrap();
-        if !s
-            .settings
-            .as_ref()
-            .is_some_and(|v| v.enabled && v.restrict_on_degraded)
-        {
-            return Decision::Delegate;
-        }
-        let exclude_account_ids: Vec<_> = req
-            .candidates
-            .iter()
-            .filter(|c| {
-                c.role != AccountScheduleRole::Pinned
-                    && s.find(&c.account_id).is_some_and(|v| v.restricted)
-            })
-            .map(|c| c.account_id.clone())
-            .collect();
-        if exclude_account_ids.is_empty() {
-            Decision::Delegate
-        } else {
-            Decision::DelegateFiltered {
-                exclude_account_ids,
-            }
         }
     }
     pub async fn inspect(
@@ -618,15 +718,20 @@ impl Monitor {
         if skip || self.warm(&call.host).await.is_err() {
             return call.next.run(call.request).await;
         }
-        let epoch = {
-            let s = self.state.lock().unwrap();
-            s.settings.as_ref().filter(|p| p.enabled).map(|_| s.epoch)
-        };
-        let (Some(epoch), Some(index), Some(account)) = (
-            epoch,
+        let (Some(index), Some(account)) = (
             head.attempt_index,
             head.account_id.as_deref().and_then(bounded),
         ) else {
+            return call.next.run(call.request).await;
+        };
+        let epoch = {
+            let s = self.state.lock().unwrap();
+            s.settings
+                .as_ref()
+                .filter(|p| p.enabled && s.in_scope(&account))
+                .map(|_| s.epoch)
+        };
+        let Some(epoch) = epoch else {
             return call.next.run(call.request).await;
         };
         let request = head.request_id.clone();
@@ -640,7 +745,13 @@ impl Monitor {
         else {
             return Ok(response);
         };
-        if family(&model).is_none()
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .as_ref()
+            .is_some_and(|p| p.rule(&model).is_some())
             || !(200..300).contains(&response.status)
             || request.is_empty()
             || request.len() > 256
@@ -747,33 +858,40 @@ mod tests {
         }
     }
     #[test]
-    fn model_tokens_and_exclusions() {
-        assert_eq!(
-            family("  OPENAI/GPT-6.2_astra-fast:alias "),
-            Some(Family::Astra)
-        );
-        assert_eq!(family(SOL), Some(Family::Sol));
-        for token in [
-            "luna",
-            "image",
-            "dall",
-            "mini",
-            "nano",
-            "spark",
-            "audio",
-            "realtime",
-            "transcribe",
-            "tts",
-            "whisper",
-            "embedding",
-        ] {
-            assert_eq!(family(&format!("openai/gpt-6.3-astra-{token}")), None);
-        }
-        assert_eq!(family("gpt-5.4"), None);
-        assert_eq!(family("gpt-solstice"), None);
+    fn model_rules_and_overrides() {
+        let mut p = Settings::default();
+        assert!(p.rule(" OPENAI/GPT-6.2-ASTRA-fast:alias ").is_some());
+        assert!(p.rule("gpt-6.3-astra-mini").is_none());
+        let mut s = Signals {
+            top_p: Some(0.9501),
+            safety: Some(true),
+            ..Default::default()
+        };
+        p.rules.push(Rule {
+            model: "custom".into(),
+            safety: Safety::Disabled,
+            http_top_p: Some(0.95),
+            ws_top_p: Some(0.8),
+        });
+        assert!(p.evaluate("custom", &s).unwrap().0);
+        s.websocket = true;
+        assert!(!p.evaluate("custom", &s).unwrap().0);
+        s.top_p = Some(0.8);
+        assert!(p.evaluate("custom", &s).unwrap().0);
+        s.explicit = true;
+        assert!(p.evaluate("custom", &s).is_none());
+        s.websocket = false;
+        s.safety = Some(false);
+        assert!(p.evaluate("custom", &s).unwrap().0);
+        p.rules.last_mut().unwrap().safety = Safety::Missing;
+        assert!(!p.evaluate("custom", &s).unwrap().0);
+        s.safety = None;
+        assert!(p.evaluate("custom", &s).is_none());
+        s.trusted_http = true;
+        assert!(p.evaluate("custom", &s).unwrap().0);
     }
     #[test]
-    fn vm2api_matrix() {
+    fn combined_matrix() {
         for model in [ASTRA, SOL] {
             for safety in [Some(true), Some(false), None] {
                 for trusted_http in [true, false] {
@@ -795,10 +913,13 @@ mod tests {
                                     (false, None, true, _, Some(1.0)) => None,
                                     (false, None, true, _, _) => Some(true),
                                     (_, _, _, ASTRA, Some(0.98)) => Some(true),
-                                    (_, _, _, ASTRA, Some(1.0)) => Some(false),
+                                    (_, _, _, ASTRA, Some(_)) => Some(false),
                                     _ => None,
                                 };
-                                assert_eq!(s.evaluate(model, Mode::Vm2api).map(|v| v.0), expected);
+                                assert_eq!(
+                                    Settings::default().evaluate(model, &s).map(|v| v.0),
+                                    expected
+                                );
                             }
                         }
                     }
@@ -814,21 +935,24 @@ mod tests {
         assert_eq!(s.top_p, None);
         s.bytes(b"event: response.in_progress\r\ndata: {\"response\":{\"top_p\":0.9808,\"model\":\"gpt-6-luna\"}}\r\n\r\n");
         s.bytes(br#"{"type":"response.completed","response":{"top_p":1.0}}"#);
-        assert_eq!(s.evaluate(ASTRA, Mode::Vm2api), Some((true, "top_p_098")));
+        assert_eq!(
+            Settings::default().evaluate(ASTRA, &s),
+            Some((true, "top_p 命中"))
+        );
         assert_eq!(s.response_model.as_deref(), Some("gpt-6-luna"));
         s.explicit = explicit(br#"{"top_p":null}"#);
-        assert_eq!(s.evaluate(ASTRA, Mode::Vm2api), None);
+        assert_eq!(Settings::default().evaluate(ASTRA, &s), None);
         assert!(explicit(br#"{"response":{"top_p":1}}"#));
         assert!(!explicit(br#"{"input":[{"top_p":0.98}]}"#));
         let mut other = Signals::default();
         other.bytes(br#"{"top_p":0.9995}"#);
         assert_eq!(
-            other.evaluate(ASTRA, Mode::TopP),
-            Some((false, "top_p_1_0"))
+            Settings::upgrade(true).evaluate(ASTRA, &other),
+            Some((false, "top_p 未命中"))
         );
-        assert_eq!(other.evaluate(SOL, Mode::TopP), None);
-        other.top_p = Some(0.978);
-        assert_eq!(other.evaluate(ASTRA, Mode::TopP), None);
+        assert_eq!(Settings::upgrade(true).evaluate(SOL, &other), None);
+        other.top_p = None;
+        assert_eq!(Settings::upgrade(true).evaluate(ASTRA, &other), None);
     }
     #[test]
     fn transport_headers_and_reused_websocket() {
@@ -852,7 +976,7 @@ mod tests {
                 ],
             );
             assert!(s.websocket && !s.trusted_http && s.safety.is_none());
-            assert_eq!(s.evaluate(SOL, Mode::Vm2api), None);
+            assert_eq!(Settings::default().evaluate(SOL, &s), None);
         }
         let mut s = Signals::default();
         s.headers(
@@ -865,8 +989,8 @@ mod tests {
         );
         assert!(s.trusted_http && !s.websocket);
         assert_eq!(
-            s.evaluate(SOL, Mode::Vm2api),
-            Some((true, "safety_buffering_absent"))
+            Settings::default().evaluate(SOL, &s),
+            Some((true, "Safety 缺失"))
         );
         for k in [
             "x-codex-primary-limit",

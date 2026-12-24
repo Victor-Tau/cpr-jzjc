@@ -205,10 +205,10 @@
 .src-pill{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:5px;font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;background:var(--fill-1);color:var(--label-2)}
 /* Where a check came from: one quiet line, the full text is in the tooltip. */
 .detection-source{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-footnote);line-height:1.5;color:var(--label-3)}
-.detection-source.src-error_code{color:var(--orange-text)}
+.detection-source.src-passive,.detection-source.src-error_code{color:var(--orange-text)}
 .plan-next-name{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .src-pill.src-schedule{height:auto;min-height:20px;max-width:100%;white-space:normal;line-height:1.3;overflow-wrap:anywhere;background:var(--accent-tint);color:var(--accent-text)}
-.src-pill.src-error_code{height:auto;min-height:20px;max-width:100%;line-height:1.3;white-space:normal;overflow-wrap:anywhere;background:var(--orange-tint);color:var(--orange-text)}
+.src-pill.src-passive,.src-pill.src-error_code{height:auto;min-height:20px;max-width:100%;line-height:1.3;white-space:normal;overflow-wrap:anywhere;background:var(--orange-tint);color:var(--orange-text)}
 .trigger-code{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .row-actions{display:flex;align-items:center;gap:4px}
 .pill.sm{height:18px;padding:0 6px;font-size:11px}

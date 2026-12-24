@@ -220,12 +220,27 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     Err(fault("账户数量超过100000"))
 }
 
-/// One failed upstream attempt or request read from the CPR error log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TriggerOrigin {
+    Log,
+    WebSocket(u64),
+    Passive(u64),
+}
+impl TriggerOrigin {
+    pub fn observed_at(self, fallback: u64) -> u64 {
+        match self {
+            Self::Log => fallback,
+            Self::WebSocket(at) | Self::Passive(at) => at,
+        }
+    }
+}
+
+/// One log entry or a live observation awaiting the same queue checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestLog {
     /// Stable identity of the log entry, used for persistent deduplication.
     pub key: String,
-    pub ws_observed_at: Option<u64>,
+    pub origin: TriggerOrigin,
     pub request_id: Option<String>,
     pub account_id: Option<String>,
     pub account_name: Option<String>,
@@ -374,7 +389,7 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
     matches.extend(codes.into_iter().map(TriggerCode::Http));
     Some(RequestLog {
         key: format!("{source}:{id}"),
-        ws_observed_at: None,
+        origin: TriggerOrigin::Log,
         request_id: first(item, &["requestId", "request_id"])
             .and_then(value_string)
             .or_else(|| (source != "ops_event").then(|| id.clone())),

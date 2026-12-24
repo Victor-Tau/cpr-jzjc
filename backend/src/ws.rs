@@ -174,7 +174,7 @@ impl Monitor {
             }
             let record = RequestLog {
                 key: format!("ws:{}", &banks::hash(sample.request.as_bytes())[..32]),
-                ws_observed_at: Some(sample.at),
+                origin: crate::host::TriggerOrigin::WebSocket(sample.at),
                 request_id: Some(sample.request),
                 account_id: Some(account.clone()),
                 account_name: None,

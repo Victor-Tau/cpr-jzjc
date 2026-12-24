@@ -13,7 +13,7 @@ import { createRequestId } from '../request-id'
 import { copyDetection, emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
 import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from '../types'
-import type { PassiveStatus, PassiveAccount, Account, Bank, Banks, Config, DetectionConfig, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
+import type { PassiveRule, PassiveStatus, PassiveAccount, Account, Bank, Banks, Config, DetectionConfig, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
 const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
@@ -48,7 +48,10 @@ async function showSection(key: string) {
 const defaultWs = () => ({ enabled: false, model: 'gpt-6.3-astra', topP: 0.98, consecutive: 2 })
 function normalizeFilters(config: Config) {
   config.triggerWs ??= defaultWs()
-  config.passive ??= {enabled:true, mode:'vm2api', degradedThreshold:3, restrictOnDegraded:true}
+  config.passive ??= {enabled:false, plans:[], groups:[], rules:['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-sol'].map(model => {
+    const target = model.endsWith('-astra') ? 0.98 : null
+    return {model,safety:'auto',httpTopP:target,wsTopP:target}
+  })}
   config.detectionMethod ??= 'fingerprint'
   config.triggerPlans ??= []
   config.triggerGroups ??= []
@@ -80,11 +83,45 @@ const observations = ref<PassiveStatus>({accounts:[], dropped:0})
 const refreshing = ref(false)
 const resetting = ref('')
 const observedFilter = ref('')
-const observedLimit = ref(20)
+const observedLimit = ref(30)
 const accountNames = computed(() => new Map(props.accounts.map(a => [a.id, a.email || a.name])))
 const observed = computed(() => observations.value.accounts.filter(a =>
   [a.accountId, a.model, a.requestId, accountNames.value.get(a.accountId)].join(' ').toLowerCase().includes(observedFilter.value.trim().toLowerCase())
-).sort((a,b)=>Number(b.restricted)-Number(a.restricted)||Number(b.degraded)-Number(a.degraded)||b.at-a.at))
+).sort((a,b)=>Number(b.inScope)-Number(a.inScope)||b.at-a.at))
+const safetyOptions = [
+  {value:'auto',label:'自动（Safety 优先）'}, {value:'disabled',label:'为 false'},
+  {value:'missing',label:'缺失'}, {value:'disabled_or_missing',label:'为 false 或缺失'}, {value:'off',label:'忽略'},
+]
+const sampleFields = [{key:'httpTopP',label:'HTTP top_p'},{key:'wsTopP',label:'WS top_p'}] as const
+function setSample(rule:PassiveRule, key:'httpTopP'|'wsTopP', event:Event) {
+  const input = event.target as HTMLInputElement
+  rule[key] = input.value === '' ? null : input.valueAsNumber
+}
+async function addRule() {
+  passive.value.rules.push({model:'',safety:'off',httpTopP:0.98,wsTopP:0.98})
+  await nextTick()
+  panel.value?.querySelector<HTMLInputElement>('.passive-rule:last-child input')?.focus()
+}
+const passiveError = computed(() => {
+  const p = passive.value
+  if (p.enabled && !p.rules.length) return '请添加至少一个检测模型。'
+  const seen = new Set<string>()
+  for (const rule of p.rules) {
+    const id = rule.model.toLowerCase().replace(/^openai\//,'').replace(/:.*/,'').replace(/-fast$/,'')
+    if (!id || /\s/.test(rule.model) || new TextEncoder().encode(rule.model).length>128) return '请填写有效的上游模型名。'
+    if (seen.has(id)) return '模型重复，请合并 '+rule.model+' 的规则。'
+    seen.add(id)
+    if (rule.safety==='off' && rule.httpTopP==null && rule.wsTopP==null) return '请为 '+rule.model+' 设置至少一项检测内容。'
+    if ([rule.httpTopP,rule.wsTopP].some(n=>n!=null && !(n>=0 && n<=1))) return 'top_p 须在 0–1 之间。'
+  }
+  if (p.enabled && !cfg.value.keyId) return '请先在「检测请求」中选择计量 Key。'
+  return ''
+})
+function showMoreObservations(event:Event) {
+  const list = event.currentTarget as HTMLElement
+  if (observedLimit.value < observed.value.length && list.scrollHeight-list.scrollTop-list.clientHeight < 120) observedLimit.value+=30
+}
+watch(observedFilter,()=>{observedLimit.value=30; resetting.value=''})
 const passiveReasons: Record<string,string> = {
   safety_buffering_enabled:'安全缓冲已开启', safety_buffering_false:'安全缓冲已关闭',
   safety_buffering_absent:'有上游 HTTP 头，缺少安全缓冲信号',
@@ -217,7 +254,7 @@ function snapshot(config: Config, aliasMap: Record<string, string>) {
   c.aliases = aliasMap
   c.triggerErrorCodes = uniqueCodes(c.triggerErrorCodes)
   // Order of these lists carries no meaning; ignore it for change detection.
-  for (const list of [c.degradedModels, c.triggerPlans, c.triggerGroups, c.schedule.filter.plans, c.schedule.filter.groups]) list.sort()
+  for (const list of [c.degradedModels, c.triggerPlans, c.triggerGroups, c.passive!.plans, c.passive!.groups, c.schedule.filter.plans, c.schedule.filter.groups]) list.sort()
   for (const d of [c, ...c.schedules!.map(p => p.detection)]) d.normalGroupIds!.sort()
   return stable(c)
 }
@@ -323,7 +360,7 @@ const triggerState = computed(() => {
   const t = props.errorTrigger
   if (!t) return null
   const labels = [...t.codes, ...(t.ws ? [`WS top_p=${t.ws.topP}`] : [])]
-  return t.enabled ? { tone: 'tone-success', text: `监听中 · ${labels.join(', ')}` } : { tone: 'tone-neutral', text: '未开启' }
+  return t.enabled && labels.length ? { tone: 'tone-success', text: `监听中 · ${labels.join(', ')}` } : { tone: 'tone-neutral', text: '未开启' }
 })
 
 const bankMeta = computed(() => [
@@ -399,10 +436,9 @@ function save() {
       emit('error','请修正计划的模型别名，每行一条 请求名称=指纹库模型ID');return
     }
   }
-  const threshold = passive.value.degradedThreshold
-  if (!Number.isInteger(threshold) || threshold < 1 || threshold > 20) {
+  if (passiveError.value) {
     showSection('passive')
-    emit('error','被动检测限制阈值须为 1–20 的整数。')
+    emit('error',passiveError.value)
     return
   }
   const { model, topP, consecutive } = ws.value
@@ -428,7 +464,7 @@ function save() {
     <header ref="savebar" class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
-        <p>手动与日志触发使用全局参数。定时计划独立配置，保存后用于新任务。</p>
+        <p>手动、被动触发与日志触发使用全局参数。定时计划独立配置，保存后用于新任务。</p>
       </div>
       <div class="savebar-actions">
         <span class="save-state" aria-live="polite"><Transition name="ui-fade" mode="out-in"><span v-if="dirty" key="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else key="saved" class="saved"><Check :size="14" aria-hidden="true" />已保存</span></Transition></span>
@@ -446,7 +482,7 @@ function save() {
     </nav>
     <div :id="id('panel')" class="section-list">
     <div v-if="cfg.triggerPaused" class="notice tone-warning block">
-      <TriangleAlert :size="15" /><span>主动 top_p 已移至被动检测。原有日志触发和 WS 复测已暂停，规则仍保留。请核对主动方法、账户处理与计划。</span>
+      <TriangleAlert :size="15" /><span>主动 top_p 已移至被动检测。日志触发和被动复测已暂停，规则仍保留。请核对主动方法、账户处理与计划。</span>
       <ZButton size="small" @click="cfg.triggerPaused=false">保存后恢复触发</ZButton>
     </div>
     <section v-if="currentSection==='schedule' && !editing" ref="panel" class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
@@ -707,80 +743,104 @@ function save() {
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><Activity :size="17" /></span><div>
           <h3 :id="id('passive')">被动检测</h3>
-          <p>观察 OpenAI 业务请求，不发送测试题。独立于定时计划，按账户统计成功请求。</p>
+          <p>观察成功的业务请求。命中后排队主动检测，降智结论和账户处理以主动检测结果为准。</p>
         </div></div>
         <ZSwitch v-model="passive.enabled" label="启用被动检测" />
       </div>
-      <div v-if="passive.enabled" class="grid">
-        <div class="field">
-          <span class="field-label">判定方式</span>
-          <ZSelect v-model="passive.mode" aria-label="被动判定方式" :options="[{value:'vm2api',label:'vm2api 综合判定'},{value:'top_p',label:'仅识别 top_p'}]" />
-          <span v-if="passive.mode==='vm2api'" class="help">HTTP 优先使用 Safety Buffering。Astra 可用 top_p 补充判断，Sol 不单看 top_p，跳过 Sol WebSocket。</span>
-          <span v-else class="help">仅观察 Astra。top_p 接近 0.98 时命中，接近 1.0 时正常，误差须小于 0.001。</span>
-        </div>
-        <div class="field">
-          <label class="field-label" :for="id('threshold')">连续降智阈值</label>
-          <input :id="id('threshold')" v-model.number="passive.degradedThreshold" class="control" type="number" min="1" max="20" required step="1">
-          <span class="help">默认 3 次，范围 1–20。首次命中即标记降智。正常只清零次数，不确定不计数。</span>
-        </div>
-        <div class="field span-all">
-          <ZSwitch v-model="passive.restrictOnDegraded" label="达到阈值后限制普通文本调度" />
-          <span class="help">保留生图与指定账户复测。关闭开关暂停过滤，保留已有标记。恢复需人工核查后重置。</span>
+      <div class="grid">
+        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="passive.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="被动检测订阅筛选" /></div>
+        <div class="field"><span class="field-label">分组</span><ZSelect v-model="passive.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="被动检测分组筛选" /></div>
+        <p class="help span-all">每项可多选，留空不限。两项都设置时须同时符合。此范围独立于日志触发。</p>
+      </div>
+      <div class="plan-line">
+        <strong>检测内容</strong>
+        <ZButton size="small" :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels">读取模型</ZButton>
+        <ZButton size="small" :disabled="passive.rules.length >= 128" @click="addRule">添加模型</ZButton>
+      </div>
+      <datalist :id="id('passive-models')"><option v-for="m in models" :key="m" :value="m" /></datalist>
+      <div class="passive-rules">
+        <div v-for="(rule,i) in passive.rules" :key="i" class="passive-rule">
+          <label class="field">
+            <span class="field-label">上游模型</span>
+            <input v-model.trim="rule.model" class="control" :list="id('passive-models')" :aria-label="'上游模型 '+(i+1)" placeholder="输入或选择模型" maxlength="128" required>
+          </label>
+          <div class="field">
+            <span class="field-label">HTTP Safety Buffering</span>
+            <ZSelect v-model="rule.safety" :options="safetyOptions" :aria-label="'HTTP Safety Buffering '+(i+1)" />
+          </div>
+          <label v-for="field in sampleFields" :key="field.key" class="field">
+            <span class="field-label">{{ field.label }}</span>
+            <input class="control" type="number" :aria-label="field.label+' '+(i+1)" :value="rule[field.key]" min="0" max="1" step="any" placeholder="忽略" @input="setSample(rule,field.key,$event)">
+          </label>
+          <ZButton size="small" variant="text" :aria-label="'删除模型规则 '+(i+1)" @click="passive.rules.splice(i,1)">删除</ZButton>
         </div>
       </div>
-      <div class="notice tone-info block"><Info :size="15"/><span>在 CPR 中绑定「attempt」中间件和「请求完成」事件。限制调度还需绑定调度器。显式指定的 top_p 不参与判定。模型指纹可能随上游变化。</span></div>
+      <p v-if="passiveError" role="alert" class="help text-danger">{{ passiveError }}</p>
+      <div class="rule-notes help">
+        <p>只匹配上方模型。top_p 留空表示不单独触发，取值 0–1，误差小于 0.001。请求显式指定的 top_p 不参与匹配。</p>
+        <p>自动模式优先看 Safety，关闭时触发，开启时跳过。有可信 HTTP 头但缺少 Safety 时触发，若 top_p 接近 1 且未命中设定值则跳过。无可信头时仅看 HTTP top_p。</p>
+        <p>其他模式下，所选 Safety 条件或 HTTP top_p 任一命中即可触发。缺失仅在有可信 HTTP 头时生效。WebSocket 只看 WS top_p。</p>
+      </div>
+      <div class="notice tone-info block"><Info :size="15"/><span>请在 CPR 绑定「attempt」中间件和「请求完成」事件。主动检测使用全局计量 Key 和检测方法，与日志触发共用 {{ cfg.triggerCooldownMinutes }} 分钟冷却，检测前不移组。</span></div>
       <div class="plan-line">
         <strong>账户观测 · {{ observations.accounts.length }}</strong>
         <ZButton size="small" :loading="refreshing" @click="refreshPassive()"><template #icon><RefreshCw :size="14" /></template>刷新观测</ZButton>
       </div>
-      <span v-if="observations.dropped" class="help text-danger">缓存已满，已跳过 {{ observations.dropped }} 条观测。</span>
+      <p v-if="errorTrigger?.passive && errorTrigger.error" class="help text-danger">{{ errorTrigger.error }}</p>
+      <p v-if="observations.scopePending" class="help text-danger">暂时无法读取账户范围，已暂停本次观测，后台维护时重试。</p>
+      <p v-if="observations.dropped" class="help text-danger">缓存已满，已跳过 {{ observations.dropped }} 条观测。</p>
       <ZInput v-if="observations.accounts.length" v-model="observedFilter" aria-label="筛选被动观测" placeholder="搜索账户、模型或请求 ID" />
       <p v-if="!observed.length" class="help">暂无匹配的有效观测。</p>
-      <article v-for="a in observed.slice(0,observedLimit)" :key="a.accountId" class="plan-card">
-        <div class="plan-line">
-          <strong>{{ accountNames.get(a.accountId) || a.accountId }}</strong>
-          <span class="pill" :class="a.degraded?'tone-danger':'tone-success'">{{ a.degraded?'降智':'正常' }} · 连续 {{ a.consecutive }} 次降智</span>
-          <span v-if="a.restricted" class="pill tone-warning">{{ config.passive?.enabled && config.passive.restrictOnDegraded ? '限制文本调度' : '限制已暂停' }}</span>
-        </div>
-        <div class="plan-line help">{{ date(a.at) }} · {{ a.model }} · {{ a.signals.websocket ? 'WebSocket' : 'HTTP' }} · 最近{{ a.lastDegraded?'降智':'正常' }} · {{ passiveReasons[a.reason] || a.reason }}</div>
-        <div class="plan-line help">top_p = {{ a.signals.topP ?? '缺失' }}{{ a.signals.explicit?'（显式指定，已忽略）':'' }} · Safety Buffering = {{ a.signals.websocket?'忽略':a.signals.safety ?? '缺失' }}</div>
-        <div class="plan-line"><span class="mono help">{{ a.requestId }}</span>
-          <template v-if="resetting===a.requestId">
-            <ZButton size="small" :disabled="refreshing" @click="refreshPassive(a)">确认清除状态和限制</ZButton>
-            <ZButton size="small" @click="resetting=''">取消</ZButton>
-          </template>
-          <ZButton v-else size="small" @click="resetting=a.requestId">重置观测</ZButton>
-        </div>
-      </article>
-      <ZButton v-if="observed.length>observedLimit" @click="observedLimit+=20">显示更多</ZButton>
-      <div class="subhead">WebSocket 命中后主动复测</div>
-      <div class="field pending-group">
-        <ZSwitch v-model="ws.enabled" label="监测上游 WebSocket 的 top_p" />
-        <span class="help">此独立开关会在命中后发起计量检测，沿用「日志触发」的账户范围、冷却与移组规则。仅监测 OpenAI OAuth 账户。请在 CPR 实例的「事件观察」中启用「上游 WebSocket 事件」。上游 HTTP/SSE 请求不计入。命中后在下次后台维护时排队。</span>
-        <div v-if="ws.enabled" class="grid ws-settings">
-          <div class="field">
-            <label class="field-label" :for="id('ws-model')">WS 监测模型</label>
-            <input :id="id('ws-model')" v-model.trim="ws.model" class="control" required maxlength="128">
-            <span class="help">精确匹配客户端请求的模型名，默认 gpt-6.3-astra。</span>
+      <div v-else :key="observedFilter" class="observations" role="region" aria-label="账户观测列表" tabindex="0" @scroll="showMoreObservations">
+        <details v-for="a in observed.slice(0,observedLimit)" :key="a.accountId" class="observation">
+          <summary>
+            <ChevronDown :size="14" />
+            <strong>{{ accountNames.get(a.accountId) || a.accountId }}</strong>
+            <span class="pill sm" :class="a.matched && a.inScope ? 'tone-warning':'tone-neutral'">{{ !a.inScope ? '范围外' : a.matched == null ? '旧观测' : a.matched ? '命中' : '未命中' }}</span>
+            <span class="help observation-meta">{{ a.model }} · {{ a.signals.websocket ? 'WS' : 'HTTP' }} · {{ date(a.at) }}</span>
+          </summary>
+          <div class="observation-body">
+            <span>{{ passiveReasons[a.reason] || a.reason }} · top_p = {{ a.signals.topP ?? '缺失' }}{{ a.signals.explicit?'（显式指定，已忽略）':'' }} · Safety Buffering = {{ a.signals.websocket?'忽略':a.signals.safety ?? '缺失' }}</span>
+            <div class="plan-line"><span class="mono">{{ a.requestId }}</span>
+              <template v-if="resetting===a.requestId">
+                <ZButton size="small" :disabled="refreshing" @click="refreshPassive(a)">确认清除观测</ZButton>
+                <ZButton size="small" @click="resetting=''">取消</ZButton>
+              </template>
+              <ZButton v-else size="small" @click="resetting=a.requestId">重置观测</ZButton>
+            </div>
           </div>
-          <div class="field">
-            <label class="field-label" :for="id('ws-value')">触发 top_p</label>
-            <input :id="id('ws-value')" v-model.number="ws.topP" class="control" type="number" required min="0" max="1" step="any">
-            <span class="help">等于该值时命中。默认 0.98，范围 0–1。</span>
-          </div>
-          <div class="field">
-            <label class="field-label" :for="id('ws-count')">连续命中次数</label>
-            <input :id="id('ws-count')" v-model.number="ws.consecutive" class="control" type="number" required min="1" max="100" step="1">
-            <span class="help">按账户累计，默认 2 次。设为 1 可单次触发。未命中或缺少数值时重新计数。</span>
-          </div>
-        </div>
+        </details>
       </div>
+      <details class="legacy-ws" :open="ws.enabled">
+        <summary class="subhead">旧版 WebSocket 日志触发</summary>
+        <div class="field">
+          <ZSwitch v-model="ws.enabled" label="监测上游 WebSocket 的 top_p" />
+          <span class="help">仅供已绑定旧版事件的实例使用，沿用「日志触发」的筛选、冷却与检测前移组设置。仅监测 OpenAI OAuth 账户。请在 CPR 实例的「事件观察」中启用「上游 WebSocket 事件」。上游 HTTP/SSE 请求不计入。命中后在下次后台维护时排队。</span>
+          <div v-if="ws.enabled" class="grid ws-settings">
+            <div class="field">
+              <label class="field-label" :for="id('ws-model')">WS 监测模型</label>
+              <input :id="id('ws-model')" v-model.trim="ws.model" class="control" required maxlength="128">
+              <span class="help">精确匹配客户端请求的模型名，默认 gpt-6.3-astra。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" :for="id('ws-value')">触发 top_p</label>
+              <input :id="id('ws-value')" v-model.number="ws.topP" class="control" type="number" required min="0" max="1" step="any">
+              <span class="help">等于该值时命中。默认 0.98，范围 0–1。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" :for="id('ws-count')">连续命中次数</label>
+              <input :id="id('ws-count')" v-model.number="ws.consecutive" class="control" type="number" required min="1" max="100" step="1">
+              <span class="help">按账户累计，默认 2 次。设为 1 可单次触发。未命中或缺少数值时重新计数。</span>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- 4. Request log trigger -->
     <section v-if="currentSection === 'trigger'" ref="panel" class="panel trigger" tabindex="-1" :aria-labelledby="id('trigger')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>错误码命中时按全局配置排队检测。以下筛选、冷却和移组设置也适用于「被动检测」中的 WebSocket 主动复测。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>错误码命中时按全局配置排队检测。以下筛选、冷却和移组设置也适用于「被动检测」中的旧版 WebSocket 日志触发。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
       </div>
       <div class="grid">
@@ -793,7 +853,7 @@ function save() {
         <div class="field">
           <label class="field-label" :for="id('cooldown')">冷却时间（分钟）</label>
           <input :id="id('cooldown')" class="control" type="number" min="0" max="1440" step="1" :value="cfg.triggerCooldownMinutes" :aria-describedby="id('cooldown-help')" @input="number($event, 'triggerCooldownMinutes')">
-          <span :id="id('cooldown-help')" class="help">默认 30，范围 0–1440；0 表示每次命中都触发。</span>
+          <span :id="id('cooldown-help')" class="help">与被动检测共用。默认 30，范围 0–1440，0 表示不冷却。</span>
         </div>
         <div v-if="errorTrigger" class="field">
           <span class="field-label">运行状态</span>
@@ -959,6 +1019,35 @@ function save() {
 .actions { --icon-color: #e5484d; }
 .passive { --icon-color: #087f8c; }
 .passive > .plan-line { margin: 20px 0 12px; }
+.legacy-ws summary { cursor:pointer; }
+@media(min-width:600px) { .passive > .grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.passive-rules { container-type: inline-size; }
+.passive-rule { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1.25fr) repeat(2,minmax(0,.78fr)) auto; gap:8px; align-items:end; padding:5px 0; }
+.passive-rule > button { align-self:end; margin-bottom:3px; }
+.passive-rule:not(:first-child) .field-label { display:none; }
+.passive-rule .field { min-width:0; }
+.passive-rule .field-label { font-size:12px; }
+@container (max-width: 670px) {
+  .passive-rule { grid-template-columns:repeat(2,minmax(0,1fr)) auto; gap:8px; padding:10px 0; border-bottom:1px solid var(--separator); }
+  .passive-rule .field:nth-child(2) { grid-column:2 / -1; }
+  .passive-rule:not(:first-child) .field-label { display:block; }
+}
+.rule-notes { display:grid; gap:3px; margin-top:10px; }
+.observations { margin-top:8px; max-height:min(300px,40dvh); overflow-y:auto; border:1px solid var(--separator); border-radius:var(--radius-control); }
+.observation + .observation { border-top:1px solid var(--separator); }
+.observation summary { display:flex; align-items:center; gap:8px; padding:9px 10px; font-size:13px; cursor:pointer; list-style:none; }
+.observation summary::-webkit-details-marker { display:none; }
+.observation summary:hover, .observation[open] { background:var(--surface-fill); }
+.observation summary strong { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.observation summary svg { transform:rotate(-90deg); color:var(--label-3); }
+.observation[open] summary svg { transform:none; }
+.observation-meta { max-width:55%; overflow-wrap:anywhere; }
+.observation-body { padding:0 12px 10px 32px; display:grid; gap:4px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.observation-body .mono { flex:auto; }
+@media(max-width:760px) {
+  .observation summary { flex-wrap:wrap; row-gap:3px; }
+  .observation-meta { flex-basis:100%; max-width:none; padding-left:22px; }
+}
 .trigger { --icon-color: #f08a12; }
 .schedule { --icon-color: #1f9d6d; }
 .bank { --icon-color: #5b63d3; }

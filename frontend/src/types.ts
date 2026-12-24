@@ -10,15 +10,21 @@ export const detectionMethodsOf = (config: DetectionConfig | null | undefined): 
 export const usesDetectionMethod = (config: DetectionConfig, method: DetectionMethod) =>
   detectionMethodsOf(config).includes(method) || config.confirmationMethod === method
 export interface WsTrigger { enabled: boolean; model: string; topP: number; consecutive: number }
+export interface PassiveRule {
+  model: string;
+  safety: 'auto' | 'disabled' | 'missing' | 'disabled_or_missing' | 'off';
+  httpTopP: number | null;
+  wsTopP: number | null;
+}
 export interface PassiveAccount {
   accountId: string; requestId: string; model: string; at: number; reason: string
-  degraded: boolean; lastDegraded: boolean; restricted: boolean; consecutive: number
+  matched: boolean | null; inScope: boolean
   signals: { websocket: boolean; safety: boolean | null; trustedHttp: boolean; topP: number | null; explicit: boolean; responseModel?: string; fasterModel?: string }
 }
-export interface PassiveStatus { accounts: PassiveAccount[]; dropped: number }
+export interface PassiveStatus { accounts: PassiveAccount[]; dropped: number; scopePending?: boolean }
 export interface Config {
   triggerWs?: WsTrigger; triggerPaused?: boolean;
-  passive?: { enabled: boolean; mode: "vm2api" | "top_p"; degradedThreshold: number; restrictOnDegraded: boolean };
+  passive?: { enabled: boolean; plans: string[]; groups: string[]; rules: PassiveRule[] };
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
   degradedModels: string[]; detectionMethod: DetectionMethod; detectionMethods?: DetectionMethod[]; confirmationMethod?: DetectionMethod | null; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; normalGroupIds?: string[]; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[]; triggerPendingGroupId: string; triggerAutoRestore: boolean;
@@ -51,7 +57,7 @@ export interface Progress { stage: string; stageStartedAt: number; updatedAt: nu
 export interface ProbeFailure { classification: string | null; code: string | null; retryAfterMs: number | null; httpStatus: number | null }
 export interface Job { plan?: {id:string;name:string}; detectionMethod?: DetectionMethod; detectionMethods?: DetectionMethod[]; failure?: ProbeFailure | null; progress?: Progress; nextAt?: number; roundAttempts?: number; attemptLimit?: number; attemptCount: number; id: string; accountId: string; accountName: string; source: string; status: string; verdict: string; message: string; createdAt: number; finishedAt: number | null; roundCount: number; sampleCount: number; consecutive: number; prediction: string | null; probability: number | null; bankHash: string | null; disableState: string; groupState: string; triggerGroupVerified?: boolean; triggerCode?: TriggerCode | null }
 export interface TriggerSource { code: TriggerCode; requestId: string | null; message: string | null; observedAt: number }
-export interface ErrorTrigger { ws?: WsTrigger; wsObservedAt?: number | null; enabled: boolean; codes: TriggerCode[]; since: number | null; checkedAt: number | null; error: string | null; matchedAt: number | null; matchedAccount: string | null; matchedCode: TriggerCode | null; matchedTotal: number }
+export interface ErrorTrigger { passive?: boolean; ws?: WsTrigger; wsObservedAt?: number | null; enabled: boolean; codes: TriggerCode[]; since: number | null; checkedAt: number | null; error: string | null; matchedAt: number | null; matchedAccount: string | null; matchedCode: TriggerCode | null; matchedTotal: number }
 export interface MethodResult { method: DetectionMethod; verdict: string; confirmation: boolean; message: string }
 export interface Report { methodResults?: MethodResult[]; plan?: {id:string;name:string;autoRestore:boolean}; trigger?: TriggerSource; source?: string; createdAt?: number; finishedAt?: number | null; roundAttempts?: number; progress?: Progress; id: string; accountId: string; accountName: string; status: string; verdict: string; message: string; config: Config; bankHash: string | null; bankCommit: string | null; engineCommit: string; disableState: string; disableError: string | null; groupState: string; triggerGroupVerified?: boolean; groupError: string | null; attempts: { requestId: string | null; at: number; error: string | null; diagnostics?: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; kind: string; elapsedMs: number; receivedBytes: number; outputBytes?: number; reasoningBytes?: number; partial?: boolean; budgetMs: number | null; failure?: ProbeFailure } | null }[]; rounds: { audio?: AudioSignal; method?: DetectionMethod; topP?: number; confirmation?: boolean; number: number; verdict: string; finishedAt: number; score: null | { prediction: string; probability: number | null; decision?: string; rankingScore?: number | null; usedOutputs?: number; reason?: string; results: { model: string; label: string; family: string; probability: number | null; score?: number }[]; families: { family: string; display_name: string; probability: number }[] } }[] }
 export interface Bridge { version: number; theme: string; request(input: { method: string; path: string; query?: string; contentType?: string; body?: string }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> }
