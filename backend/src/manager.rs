@@ -439,6 +439,8 @@ impl Manager {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
+        // Even when explicitly sent as null, persist the current config format.
+        config.passive.get_or_insert_default();
         config.migrate_schedule();
         config.normalize_normal_groups();
         config
@@ -633,6 +635,7 @@ impl Manager {
             };
             let job = Job {
                 id: id.clone(),
+                active_top_p: cfg.uses_top_p(),
                 account_id: a.id,
                 account_name: a.email.filter(|s| !s.trim().is_empty()).unwrap_or(a.name),
                 source: source.into(),
@@ -957,6 +960,7 @@ impl Manager {
         for i in 0..self.jobs.len() {
             let job = &mut self.jobs[i].0;
             let mut changed = job.config.keep_legacy_method();
+            job.active_top_p = false;
             changed |= job.config.passive.take().is_some();
             // Older audio enums cannot deserialize the NONE signal.
             for audio in job.rounds.iter_mut().map(|r| &mut r.audio).chain(
@@ -2094,7 +2098,11 @@ impl Manager {
             _ => j.finish(
                 "completed",
                 "inconclusive",
-                "概率未达到降智判定阈值，证据不足",
+                if method == DetectionMethod::TopP {
+                    "上游 top_p 缺失或无法判定，证据不足"
+                } else {
+                    "概率未达到降智判定阈值，证据不足"
+                },
                 now(),
             ),
         }
@@ -2210,8 +2218,11 @@ impl Manager {
                 job.challenges = crate::engine::challenges(job.config.challenges_per_round)?;
                 self.prepare_score(host, i).await?;
             } else {
-                let prompt =
-                    "Answer only AUDIO if there is an audio attachment, otherwise answer NONE.";
+                let prompt = if method == DetectionMethod::TopP {
+                    "Reply with only OK."
+                } else {
+                    "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
+                };
                 job.challenges = vec![Challenge {
                     id: format!("probe-{}", uuid::Uuid::new_v4()),
                     prompt: prompt.into(),
@@ -2344,6 +2355,7 @@ impl Manager {
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
         let audio = outcome.diagnostics.audio;
+        let top_p = outcome.diagnostics.top_p;
         let method = j.current_method();
         let (numbers, error) = if method != DetectionMethod::Fingerprint {
             (None, outcome.error)
@@ -2381,6 +2393,15 @@ impl Manager {
                 AudioSignal::TooShort | AudioSignal::Accepted => j.confirm_hit(false),
             };
             self.finish_round(host, i, verdict, None, audio).await?;
+            return Ok(false);
+        }
+        if method == DetectionMethod::TopP && error.is_none() {
+            let verdict = match top_p {
+                Some(0.98) => j.confirm_hit(true),
+                Some(1.0) => j.confirm_hit(false),
+                _ => "inconclusive",
+            };
+            self.finish_round(host, i, verdict, None, None).await?;
             return Ok(false);
         }
         let sampled;

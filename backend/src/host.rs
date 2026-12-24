@@ -691,6 +691,15 @@ pub async fn execute(
                 "stream": true,
                 "store": false
             })
+        } else if method == DetectionMethod::TopP {
+            // Leave top_p unset so the response reflects the upstream default.
+            json!({
+                "model": model,
+                "input": [{"role":"user","content":[{"type":"input_text","text":prompt}]}],
+                "reasoning": {"effort":"low"},
+                "stream": true,
+                "store": false
+            })
         } else {
             let mut body = json!({"model":model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
             if let Some(t) = cfg.temperature {
@@ -840,6 +849,17 @@ pub async fn execute(
                 },
             });
         }
+    }
+    if method == DetectionMethod::TopP
+        && kind == "completed"
+        && !matches!(&result, Ok(Err(_)))
+        && !progress.is_cancelled(&job.id)
+    {
+        return Ok(ExecutionResult {
+            request_id,
+            text: None,
+            diagnostics,
+        });
     }
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.

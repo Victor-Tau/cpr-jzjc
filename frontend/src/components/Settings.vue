@@ -154,11 +154,12 @@ const planTab = ref('scope')
 const planTabs = [{key:'scope', label:'时间与范围'}, {key:'request',label:'检测请求'}, {key:'rules',label:'降智检测'}, {key:'actions',label:'账户处理'}]
 const section = computed(() => editing.value ? planTab.value : currentSection.value)
 const params = computed(() => editing.value?.detection ?? cfg.value)
-const methodOptions = (['fingerprint', 'audio'] as DetectionMethod[]).map(value => ({value, label: detectionMethodLabels[value]}))
+const methodOptions = (Object.keys(detectionMethodLabels) as DetectionMethod[]).map(value => ({value, label: detectionMethodLabels[value]}))
 const confirmationOptions = [{value: '', label: '不要求额外复检'}, ...methodOptions]
 const selectedMethods = computed(() => detectionMethodsOf(params.value))
 const fingerprintEnabled = computed(() => usesDetectionMethod(params.value, 'fingerprint'))
 const audioEnabled = computed(() => usesDetectionMethod(params.value, 'audio'))
+const topPEnabled = computed(() => usesDetectionMethod(params.value, 'top_p'))
 const confirmationMethod = computed({
   get: () => params.value.confirmationMethod ?? '',
   set: (value: DetectionMethod | '') => { params.value.confirmationMethod = value || undefined },
@@ -479,7 +480,7 @@ function save() {
     </nav>
     <div :id="id('panel')" class="section-list">
     <div v-if="cfg.triggerPaused" class="notice tone-warning block">
-      <TriangleAlert :size="15" /><span>主动 top_p 已移至被动检测。日志触发和被动复测已暂停，规则仍保留。请核对主动方法、账户处理与计划。</span>
+      <TriangleAlert :size="15" /><span>旧版配置迁移后，日志触发和被动复测已暂停，规则仍保留。请核对主动检测方法、账户处理与计划。</span>
       <ZButton size="small" @click="cfg.triggerPaused=false">保存后恢复触发</ZButton>
     </div>
     <section v-if="currentSection==='schedule' && !editing" ref="panel" class="panel schedule" tabindex="-1" :aria-labelledby="id('schedule')">
@@ -592,10 +593,11 @@ function save() {
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="params.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
-        <div v-if="audioEnabled" class="field">
+        <div v-if="audioEnabled || topPEnabled" class="field">
           <span class="field-label">请求模型</span>
           <strong class="mono">gpt-6.3-astra</strong>
-          <span class="help">音频检测固定使用此模型和 10 ms 的 demo.wav。</span>
+          <span v-if="audioEnabled" class="help">音频检测固定使用此模型和 10 ms 的 demo.wav。</span>
+          <span v-if="topPEnabled" class="help">top_p 检测向此模型单独发送文本请求，不指定 top_p。</span>
         </div>
         <template v-if="fingerprintEnabled">
           <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="params.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
@@ -636,6 +638,7 @@ function save() {
         </div>
         <span v-if="fingerprintEnabled" class="help">指纹检测发送数字挑战，使用当前指纹库分析模型输出。</span>
         <span v-if="audioEnabled" class="help">固定发送 10 ms 的 demo.wav。完整回复 NONE 或明确拒绝音频计为命中。AUDIO 和 audio_too_short 判为未命中。</span>
+        <span v-if="topPEnabled" class="help">top_p 检测单独请求 gpt-6.3-astra。上游返回 0.98 计为命中，1.0 计为未命中，其他值或缺失时证据不足。</span>
       </div>
 
       <div v-if="selectedMethods.length > 1" class="field rule-field">
@@ -911,7 +914,7 @@ function save() {
       </div>
       <details class="plan-preview disclosure danger-zone">
         <summary>准备降级至 2.2.1</summary>
-        <p>此操作会清空所有定时计划和在线指纹库，切回 2.2.1 内置库。保留首个主动检测方法，清除复检与被动检测配置。仅在降级插件前使用，请先导出配置。</p>
+        <p>此操作会清空所有定时计划和在线指纹库，切回 2.2.1 内置库。保留首个旧版支持的方法，仅启用 top_p 时改用指纹检测。复检与被动检测配置将清除。仅在降级插件前使用，请先导出配置。</p>
         <label class="confirm-check"><input type="checkbox" v-model="confirmDowngrade"> 我已备份，确认清理计划与在线库</label>
         <ZButton type="danger" variant="plain" :disabled="dirty || busy || !confirmDowngrade" :loading="pending==='downgrade'" @click="emit('downgrade')">清理并准备降级</ZButton>
       </details>

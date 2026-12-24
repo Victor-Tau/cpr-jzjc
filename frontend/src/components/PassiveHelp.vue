@@ -32,7 +32,7 @@ const matrix = [
   </button>
   <ZDialog v-model="open" title="被动检测使用说明" width="44rem" destroy-on-close>
     <div class="guide">
-      <p class="lead"><strong>命中只表示需要复测。</strong>插件从日常请求中找出可疑信号，再用你选的指纹或音频检测确认。最终结果请看「检测历史」。</p>
+      <p class="lead"><strong>命中只表示需要复测。</strong>插件从日常请求中找出可疑信号，再用你在「降智检测」中选择的方法主动复测。最终结果请看「检测历史」。</p>
       <section>
         <h3>怎样启用？</h3>
         <ol>

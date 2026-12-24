@@ -111,7 +111,7 @@ pub enum DetectionMethod {
     Fingerprint,
     /// Check audio support on the fixed Astra model.
     Audio,
-    /// Retained for decoding pre-migration job reports only.
+    /// Read the upstream sampling value from a dedicated Astra text request.
     TopP,
 }
 
@@ -298,11 +298,13 @@ impl DetectionConfig {
             || self.confirmation_method == Some(DetectionMethod::Fingerprint)
     }
 
-    fn retire_active_top_p(&mut self) -> bool {
-        if self.detection_method != DetectionMethod::TopP
-            && !self.methods().contains(&DetectionMethod::TopP)
-            && self.confirmation_method != Some(DetectionMethod::TopP)
-        {
+    pub fn uses_top_p(&self) -> bool {
+        self.methods().contains(&DetectionMethod::TopP)
+            || self.confirmation_method == Some(DetectionMethod::TopP)
+    }
+
+    fn retire_legacy_top_p(&mut self) -> bool {
+        if self.detection_method != DetectionMethod::TopP && !self.uses_top_p() {
             return false;
         }
         let mut active = self
@@ -448,7 +450,11 @@ impl Config {
     }
 
     pub fn migrate_passive(&mut self, had_settings: bool) {
-        let global = self.detection.retire_active_top_p();
+        // Only pre-3.0 configurations need the original one-time migration.
+        if had_settings {
+            return;
+        }
+        let global = self.detection.retire_legacy_top_p();
         if global {
             // Preserve configured triggers for review.
             self.trigger_paused = self.passive.as_ref().is_some_and(|p| p.enabled)
@@ -458,15 +464,13 @@ impl Config {
         }
         let mut migrated = global;
         for plan in &mut self.schedules {
-            if plan.detection.retire_active_top_p() {
+            if plan.detection.retire_legacy_top_p() {
                 plan.schedule.enabled = false;
                 plan.auto_restore = false;
                 migrated = true;
             }
         }
-        if !had_settings {
-            self.passive = Some(crate::passive::Settings::upgrade(migrated));
-        }
+        self.passive = Some(crate::passive::Settings::upgrade(migrated));
     }
 
     pub fn migrate_schedule(&mut self) {
@@ -608,20 +612,14 @@ impl Config {
             }
             validate_scope("被动检测", &p.plans, &p.groups)?;
         }
-        if self.detection_method == DetectionMethod::TopP
-            || self.methods().contains(&DetectionMethod::TopP)
-            || self.confirmation_method == Some(DetectionMethod::TopP)
-        {
-            return Err("top_p 已移到被动检测，请选择指纹或音频进行主动检测".into());
-        }
-        if self.methods().len() > 2
+        if self.methods().len() > 3
             || self
                 .methods()
                 .iter()
                 .enumerate()
                 .any(|(i, method)| self.methods()[..i].contains(method))
         {
-            return Err("检测方法最多两种，且不可重复".into());
+            return Err("检测方法最多三种，且不可重复".into());
         }
         if (self.uses_fingerprint()
             && self.degrade_rule == DegradeRule::DegradedModel
@@ -938,6 +936,9 @@ pub struct PlanSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
+    /// A job snapshot has no passive settings to distinguish it from a pre-3.0 job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_top_p: bool,
     pub account_id: String,
     pub account_name: String,
     pub source: String,
@@ -1094,8 +1095,7 @@ impl Job {
         job.config.passive = None;
         if retired
             || job.config.reasoning_effort == "disabled"
-            || job.config.methods().contains(&DetectionMethod::TopP)
-            || job.config.confirmation_method == Some(DetectionMethod::TopP)
+            || (!job.active_top_p && job.config.uses_top_p())
         {
             if job.active() {
                 job.finish(
