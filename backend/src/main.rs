@@ -5,6 +5,7 @@ mod host;
 mod lmfpd;
 mod management;
 mod manager;
+mod passive;
 mod progress;
 mod ws;
 use gateway_plugin_sdk::{
@@ -50,6 +51,8 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
 fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "api/bootstrap"),
+        ("GET", "api/passive"),
+        ("POST", "api/passive/reset"),
         ("GET", "api/accounts"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
@@ -124,6 +127,17 @@ async fn handle(
         ("GET", "api/bootstrap") => Ok(
             json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
+        ("GET", "api/passive") => Ok(m.passive.status()),
+        ("POST", "api/passive/reset") => {
+            let account = body["accountId"]
+                .as_str()
+                .ok_or_else(|| host::fault("缺少账户 ID"))?;
+            let request = body["requestId"]
+                .as_str()
+                .ok_or_else(|| host::fault("缺少观测 ID"))?;
+            m.passive.reset(h, account, request).await?;
+            Ok(json!({"ok":true}))
+        }
         ("GET", "api/accounts") => {
             let offset = query("offset").parse::<usize>().unwrap_or(0);
             let rows = host::accounts(h).await?;
@@ -176,8 +190,10 @@ async fn handle(
         ("POST", "api/config/preview") => {
             let mut config = body["config"].clone();
             domain::Config::strip_legacy_mode(&mut config);
+            let had_settings = config.get("passive").is_some();
             let mut cfg: domain::Config =
                 serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
+            cfg.migrate_passive(had_settings);
             cfg.migrate_schedule();
             cfg.normalize_normal_groups();
             cfg.validate(
@@ -389,6 +405,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
     let observer = manager.ws.clone();
+    let passive = manager.passive.clone();
+    let ws_requests = observer.clone();
+    let scheduler = passive.clone();
+    let completion = passive.clone();
     let management_reload = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
     let background = manager.clone();
@@ -476,11 +496,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 management::reply(result, &method, &request_query)
             }
         })?
+        .middleware(move |call: gateway_plugin_sdk::client::RequestCall| {
+            passive.clone().inspect(call, ws_requests.clone())
+        })?
+        .on(methods::SCHEDULE_ACCOUNT, move |call| {
+            let scheduler = scheduler.clone();
+            async move {
+                let _ = scheduler.warm(&call.host).await;
+                let path = call
+                    .context
+                    .request
+                    .as_ref()
+                    .map(|r| r.uri.as_str())
+                    .unwrap_or_default();
+                Ok(TypedReply::new(scheduler.schedule(&call.request, path)))
+            }
+        })?
         .on(methods::OBSERVE, move |call| {
-            if let gateway_plugin_sdk::call::observation::Event::WebSocketResponse(frame) =
-                call.request
-            {
-                observer.observe(&frame, &call.payload);
+            use gateway_plugin_sdk::call::observation::Event;
+            match call.request {
+                Event::WebSocketResponse(frame) => observer.observe(&frame, &call.payload),
+                Event::RequestCompleted(event) => completion.complete(&event),
             }
             async { Ok(TypedReply::new(Empty {})) }
         })?

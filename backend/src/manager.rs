@@ -98,6 +98,7 @@ impl Default for Control {
 pub struct Manager {
     pub control: Control,
     pub ws: Arc<crate::ws::Monitor>,
+    pub passive: Arc<crate::passive::Monitor>,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
@@ -115,6 +116,7 @@ impl Manager {
         Self {
             control: Control::default(),
             ws: Arc::default(),
+            passive: Arc::default(),
             version: None,
             jobs: vec![],
             loaded: false,
@@ -147,9 +149,16 @@ impl Manager {
                 return Err(error);
             }
         }
-        self.ws.configure(&self.control.config.trigger_ws);
+        self.configure_observers();
         self.publish(changed_job);
         Ok(())
+    }
+    fn configure_observers(&self) {
+        let config = &self.control.config;
+        let mut ws = config.trigger_ws.clone();
+        ws.enabled &= !config.trigger_paused;
+        self.ws.configure(&ws);
+        self.passive.configure(config.passive.clone());
     }
     fn publish(&self, index: Option<usize>) {
         let reports = self
@@ -201,18 +210,21 @@ impl Manager {
         }
         self.loaded = false;
         self.jobs.clear();
+        self.passive.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
                 Config::strip_legacy_mode(config);
             }
+            let had_settings = r.value["config"].get("passive").is_some();
             self.control =
                 serde_json::from_value(r.value).map_err(|_| fault("插件状态格式错误"))?;
+            self.control.config.migrate_passive(had_settings);
             self.version = Some(r.version);
         } else {
             self.control = Control::default();
             self.version = None;
         }
-        self.ws.configure(&self.control.config.trigger_ws);
+        self.configure_observers();
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
         for id in self.control.job_ids.clone() {
@@ -484,6 +496,9 @@ impl Manager {
             (false, true) => self.control.error_trigger.error = None,
             _ => {}
         }
+        if self.control.config.trigger_paused && !config.trigger_paused {
+            self.control.error_trigger.since = Some(now() + TRIGGER_OVERLAP_MS);
+        }
         self.control.config = config;
         self.refresh_schedule_summary();
         if serde_json::to_vec(&self.control).unwrap().len() > host::STATE_LIMIT {
@@ -550,6 +565,7 @@ impl Manager {
         if !cfg.uses_fingerprint() {
             cfg.request_model = ASTRA_MODEL.into();
         }
+        cfg.passive = None;
         cfg.validate(
             &self
                 .active_bank()
@@ -927,7 +943,12 @@ impl Manager {
         compatible.schedules.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
+        if compatible.trigger_paused {
+            compatible.trigger_error_codes.clear();
+        }
+        compatible.trigger_paused = false;
         compatible.trigger_ws = WsTrigger::default();
+        compatible.passive = None;
         compatible.keep_first_normal_group();
         compatible.keep_legacy_method();
         compatible
@@ -941,10 +962,23 @@ impl Manager {
             .map_err(fault)?;
         // History records carry their own configuration snapshots.
         for i in 0..self.jobs.len() {
-            let config = &mut self.jobs[i].0.config;
-            let methods_changed = config.keep_legacy_method();
-            if methods_changed || !config.normal_group_ids.is_empty() {
-                config.keep_first_normal_group();
+            let job = &mut self.jobs[i].0;
+            let mut changed = job.config.keep_legacy_method();
+            changed |= job.config.passive.take().is_some();
+            // Older audio enums cannot deserialize the NONE signal.
+            for audio in job.rounds.iter_mut().map(|r| &mut r.audio).chain(
+                job.attempts
+                    .iter_mut()
+                    .filter_map(|a| a.diagnostics.as_mut())
+                    .map(|d| &mut d.audio),
+            ) {
+                if *audio == Some(AudioSignal::NotDetected) {
+                    *audio = None;
+                    changed = true;
+                }
+            }
+            if changed || !job.config.normal_group_ids.is_empty() {
+                job.config.keep_first_normal_group();
                 self.save_job(host, i).await?;
             }
         }
@@ -1403,6 +1437,7 @@ impl Manager {
         self.load(host).await?;
         self.recover_interrupted(host).await?;
         if maintenance {
+            self.passive.flush(host).await?;
             self.prune(host).await?;
             self.poll_error_triggers(host).await?;
         }
@@ -1672,6 +1707,9 @@ impl Manager {
     /// for accounts whose configured status or error code was observed. Failures to
     /// read the log are recorded for the page but never stop other work.
     async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        if self.control.config.trigger_paused {
+            return Ok(());
+        }
         let poll_logs = !self.control.config.trigger_error_codes.is_empty();
         let ws = &self.control.config.trigger_ws;
         if !poll_logs && !ws.enabled {
@@ -1872,9 +1910,10 @@ impl Manager {
     pub fn trigger_status(&self) -> Value {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
         let ws = &self.control.config.trigger_ws;
+        let paused = self.control.config.trigger_paused;
         status["enabled"] =
-            json!(ws.enabled || !self.control.config.trigger_error_codes.is_empty());
-        if ws.enabled {
+            json!(!paused && (ws.enabled || !self.control.config.trigger_error_codes.is_empty()));
+        if ws.enabled && !paused {
             status["ws"] = json!(ws);
             status["wsObservedAt"] = json!(self.ws.last_at());
         }
@@ -2044,11 +2083,7 @@ impl Manager {
             _ => j.finish(
                 "completed",
                 "inconclusive",
-                if method == DetectionMethod::TopP {
-                    "上游 top_p 缺失或无法判定，证据不足"
-                } else {
-                    "概率未达到降智判定阈值，证据不足"
-                },
+                "概率未达到降智判定阈值，证据不足",
                 now(),
             ),
         }
@@ -2164,12 +2199,8 @@ impl Manager {
                 job.challenges = crate::engine::challenges(job.config.challenges_per_round)?;
                 self.prepare_score(host, i).await?;
             } else {
-                let prompt = match method {
-                    DetectionMethod::Audio => {
-                        "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
-                    }
-                    _ => "Reply with only OK.",
-                };
+                let prompt =
+                    "Answer only AUDIO if there is an audio attachment, otherwise answer NONE.";
                 job.challenges = vec![Challenge {
                     id: format!("probe-{}", uuid::Uuid::new_v4()),
                     prompt: prompt.into(),
@@ -2303,7 +2334,6 @@ impl Manager {
             .phase(&self.jobs[i].0.id, "validating", json!({}));
         let audio = outcome.diagnostics.audio;
         let method = j.current_method();
-        let top_p = outcome.diagnostics.top_p;
         let (numbers, error) = if method != DetectionMethod::Fingerprint {
             (None, outcome.error)
         } else if let Some(text) = &outcome.text {
@@ -2335,17 +2365,11 @@ impl Manager {
         if method == DetectionMethod::Audio
             && let Some(signal) = audio
         {
-            let verdict = j.confirm_hit(signal == AudioSignal::Unsupported);
-            self.finish_round(host, i, verdict, None, audio).await?;
-            return Ok(false);
-        }
-        if method == DetectionMethod::TopP && error.is_none() {
-            let verdict = match top_p {
-                Some(0.98) => j.confirm_hit(true),
-                Some(1.0) => j.confirm_hit(false),
-                _ => "inconclusive",
+            let verdict = match signal {
+                AudioSignal::Unsupported | AudioSignal::NotDetected => j.confirm_hit(true),
+                AudioSignal::TooShort | AudioSignal::Accepted => j.confirm_hit(false),
             };
-            self.finish_round(host, i, verdict, None, None).await?;
+            self.finish_round(host, i, verdict, None, audio).await?;
             return Ok(false);
         }
         let sampled;

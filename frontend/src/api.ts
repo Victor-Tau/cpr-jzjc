@@ -1,4 +1,4 @@
-import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
+import type { PassiveStatus, Account, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
 
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
@@ -43,6 +43,8 @@ export async function request<T>(method: string, path: string, body?: unknown): 
 }
 export interface Bootstrap { config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; scheduleStates?: ScheduleStates; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
 export const api = {
+  passive: () => request<PassiveStatus>('GET', 'api/passive'),
+  resetPassive: (accountId: string, requestId: string) => request<{ok:boolean}>('POST', 'api/passive/reset', {accountId, requestId}),
   bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
   accounts: async () => {
     const accounts: Account[] = []; let offset: number | null = 0

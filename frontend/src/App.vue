@@ -206,6 +206,9 @@ function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a
 function selectHistoryOne(id:string,checked:boolean) { historySelected.value=checked ? Array.from(new Set([...historySelected.value,id])) : historySelected.value.filter(x => x !== id) }
 function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.map(j => j.id); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.includes(id)) }
 async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; scheduleStates.value=r.scheduleStates??{}; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
+function byteSize(bytes: number) {
+  return bytes < 100 ? `${bytes} B` : `${(bytes/1024).toFixed(1)} KB`
+}
 function progressText(j: Job | Report) {
   const p=j.progress
   if (j.status==='queued' && !p) return `${j.message} · 已排队 ${Math.max(0,Math.floor((clock.value-(j.createdAt ?? clock.value))/1000))} 秒`
@@ -222,7 +225,7 @@ function progressText(j: Job | Report) {
   if (stale>=90) return `进度长时间未更新（${stale} 秒），等待后台恢复`
   const elapsed=Math.max(0,Math.floor((clock.value-p.stageStartedAt)/1000))
   const d=p.detail
-  const traffic=d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : d.receivedBytes ? ` · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB` : ''
+  const traffic=d.outputBytes != null ? ` · 正文 ${byteSize(d.outputBytes)}` : d.receivedBytes ? ` · 流数据 ${byteSize(d.receivedBytes)}` : ''
   return `${labels[p.stage] || j.message} · ${elapsed} 秒${traffic}`
 }
 /** Secondary line under a verdict: live progress, failures and follow-up
@@ -242,7 +245,7 @@ function detailText(j: Job | Report) {
 // A check that failed says nothing about degradation, so it stays out of red.
 const detailClass = (j: Job | Report) => j.status === 'failed' ? 'text-warning' : /失败/.test(j.message || '') ? 'text-danger' : ''
 function diagText(d: Diagnostics) {
-  return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : ''} · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
+  return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${byteSize(d.outputBytes)}` : ''} · 流数据 ${byteSize(d.receivedBytes)}${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
 }
 function retryWait(ms: number) {
   const seconds = Math.ceil(ms / 1000)
@@ -273,6 +276,7 @@ const audioLabels: Record<AudioSignal, string> = {
   unsupported: '模型明确拒绝音频输入，计入降智确认轮数。',
   too_short: '上游返回 audio_too_short（音频太短），判为未降智。',
   accepted: '上游完整回复 AUDIO，判为未降智。',
+  not_detected: '模型回复 NONE，未识别到音频附件。计入降智确认轮数。',
 }
 const roundMethod = computed(() => currentRound.value?.method ?? report.value?.config.detectionMethod)
 const methodNames = (c: DetectionConfig | undefined) => detectionMethodsOf(c).map(method => detectionMethodLabels[method]).join(' → ')
@@ -295,7 +299,9 @@ const snapshot = computed(() => {
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
     ['单次请求超时', `${c.timeoutSeconds} 秒`], ['请求被拒绝后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
   ] as [string, string | number][]
-  if (usesDetectionMethod(c, 'audio')) common.push(['音频样本', 'demo.wav · 10 ms'])
+  if (usesDetectionMethod(c, 'audio')) {
+    common.push(['音频样本', 'demo.wav · 10 ms'])
+  }
   if (!usesDetectionMethod(c, 'fingerprint')) return common
   return [
     ...common,

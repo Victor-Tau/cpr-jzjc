@@ -1,6 +1,6 @@
 export interface Filter { plan: string; plans: string[]; status: string; group: string; groups: string[]; keyword: string }
 export type TriggerCode = number | string
-export type AudioSignal = 'too_short' | 'accepted' | 'unsupported'
+export type AudioSignal = 'too_short' | 'accepted' | 'unsupported' | 'not_detected'
 export type DetectionMethod = 'fingerprint' | 'audio' | 'top_p'
 export const detectionMethodLabels: Record<DetectionMethod, string> = {
   fingerprint: '指纹检测', audio: '音频检测', top_p: 'top_p 检测'
@@ -10,8 +10,15 @@ export const detectionMethodsOf = (config: DetectionConfig | null | undefined): 
 export const usesDetectionMethod = (config: DetectionConfig, method: DetectionMethod) =>
   detectionMethodsOf(config).includes(method) || config.confirmationMethod === method
 export interface WsTrigger { enabled: boolean; model: string; topP: number; consecutive: number }
+export interface PassiveAccount {
+  accountId: string; requestId: string; model: string; at: number; reason: string
+  degraded: boolean; lastDegraded: boolean; restricted: boolean; consecutive: number
+  signals: { websocket: boolean; safety: boolean | null; trustedHttp: boolean; topP: number | null; explicit: boolean; responseModel?: string; fasterModel?: string }
+}
+export interface PassiveStatus { accounts: PassiveAccount[]; dropped: number }
 export interface Config {
-  triggerWs?: WsTrigger;
+  triggerWs?: WsTrigger; triggerPaused?: boolean;
+  passive?: { enabled: boolean; mode: "vm2api" | "top_p"; degradedThreshold: number; restrictOnDegraded: boolean };
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
   degradedModels: string[]; detectionMethod: DetectionMethod; detectionMethods?: DetectionMethod[]; confirmationMethod?: DetectionMethod | null; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; normalGroupIds?: string[]; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[]; triggerPendingGroupId: string; triggerAutoRestore: boolean;

@@ -4,6 +4,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 import time
 import threading
 import unittest
+import wave
 from urllib.parse import parse_qsl, urlencode
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -83,6 +85,9 @@ class Host:
         if not manifest.is_file(): manifest = ROOT / 'plugin.json'
         if 'observer' in json.loads(manifest.read_text())['contributes']:
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
+        if 'scheduler' in json.loads(manifest.read_text())['contributes']:
+            contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
+            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['attempt']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
         self.call_budgets=ready.get('call_budgets',{})
@@ -131,6 +136,7 @@ class Host:
         i=self.sequence;self.sequence+=2
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
+        if stage=='attempt': context.update(resource_stream=True,request_id=params['request_id'],account_id=params['account_id'],attempt_id=params['request_id']+':1')
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
         return i
 
@@ -712,15 +718,45 @@ class Integration(unittest.TestCase):
             prefix='data:audio/wav;base64,'
             self.assertTrue(part['audio_url'].startswith(prefix))
             wav=base64.b64decode(part['audio_url'][len(prefix):],validate=True)
-            # SHA-256 of the original 124-byte demo.wav.
-            self.assertEqual(hashlib.sha256(wav).hexdigest(),'6b2e33a9dfbdd7519a7e02e5604da59d227bb8749e55f3a9928f0aa28b3d30af')
+            self.assertEqual(wav,(ROOT/'demo.wav').read_bytes())
+            with wave.open(io.BytesIO(wav)) as clip:
+                self.assertEqual(clip.getparams()[:4],(1,1,8000,80))
+
+    def test_audio_retry_uses_demo_wav(self):
+        self.config(detectionMethod='audio',failureRetries=1)
+        identity=self.submit()
+        original=self.host.callback
+        def callback(method,p,body):
+            if method!='host.model.stream_read':return original(method,p,body)
+            if len(self.host.executions)==1:
+                return model_events({'type':'response.output_text.delta','delta':'AUDIO'},end=True)
+            return model_events({'type':'response.completed','response':{'output':[
+                {'content':[{'type':'output_text','text':'AUDIO'}]}]}},end=True)
+        self.host.callback=callback
+        self.host.tick(2)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['verdict'],'no_match')
+        self.assertNotIn('audioProbe',report['config'])
+        self.assertNotIn('base64',json.dumps(report))
+        self.assertEqual(len(self.host.executions),2)
+        for _,body in self.host.executions:
+            uri=body['input'][0]['content'][0]['audio_url']
+            self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
+
+    def test_audio_legacy_config_removes_custom_clip(self):
+        cfg=self.config(detectionMethod='audio')
+        plan=self.plan('old','group-test',detectionMethod='audio',audioProbe={'durationMs':750})
+        data=dict(cfg,audioProbe={'frequencyHz':750},schedules=[plan])
+        preview=self.host.request('api/config/preview',{'config':data})
+        self.assertNotIn('audioProbe',json.dumps(preview))
+        self.assertFalse(self.host.executions)
 
     def test_audio_short_success_and_unrelated_errors(self):
         self.config(detectionMethod='audio',failureRetries=1,autoDisable=True,autoMoveGroup=True,
                     targetGroupId='group-degraded',requestRejectedAction='disable')
         original=self.host.callback
         for case,signal in [('short','too_short'),('accepted','accepted'),('timeout',None),
-                            ('partial',None),('invalid',None),('denied',None)]:
+                            ('partial',None),('partial_none',None),('invalid_terminal',None),('other',None),('invalid',None),('denied',None)]:
             with self.subTest(case=case):
                 def callback(method,p,body):
                     if method!='host.model.stream_read':return original(method,p,body)
@@ -729,8 +765,14 @@ class Integration(unittest.TestCase):
                     if case=='accepted':
                         return model_events({'type':'response.completed','response':{'output':[
                             {'content':[{'type':'output_text','text':'AUDIO'}]}]}},end=True)
-                    if case=='partial':
-                        return model_events({'type':'response.output_text.delta','delta':'AUDIO'},end=True)
+                    if case in ('partial','partial_none'):
+                        return model_events({'type':'response.output_text.delta','delta':'AUDIO' if case=='partial' else 'NONE'},end=True)
+                    if case=='invalid_terminal':
+                        return model_events({'type':'response.completed','response':{'status':'incomplete','output':[
+                            {'content':[{'type':'output_text','text':'NONE'}]}]}},end=True)
+                    if case=='other':
+                        return model_events({'type':'response.completed','response':{'output':[
+                            {'content':[{'type':'output_text','text':'NONE of the above'}]}]}},end=True)
                     if case=='invalid':
                         return model_events({'type':'error','error':{'code':'invalid_value',
                             'message':'Unsupported audio format. File too short.'}},end=True)
@@ -754,72 +796,236 @@ class Integration(unittest.TestCase):
                     self.assertEqual(report['rounds'],[])
                     self.assertEqual(len(report['attempts']),2)
 
-    def test_ordered_detection_and_independent_confirmation(self):
-        self.config(detectionMethods=['top_p','audio'],confirmationMethod='top_p',timeoutSeconds=5,
+    def test_completed_audio_none_confirms_degraded(self):
+        self.config(detectionMethod='audio',failureRetries=2,autoDisable=True,autoMoveGroup=True,
+                    targetGroupId='group-degraded',requestRejectedAction='disable')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method!='host.model.stream_read':return original(method,p,body)
+            return model_events({'type':'response.created','response':{'top_p':0.98}},
+                                {'type':'response.output_text.delta','delta':'NONE'},
+                                {'type':'response.output_text.done','text':'NONE'},
+                                {'type':'response.completed','response':{'status':'completed','output':[
+                                    {'type':'message','content':[{'type':'output_text','text':'NONE'}]}]}},
+                                wire_kind='web_socket',parsed=False,end=True)
+        self.host.callback=callback
+        identity=self.submit()
+        self.host.tick(3)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual((report['status'],report['verdict']),('completed','degraded'))
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual((self.host.disable_calls,self.host.move_calls),(1,1))
+        self.assertEqual(report['rounds'][0]['audio'],'not_detected')
+        self.assertEqual(report['rounds'][0]['topP'],0.98)
+        self.assertIsNone(report['attempts'][0]['error'])
+        self.assertEqual(report['attempts'][0]['diagnostics']['outputBytes'],4)
+        revision=self.host.request('api/bootstrap')['configRevision']
+        self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':revision})
+        legacy=self.host.request('api/report?id='+identity)
+        self.assertNotIn('audioProbe',legacy['config'])
+        self.assertNotIn('not_detected',json.dumps(legacy))
+
+    def test_audio_none_ordered_and_independent_confirmation(self):
+        self.config(detectionMethods=['audio','fingerprint'],confirmationMethod='audio',
                     autoMoveGroup=True,targetGroupId='group-degraded')
         original=self.host.callback
-        for initial, confirmation, verdict in [(0.98,1.0,'inconclusive'),(1.0,None,'no_match'),
-                                                (0.98,0.98,'degraded')]:
-            with self.subTest(initial=initial,confirmation=confirmation):
-                offset=len(self.host.executions)
-                def callback(method,p,body):
-                    if method!='host.model.stream_read':return original(method,p,body)
-                    request=len(self.host.executions)-offset
-                    self.assertEqual(self.host.move_calls,0)
-                    if request==2:
-                        return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
-                    top_p=initial if request==1 else confirmation
-                    return model_events({'type':'response.created','response':{'top_p':1.0}},
-                                        {'type':'response.completed','response':{'top_p':top_p}},
-                                        wire_kind='web_socket',parsed=False,end=True)
-                self.host.callback=callback
-                request_id=f'ordered-{initial}-{confirmation}'
-                identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':request_id})['submitted'][0]
-                self.host.tick()
-                report=self.host.request('api/report?id='+identity)
-                order=['top_p','audio']+(['top_p'] if confirmation is not None else [])
-                self.assertEqual(report['verdict'],verdict)
-                self.assertEqual([item['method'] for item in report['methodResults']],order)
-                self.assertEqual([item['method'] for item in report['rounds']],order)
-                self.assertEqual(report['rounds'][0]['topP'],initial)
-                if confirmation is not None:
-                    self.assertTrue(report['methodResults'][-1]['confirmation'])
-                    self.assertEqual(report['rounds'][-1]['topP'],confirmation)
-                self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
-                for index,(params,body) in enumerate(self.host.executions[offset:]):
-                    self.assertEqual(params['model'],'gpt-6.3-astra')
-                    self.assertNotIn('top_p',body)
-                    self.assertEqual(body['input'][0]['content'][0]['type'],'input_audio' if index==1 else 'input_text')
-        bootstrap=self.host.request('api/bootstrap')
-        self.host.request('api/banks/downgrade',{'confirm':'2.2.1','revision':bootstrap['configRevision']})
-        saved=self.host.request('api/bootstrap')['config']
-        self.assertEqual(saved['detectionMethod'],'audio')
-        self.assertNotIn('detectionMethods',saved)
-        self.assertNotIn('confirmationMethod',saved)
-        snapshot=self.host.request('api/report?id='+identity)['config']
-        self.assertEqual(snapshot['detectionMethod'],'audio')
-        self.assertNotIn('detectionMethods',snapshot)
-        self.assertNotIn('confirmationMethod',snapshot)
-
-    def test_top_p_uses_created_fallback_and_preserves_unknown(self):
-        self.config(detectionMethod='top_p',autoDisable=True)
-        original=self.host.callback
-        for created,response,verdict in [(None,{},'inconclusive'),
-                                         (None,{'top_p':0.95},'inconclusive'),
-                                         (1.0,{},'no_match')]:
+        for answer, verdict in [('AUDIO','inconclusive'),(' none ','degraded')]:
+            offset=len(self.host.executions)
             def callback(method,p,body):
-                if method=='host.model.stream_read':
-                    events=[] if created is None else [{'type':'response.created','response':{'top_p':created}}]
-                    return model_events(*events,{'type':'response.completed','response':response},end=True)
-                return original(method,p,body)
+                if method!='host.model.stream_read' or len(self.host.executions)-offset==2:
+                    return original(method,p,body)
+                self.assertEqual(self.host.move_calls,0)
+                value='NONE' if len(self.host.executions)-offset==1 else answer
+                return model_events({'type':'response.output_text.delta','delta':value},
+                                    {'type':'response.completed','response':{'output':[]}},end=True)
             self.host.callback=callback
-            identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':f'{created}-{response}'})['submitted'][0]
-            self.host.tick()
+            identity=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':verdict})['submitted'][0]
+            self.host.tick(4)
             report=self.host.request('api/report?id='+identity)
             self.assertEqual(report['verdict'],verdict)
-            self.assertEqual(report['rounds'][0].get('topP'),response.get('top_p',created))
-            self.assertEqual(len(report['attempts']),1)
-            self.assertEqual(self.host.disable_calls,0)
+            self.assertEqual([r['method'] for r in report['methodResults']],['audio','fingerprint','audio'])
+            self.assertTrue(report['methodResults'][-1]['confirmation'])
+            self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
+            for _,body in self.host.executions[offset::2]:
+                uri=body['input'][0]['content'][0]['audio_url']
+                self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
+
+    def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
+                       headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200):
+        # Run the actual SDK continuation and stream with source facts and credit.
+        request={'model':'client-alias','input':'PRIVATE_PROMPT'}
+        if explicit: request['top_p']=0.98
+        head=dict(settings_sources={},request_id=req,client_key_id='key-test',account_group_ids=[],
+                  mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='/v1/responses',
+                  transport='http_sse',provider='openai',model='client-alias',account_id=account,headers=[])
+        i=self.host.start_call('middleware.handle',head,raw(request),stage='attempt')
+        meta,data,body=self.host.receive()
+        self.assertEqual(meta.get('method'),'host.middleware.next',meta)
+        self.assertEqual((data['body'],data['header_mutations'],body),('preserve',[],b''))
+        metadata=dict(provider='openai',upstream_model=model,provider_account_id=account,transport='websocket')
+        self.host.send({'type':'result','id':meta['id']},dict(response=req,protocol='openai',status=200,metadata=metadata,
+                       headers=[],body=dict(handle='body',framing='sse_event')))
+        self.host.send({'type':'credit','id':i,'bytes':65536,'frames':8})
+        meta,data,body=self.host.receive()
+        self.assertEqual(meta['type'],'result',meta)
+        self.assertEqual(data['header_mutations'],[])
+        self.assertEqual(data['body']['kind'],'stream')
+        frames=[b'data: '+raw(dict(type='response.created',response=dict(top_p=top,model='response-alias')))+b'\n\n',
+                b'data: '+raw(dict(type='response.completed',response=dict(top_p=1,output='PRIVATE_OUTPUT')))+b'\n\n']
+        for n,frame in enumerate(frames,1):
+            meta,data,_=self.host.receive()
+            self.assertEqual(meta['method'],'host.middleware.body_read')
+            self.host.send({'type':'result','id':meta['id']},dict(framing='sse_event',source_id=n,terminal=n==2,eof=False),frame)
+            meta,data,_=self.host.receive()
+            self.assertEqual(meta['method'],'host.middleware.body_facts')
+            obs=dict(transport=transport,status_code=status,client_headers=[dict(name=k,value=list(v.encode())) for k,v in (headers or {}).items()])
+            event=raw(dict(host=dict(middleware_transformed=False,observation=obs)))
+            self.host.send({'type':'result','id':meta['id']},{'present':True},b'GPE2'+struct.pack('>III',len(event),0,0)+event)
+            meta,_,body=self.host.receive()
+            self.assertEqual(meta['type'],'stream',meta)
+            self.assertEqual(body,b'GMB1'+bytes([1])+struct.pack('>Q',n)+bytes([0])+frame)
+        meta,data,_=self.host.receive()
+        self.assertEqual(meta['method'],'host.middleware.body_read')
+        self.host.send({'type':'result','id':meta['id']},dict(framing='sse_event',source_id=0,terminal=False,eof=True))
+        self.assertEqual(self.host.receive()[0]['type'],'end')
+        event=dict(event_id=req,request_id=req,config_revision=1,operation='generate',provider='openai',
+                   account_id=account,upstream_model=model,completed_at_ms=int(time.time()*1000),
+                   terminal=dict(outcome=outcome,send_state='sent',attempt_count=1,client_status_code=200),usage={})
+        for _ in range(2):
+            self.host.call('observer.observe',dict(event='request_completed',data=event),stage='observation',timeout_ms=1000)
+        return self.host.request('api/passive')['accounts']
+
+    def passive_schedule(self, model='gpt-6.3-astra', role='ordinary'):
+        candidate=dict(account_id='acct-test',role=role,session_bound=True,available=True,weight=1,in_flight=0,maximum_concurrency=4)
+        return self.host.call('policy.schedule_account',dict(request_id='next',attempt_index=1,provider='openai',
+                              model=model,candidates=[candidate]),stage='scheduling',timeout_ms=1000)[0]
+
+    def test_passive_stream_counter_schedule_and_restart(self):
+        self.config(triggerErrorCodes=[],passive={'enabled':True})
+        sample=self.passive_sample
+        a=sample('first')[0]
+        self.assertEqual((a['consecutive'],a['reason'],a['degraded'],a['restricted']),(1,'top_p_098',True,False))
+        self.assertEqual(a['signals']['responseModel'],'response-alias')
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        for r,options in [('failed',dict(outcome='failed')),('bad',dict(status=429)),('explicit',dict(explicit=True)),
+                          ('sol',dict(model='gpt-6.2-sol')),('unknown',dict(top=0.92))]:
+            self.assertEqual(sample(r,**options),[a])
+        self.assertEqual(sample('second')[0]['consecutive'],2)
+        normal=sample('normal',1.0)[0]
+        self.assertEqual((normal['consecutive'],normal['degraded'],normal['lastDegraded']),(0,True,False))
+        for r in ['third','fourth','fifth']: a=sample(r)[0]
+        self.assertTrue(a['restricted'])
+        self.assertEqual(self.passive_schedule(),dict(decision='delegate_filtered',exclude_account_ids=['acct-test']))
+        self.assertEqual(self.passive_schedule('gpt-image-1')['decision'],'delegate')
+        self.assertEqual(self.passive_schedule(role='pinned')['decision'],'delegate')
+        self.assertTrue(sample('normal-again',1.0)[0]['restricted'])
+        self.host.tick()
+        self.assertFalse(self.host.executions or self.host.updates)
+        state=self.host.state
+        self.assertNotIn('PRIVATE_',str(state))
+        self.host.close()
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.passive_schedule()['decision'],'delegate_filtered')
+        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='first'),ok=False)
+        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='normal-again'))
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+
+    def test_passive_http_facts_and_priority(self):
+        self.config(triggerErrorCodes=[],passive={'enabled':True,'degradedThreshold':1})
+        def sample(req,**kwargs):return self.passive_sample(req,transport='http_sse',**kwargs)[0]
+        a=sample('yes',headers={'X-Codex-Safety-Buffering-Enabled':' YES '})
+        self.assertFalse(a['degraded'])
+        self.assertEqual(sample('conflict',top=1.0,headers={'cf-ray':'redacted'}),a)
+        b=sample('no',top=1.0,headers={'x-codex-safety-buffering-enabled':'0'})
+        self.assertEqual(b['reason'],'safety_buffering_false')
+        self.assertTrue(b['restricted'])
+        self.assertEqual(sample('combined',headers={'request-id':'r'})['reason'],'safety_buffering_absent_and_top_p_098')
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_passive_sampling_mode_and_legacy_ws_trigger(self):
+        self.config(triggerErrorCodes=[],triggerWs=dict(enabled=True,consecutive=1),
+                    passive=dict(enabled=True,mode='top_p',degradedThreshold=1,restrictOnDegraded=False))
+        self.assertFalse(self.passive_sample('chosen',explicit=True))
+        self.ws('chosen')
+        self.host.tick()
+        self.assertFalse(self.host.executions)
+        a=self.passive_sample('sample',transport='http_sse',headers={'x-codex-safety-buffering-enabled':'true'})[0]
+        self.assertTrue(a['degraded'])
+        self.assertFalse(a['restricted'])
+        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertEqual(self.passive_sample('sol',model='gpt-6.1-sol',transport='http_sse',
+                          headers={'x-codex-safety-buffering-enabled':'false'}),[a])
+        self.config(passive=dict(mode='vm2api',enabled=True,degradedThreshold=2))
+        self.assertEqual(self.host.request('api/passive')['accounts'][0]['consecutive'],0)
+
+    def test_passive_disabled_internal_and_unsupported_models_pass_through(self):
+        for enabled,model,transport,session in [(False,'gpt-6.3-astra','http_sse','business'),
+                 (True,'gpt-6.3-astra','internal','business'),(True,'gpt-6.3-astra','http_sse','audio-probe-1'),
+                 (True,'gpt-6.3-astra-mini','http_sse','business')]:
+            self.config(passive=dict(enabled=enabled),triggerErrorCodes=[])
+            params=dict(settings_sources={},request_id='ignored',client_key_id='key-test',account_group_ids=[],
+                     mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='responses',
+                     transport=transport,provider='openai',model=model,account_id='acct-test',
+                     headers=[dict(name='session-id',value=list(session.encode()))])
+            i=self.host.start_call('middleware.handle',params,raw({'model':model}),stage='attempt')
+            meta,data,body=self.host.receive()
+            self.assertEqual(meta.get('method'),'host.middleware.next')
+            self.assertEqual((data['body'],body),('preserve',b''))
+            self.host.send({'type':'result','id':meta['id']},dict(response='ignored',protocol='openai',status=200,
+                          headers=[],body=dict(handle='body',framing='sse_event')))
+            self.host.send({'type':'credit','id':i,'bytes':1024,'frames':1})
+            response,_=self.host.finish_call(i,'middleware.handle')
+            self.assertEqual(response['body']['kind'],'pass_through')
+            self.assertEqual(self.host.receive()[0]['type'],'end')
+        self.assertFalse(self.host.request('api/passive')['accounts'])
+
+    def test_passive_reset_storage_failure_does_not_release_account(self):
+        self.config(triggerErrorCodes=[],passive=dict(degradedThreshold=1))
+        self.passive_sample('hit')
+        self.host.tick()
+        self.host.fail_put=lambda key,value:key[0]=='passive'
+        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='hit'),ok=False)
+        self.assertEqual(self.passive_schedule()['decision'],'delegate_filtered')
+        self.host.fail_put=None
+        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='hit'))
+        self.assertFalse(self.host.request('api/passive')['accounts'])
+
+    def test_passive_migrates_saved_active_top_p_without_sending(self):
+        self.config(triggerErrorCodes=[503],detectionMethod='audio')
+        identity=self.submit()
+        self.host.close()
+        state=self.host.state
+        old=state['control','main']['value']['config']
+        old.pop('passive',None)
+        old.update(detectionMethod='top_p',audioProbe={'durationMs':500})
+        state['jobs',identity]['value']['config'].update(detectionMethod='top_p')
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
+        self.error_log('legacy',upstreamStatusCode=503)
+        self.host.tick()
+        cfg=self.host.request('api/bootstrap')['config']
+        self.assertTrue(cfg['triggerPaused'])
+        self.assertEqual(cfg['triggerErrorCodes'],[503])
+        self.assertEqual(cfg['passive']['mode'],'top_p')
+        self.assertNotIn('audioProbe',cfg)
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'interrupted')
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_passive_top_p_upgrade_and_validation(self):
+        b=self.host.request('api/bootstrap')
+        for threshold in [0,21,1.5]:
+            self.host.request('api/config/preview',{'config':{'passive':{'degradedThreshold':threshold}}},ok=False)
+        self.host.request('api/config',{'config':{'detectionMethod':'top_p'},'revision':b['configRevision']},ok=False)
+        old={'detectionMethods':['top_p','audio'],'confirmationMethod':'top_p','autoDisable':True,
+             'schedules':[self.plan('old','group-test',detectionMethod='top_p')]}
+        cfg=self.host.request('api/config/preview',{'config':old})['config']
+        self.assertEqual(cfg['detectionMethod'],'audio')
+        self.assertTrue(cfg['triggerPaused'])
+        self.assertEqual(cfg['triggerErrorCodes'],['server_is_overloaded'])
+        self.assertNotIn('confirmationMethod',cfg)
+        self.assertFalse(cfg['autoDisable'] or cfg['schedules'][0]['schedule']['enabled'])
+        self.assertEqual(cfg['passive'],dict(enabled=True,mode='top_p',degradedThreshold=3,restrictOnDegraded=False))
+        self.assertEqual(cfg['schedules'][0]['detection']['detectionMethod'],'fingerprint')
 
     def test_overload_details_reach_jobs_and_reports(self):
         self.config(failureRetries=0)
@@ -1661,6 +1867,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(status['scheduleStates']['low']['overlap'],1)
         self.assertEqual(status['scheduleStates']['high']['submitted'],1)
         self.assertEqual(self.host.executions[0][0]['model'],'gpt-6.3-astra')
+        audio_url=self.host.executions[0][1]['input'][0]['content'][0]['audio_url']
+        with wave.open(io.BytesIO(base64.b64decode(audio_url.split(',',1)[1]))) as clip:
+            self.assertEqual(clip.getparams()[:4],(1,1,8000,80))
         due=status['scheduleStates']['high']['nextDue']
         low['schedule']['intervalMinutes']=120
         high['name']='renamed'
@@ -1670,6 +1879,7 @@ class Integration(unittest.TestCase):
         report=self.host.request('api/report?id='+status['jobs'][0]['id'])
         self.assertNotIn('schedules',report['config'])
         self.assertEqual(report['config']['failureRetries'],1)
+        self.assertNotIn('audioProbe',report['config'])
         self.assertEqual(report['plan']['name'],'high')
         self.assertIsNone(self.host.request('api/jobs')['nextDue'])
 

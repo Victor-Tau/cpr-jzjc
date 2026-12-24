@@ -39,6 +39,8 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
+      else if(input.path==='api/passive')result={accounts:[{accountId:'acct-test',requestId:'request-passive',model:'gpt-6.3-astra',at:Date.now(),reason:'top_p_098',consecutive:3,restricted:true,degraded:true,lastDegraded:true,signals:{websocket:true,topP:0.98}}],dropped:0}
+      else if(input.path==='api/passive/reset')result={ok:true}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/schedules/run'){result={matched:1,submitted:1,busy:0,overlap:0}}
@@ -310,7 +312,7 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
-  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
+  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
     await nav.getByRole('button',{name:sections[key],exact:true}).click()
@@ -321,13 +323,22 @@ try {
       el.getBoundingClientRect().top >= document.querySelector('.savebar').getBoundingClientRect().bottom,key),key)
   }
   await page.locator('section.request').waitFor()
-  await selectSection('trigger')
+  await selectSection('passive')
+  assert.equal(await page.getByLabel('连续降智阈值').inputValue(),'3')
+  await page.getByLabel('连续降智阈值').fill('4')
+  await toggleOptions('被动判定方式',['仅识别 top_p'])
+  await page.getByText('request-passive',{exact:true}).waitFor()
+  await page.screenshot({path:resolve(shots,'passive.png'),fullPage:true})
+  await page.getByRole('button',{name:'重置观测'}).click()
+  await page.getByRole('button',{name:'确认清除状态和限制'}).click()
+  await page.getByText('暂无匹配的有效观测。').waitFor()
   await page.getByText('监测上游 WebSocket 的 top_p',{exact:true}).click()
   assert.equal(await page.getByLabel('WS 监测模型').inputValue(),'gpt-6.3-astra')
   assert.equal(await page.getByLabel('触发 top_p').inputValue(),'0.98')
   assert.equal(await page.getByLabel('连续命中次数').inputValue(),'2')
   await page.getByLabel('触发 top_p').fill('0.97')
   await page.getByLabel('连续命中次数').fill('1')
+  await selectSection('trigger')
   await toggleOptions('日志触发订阅筛选',['team','free'])
   await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
   await toggleOptions('检测前移入待测试分组',['测试组'])
@@ -355,6 +366,8 @@ try {
   await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
   await selectSection('request')
   await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
+  assert.equal(await page.getByLabel('音频时长（毫秒）',{exact:true}).count(),0)
+  await page.getByText(/10 ms 的 demo.wav/).waitFor()
   assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
   await selectSection('rules')
   await fingerprint.click()
@@ -392,6 +405,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.timeoutSeconds),3600)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.failureRetries),99)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.passive),{enabled:true,mode:'top_p',degradedThreshold:4,restrictOnDegraded:true})
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerWs),{enabled:true,model:'gpt-6.3-astra',topP:0.97,consecutive:1})
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
@@ -468,9 +482,10 @@ try {
   await page.locator('.plan-tab').filter({hasText:'降智检测'}).click()
 
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
-  await page.getByRole('button',{name:'top_p 检测',exact:true}).click()
+  assert.equal(await page.getByRole('button',{name:'top_p 检测',exact:true}).count(),0)
   await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
   await toggleOptions('确认降智前的复检方法',['指纹检测'])
+  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
   await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
   // The copied plan already carries 正常组; toggling it here would clear it.
@@ -480,8 +495,9 @@ try {
   assert.notEqual(plans[0].id,plans[1].id)
   assert.equal(plans[1].autoRestore,true)
   assert.equal(plans[1].detection.detectionMethod,'audio')
-  assert.deepEqual(plans[1].detection.detectionMethods,['audio','fingerprint','top_p'])
+  assert.deepEqual(plans[1].detection.detectionMethods,['audio','fingerprint'])
   assert.equal(plans[1].detection.confirmationMethod,'fingerprint')
+  assert.equal(plans[1].detection.audioProbe,undefined)
   assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
@@ -561,11 +577,27 @@ try {
   await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
   await reportDialog.getByText('配置快照与版本',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/audio_too_short/)
+  assert.match(await reportDialog.innerText(),/demo.wav · 10 ms/)
   assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const r=window.__fixture.report
+    r.verdict=r.rounds[0].verdict='degraded'
+    r.rounds[0].audio='not_detected'
+    r.attempts[0].diagnostics={method:'audio',audio:'not_detected',kind:'audio',topP:0.98,
+      outputBytes:4,receivedBytes:8806,elapsedMs:1200,budgetMs:60000}
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  assert.match(await reportDialog.innerText(),/模型回复 NONE，未识别到音频附件/)
+  await reportDialog.getByText('请求记录（1）',{exact:true}).click()
+  assert.match(await reportDialog.innerText(),/正文 4 B · 流数据 8\.6 KB/)
   await page.keyboard.press('Escape')
   await page.evaluate(()=>{
     const f=window.__fixture
     const r=f.report
+    r.attempts=f.originalReport.attempts
+    r.verdict=f.originalReport.verdict
     r.config={...f.originalReport.config,detectionMethod:'top_p',detectionMethods:['top_p','audio'],confirmationMethod:'audio',requestModel:'gpt-6.3-astra'}
     r.rounds=[{...r.rounds[0],method:'top_p',audio:undefined,topP:0.98,verdict:'degraded'}]
     r.methodResults=[{method:'top_p',confirmation:false,verdict:'degraded',message:'命中降智信号'}]

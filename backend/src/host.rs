@@ -571,9 +571,6 @@ fn model_execute_request(account_id: &str, key_id: &str, model: &str) -> ModelEx
     }
 }
 
-// The repository's deterministic 10 ms, 8 kHz mono sample.
-const AUDIO_PROBE_WAV: &str = "UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAAB0aImYkIaSjX2gcWh/cJyRY4N4jGRza45qZY1xkWFpk5tzlZqNe315f51pmXWEk4eenZZri2hxZJJ0n5hyeW+HimGGgImAnoZzhHVtbHWXmg==";
-
 // A generic invalid_value can refer to any parameter. Only match the model's
 // explicit modality rejection or the specific short-clip validation result.
 fn audio_error(code: Option<&str>, message: &str) -> Option<AudioSignal> {
@@ -648,35 +645,6 @@ pub async fn execute(
     } else {
         crate::domain::ASTRA_MODEL
     };
-    let body = if method == DetectionMethod::Audio {
-        json!({
-            "model": model,
-            "input": [{"role":"user","content":[
-                {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{AUDIO_PROBE_WAV}")},
-                {"type":"input_text","text":prompt}
-            ]}],
-            "instructions": "Answer concisely.",
-            "stream": true,
-            "store": false
-        })
-    } else if method == DetectionMethod::TopP {
-        json!({
-            "model": model,
-            "input": [{"role":"user","content":[{"type":"input_text","text":prompt}]}],
-            "reasoning": {"effort":"low"},
-            "stream": true,
-            "store": false
-        })
-    } else {
-        let mut body = json!({"model":model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
-        if let Some(t) = cfg.temperature {
-            body["temperature"] = json!(t);
-        }
-        if !cfg.reasoning_effort.is_empty() {
-            body["reasoning"] = json!({"effort":cfg.reasoning_effort});
-        }
-        body
-    };
     let mut stream = None;
     let mut request_id = None;
     let started = tokio::time::Instant::now();
@@ -697,6 +665,29 @@ pub async fn execute(
             .min(u128::from(u64::MAX)) as u64
     });
     let request = async {
+        let body = if method == DetectionMethod::Audio {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let wav = STANDARD.encode(include_bytes!("../../demo.wav"));
+            json!({
+                "model": model,
+                "input": [{"role":"user","content":[
+                    {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{wav}")},
+                    {"type":"input_text","text":prompt}
+                ]}],
+                "instructions": "Answer concisely.",
+                "stream": true,
+                "store": false
+            })
+        } else {
+            let mut body = json!({"model":model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
+            if let Some(t) = cfg.temperature {
+                body["temperature"] = json!(t);
+            }
+            if !cfg.reasoning_effort.is_empty() {
+                body["reasoning"] = json!({"effort":cfg.reasoning_effort});
+            }
+            body
+        };
         let r = host
             .call(
                 "host.model.execute_stream",
@@ -812,14 +803,16 @@ pub async fn execute(
     if method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
         let signal = match &result {
             Ok(Err(e)) => response.audio.or_else(|| audio_fault(e)),
-            Ok(Ok(()))
-                if kind == "completed"
-                    && response
-                        .text()
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("AUDIO")) =>
-            {
-                Some(AudioSignal::Accepted)
-            }
+            Ok(Ok(())) if kind == "completed" => response.text().and_then(|text| {
+                let reply = text.trim();
+                if reply.eq_ignore_ascii_case("AUDIO") {
+                    Some(AudioSignal::Accepted)
+                } else if reply.eq_ignore_ascii_case("NONE") {
+                    Some(AudioSignal::NotDetected)
+                } else {
+                    None
+                }
+            }),
             _ => None,
         };
         if let Some(signal) = signal {
@@ -834,13 +827,6 @@ pub async fn execute(
                 },
             });
         }
-    }
-    if method == DetectionMethod::TopP && kind == "completed" && !progress.is_cancelled(&job.id) {
-        return Ok(ExecutionResult {
-            request_id,
-            text: None,
-            diagnostics,
-        });
     }
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
@@ -1034,6 +1020,13 @@ impl StreamResponse {
             "response.completed" | "response.incomplete" => {
                 self.snapshot(&value["response"]);
                 if value["type"] == "response.completed" {
+                    if value["response"]["status"]
+                        .as_str()
+                        .is_some_and(|s| s != "completed")
+                        || !value["response"]["error"].is_null()
+                    {
+                        return Err(fault("模型未完整结束 upstream_error"));
+                    }
                     self.top_p = value
                         .pointer("/response/top_p")
                         .and_then(Value::as_f64)

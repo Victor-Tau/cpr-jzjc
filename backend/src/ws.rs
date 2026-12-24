@@ -40,6 +40,20 @@ struct State {
     pending: BTreeMap<String, RequestLog>,
     last_at: Option<u64>,
 }
+impl State {
+    fn remember(&mut self, request: &str) {
+        if self.recent.contains(request) {
+            return;
+        }
+        if self.order.len() >= LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.recent.remove(&old);
+        }
+        self.recent.insert(request.into());
+        self.order.push_back(request.into());
+    }
+}
 struct Sample {
     account: String,
     request: String,
@@ -55,6 +69,16 @@ impl Monitor {
             *state = State::default();
         }
         state.rule = Some(rule.clone());
+    }
+
+    // Only attempt middleware can tell if the caller supplied top_p.
+    pub fn ignore(&self, request: &str) {
+        if request.len() <= 256 {
+            let mut s = self.0.lock().unwrap();
+            if s.rule.as_ref().is_none_or(|rule| rule.enabled) {
+                s.remember(request);
+            }
+        }
     }
 
     pub fn observe(&self, event: &WebSocketResponse, payload: &[u8]) {
@@ -108,13 +132,7 @@ impl Monitor {
             return;
         }
         let value = frame.response.top_p.or(s.created.remove(&key));
-        if s.order.len() >= LIMIT
-            && let Some(old) = s.order.pop_front()
-        {
-            s.recent.remove(&old);
-        }
-        s.recent.insert(event.request_id.clone());
-        s.order.push_back(event.request_id.clone());
+        s.remember(&event.request_id);
         if s.completed.len() >= LIMIT {
             s.completed.pop_front();
             s.streaks.clear();
