@@ -18,6 +18,7 @@ export interface PassiveRule {
 export interface PassiveAccount {
   accountId: string; requestId: string; model: string; at: number; reason: string
   matched: boolean | null; inScope: boolean
+  normalCount: number; abnormalCount: number
   signals: { websocket: boolean; safety: boolean | null; trustedHttp: boolean; topP: number | null; explicit: boolean; responseModel?: string; fasterModel?: string }
 }
 export interface PassiveStatus { accounts: PassiveAccount[]; dropped: number; scopePending?: boolean }

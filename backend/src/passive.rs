@@ -389,6 +389,11 @@ struct Slot {
     // Old observations have no rule match and must never trigger a job.
     #[serde(default)]
     matched: Option<bool>,
+    // Older slots may include standalone searches. Start their counts at zero.
+    #[serde(default)]
+    normal_count: u64,
+    #[serde(default)]
+    abnormal_count: u64,
 }
 #[derive(Default)]
 struct Bucket {
@@ -442,10 +447,25 @@ impl State {
             self.buckets.push(Bucket::default());
         }
         let b = &mut self.buckets[index];
-        let prev = b.slots.get(id);
-        if prev.is_some_and(|p| p.request_id == request || p.at > at) {
-            return;
-        }
+        let (normal_count, abnormal_count) = if let Some(prev) = b.slots.get_mut(id) {
+            if prev.request_id == request {
+                return;
+            }
+            let count = if hit {
+                &mut prev.abnormal_count
+            } else {
+                &mut prev.normal_count
+            };
+            *count = count.saturating_add(1);
+            // Count late completions without replacing newer data or scheduling a stale hit.
+            if prev.at > at {
+                b.revision += 1;
+                return;
+            }
+            (prev.normal_count, prev.abnormal_count)
+        } else {
+            (u64::from(!hit), u64::from(hit))
+        };
         if hit {
             let transport = if signals.websocket {
                 "WebSocket"
@@ -485,6 +505,8 @@ impl State {
             signals,
             reason: reason.into(),
             matched: Some(hit),
+            normal_count,
+            abnormal_count,
         };
         b.slots.insert(id.into(), slot);
         b.revision += 1;
@@ -691,7 +713,9 @@ impl Monitor {
         call: RequestCall,
     ) -> Result<MiddlewareResponse, PluginFault> {
         let head = &call.request.head;
-        if head.provider.as_deref() != Some("openai") {
+        // Standalone search can carry a generation model and generic HTTP
+        // headers without any generation-specific Safety or top_p signals.
+        if head.provider.as_deref() != Some("openai") || head.operation != "generate" {
             return call.next.run(call.request).await;
         }
         let skip = head.transport == MiddlewareTransport::Internal
@@ -818,6 +842,7 @@ impl Monitor {
         };
         if !attempt.valid
             || attempt.epoch != s.epoch
+            || event.operation != "generate"
             || event.terminal.outcome != RequestOutcome::Succeeded
             || event
                 .terminal
@@ -852,6 +877,32 @@ mod tests {
             name: name.into(),
             value: value.as_bytes().to_vec(),
         }
+    }
+    #[test]
+    fn late_observation_counts_without_replacing_or_retriggering() {
+        let mut state = State {
+            settings: Some(Settings {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (request, at, enabled) in [("new", 2, true), ("new", 2, true), ("old", 1, false)] {
+            state.record(
+                "account",
+                request,
+                at,
+                ASTRA.into(),
+                Signals {
+                    safety: Some(enabled),
+                    ..Default::default()
+                },
+            );
+        }
+        let latest = &state.buckets[0].slots["account"];
+        assert_eq!(latest.request_id, "new");
+        assert_eq!((latest.normal_count, latest.abnormal_count), (1, 1));
+        assert!(state.hits.is_empty());
     }
     #[test]
     fn model_rules_and_overrides() {

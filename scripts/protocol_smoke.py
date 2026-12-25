@@ -923,7 +923,8 @@ class Integration(unittest.TestCase):
             self.assertEqual(self.host.disable_calls,0)
 
     def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
-                       headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False):
+                       headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False,
+                       completed_operation='generate'):
         # Run the actual SDK continuation and stream with source facts and credit.
         request={'model':'client-alias','input':'PRIVATE_PROMPT'}
         if explicit: request['top_p']=0.98
@@ -964,7 +965,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(meta['method'],'host.middleware.body_read')
         self.host.send({'type':'result','id':meta['id']},dict(framing='sse_event',source_id=0,terminal=False,eof=True))
         self.assertEqual(self.host.receive()[0]['type'],'end')
-        event=dict(event_id=req,request_id=req,config_revision=1,operation='generate',provider='openai',
+        event=dict(event_id=req,request_id=req,config_revision=1,operation=completed_operation,provider='openai',
                    account_id=account,upstream_model=model,completed_at_ms=int(time.time()*1000),
                    terminal=dict(outcome=outcome,send_state='sent',attempt_count=1,client_status_code=200),usage={})
         for _ in range(2):
@@ -1088,25 +1089,69 @@ class Integration(unittest.TestCase):
         self.host.tick()
         self.assertFalse(self.host.executions)
 
+    def assert_passive_pass_through(self,operation,endpoint,transport,model,session='business'):
+        head=dict(settings_sources={},request_id=operation,client_key_id='key-test',account_group_ids=[],
+                  mount='attempt',attempt_index=1,operation=operation,protocol='openai',endpoint=endpoint,
+                  transport=transport,provider='openai',model=model,account_id='acct-test',
+                  headers=[dict(name='session-id',value=list(session.encode()))])
+        i=self.host.start_call('middleware.handle',head,raw({'model':model}),stage='attempt')
+        meta,data,body=self.host.receive()
+        self.assertEqual(meta.get('method'),'host.middleware.next')
+        self.assertEqual((data['body'],data['header_mutations'],body),('preserve',[],b''))
+        headers=[dict(name=k,value=list(b'test')) for k in ('cf-ray','x-oai-request-id')]
+        framing='json_document' if transport=='http_json' else 'sse_event'
+        self.host.send({'type':'result','id':meta['id']},dict(response=operation,protocol='openai',status=200,
+                       headers=headers,body=dict(handle='body',framing=framing)))
+        self.host.send({'type':'credit','id':i,'bytes':1024,'frames':1})
+        response,_=self.host.finish_call(i,'middleware.handle')
+        self.assertEqual(response['body']['kind'],'pass_through',operation)
+        self.assertEqual(self.host.receive()[0]['type'],'end')
+
+    def test_passive_skips_non_generation_operations(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
+        previous=self.passive_sample('normal',top=1.0)
+        self.assertFalse(previous[0]['matched'])
+        for operation in ('search','count_tokens','generate_image','provider_http','query'):
+            endpoint='/v1/alpha/search' if operation=='search' else '/v1/responses'
+            self.assert_passive_pass_through(operation,endpoint,'http_json','gpt-6.3-astra')
+        self.assertEqual(self.host.request('api/passive')['accounts'],previous)
+        self.host.tick(2)
+        self.assertFalse(self.host.request('api/jobs')['jobs'] or self.host.executions)
+
+    def test_passive_rejects_non_generation_completion(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
+        self.assertFalse(self.passive_sample('mismatch',completed_operation='search'))
+        self.host.tick(2)
+        self.assertFalse(self.host.request('api/jobs')['jobs'] or self.host.executions)
+
+    def test_passive_counts_valid_observations_per_account(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
+        def counts():
+            return {a['accountId']:(a['normalCount'],a['abnormalCount'])
+                    for a in self.host.request('api/passive')['accounts']}
+        # passive_sample delivers each completion twice.
+        self.passive_sample('normal',top=1.0)
+        self.passive_sample('failed',outcome='failed')
+        self.passive_sample('ignored',explicit=True)
+        self.passive_sample('hit',transport='http_sse',headers={'cf-ray':'test'})
+        self.passive_sample('hit-again')
+        self.passive_sample('other',account='acct-other',top=1.0)
+        expected={'acct-test':(1,2),'acct-other':(1,0)}
+        self.assertEqual(counts(),expected)
+        self.host.tick(2)
+        self.host.close()
+        self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
+        self.assertEqual(counts(),expected)
+        self.host.request('api/passive/reset',dict(accountId='acct-test',requestId='hit-again'))
+        self.passive_sample('new')
+        self.assertEqual(counts(),{'acct-test':(0,1),'acct-other':(1,0)})
+
     def test_passive_disabled_internal_and_unsupported_models_pass_through(self):
         for enabled,model,transport,session in [(False,'gpt-6.3-astra','http_sse','business'),
                  (True,'gpt-6.3-astra','internal','business'),(True,'gpt-6.3-astra','http_sse','audio-probe-1'),
                  (True,'gpt-6.3-astra-mini','http_sse','business')]:
             self.config(passive=dict(enabled=enabled),triggerErrorCodes=[])
-            params=dict(settings_sources={},request_id='ignored',client_key_id='key-test',account_group_ids=[],
-                     mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='responses',
-                     transport=transport,provider='openai',model=model,account_id='acct-test',
-                     headers=[dict(name='session-id',value=list(session.encode()))])
-            i=self.host.start_call('middleware.handle',params,raw({'model':model}),stage='attempt')
-            meta,data,body=self.host.receive()
-            self.assertEqual(meta.get('method'),'host.middleware.next')
-            self.assertEqual((data['body'],body),('preserve',b''))
-            self.host.send({'type':'result','id':meta['id']},dict(response='ignored',protocol='openai',status=200,
-                          headers=[],body=dict(handle='body',framing='sse_event')))
-            self.host.send({'type':'credit','id':i,'bytes':1024,'frames':1})
-            response,_=self.host.finish_call(i,'middleware.handle')
-            self.assertEqual(response['body']['kind'],'pass_through')
-            self.assertEqual(self.host.receive()[0]['type'],'end')
+            self.assert_passive_pass_through('generate','responses',transport,model,session)
         self.assertFalse(self.host.request('api/passive')['accounts'])
 
     def test_passive_reset_storage_failure_preserves_observation(self):
@@ -1232,6 +1277,7 @@ class Integration(unittest.TestCase):
         self.assertNotIn('mode',passive)
         a=self.host.request('api/passive')['accounts'][0]
         self.assertIsNone(a['matched'])
+        self.assertEqual((a['normalCount'],a['abnormalCount']),(0,0))
         self.assertNotIn('restricted',a)
         self.config(passive=dict(passive,enabled=True))
         self.host.tick()

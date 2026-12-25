@@ -40,7 +40,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
-      else if(input.path==='api/passive')result={accounts:Array.from({length:65},(_,i)=>({accountId:i?'sample-'+i:'acct-test',requestId:i?'request-'+i:'request-passive',model:'gpt-6.3-astra',at:Date.now()-i*1000,reason:i===1?'Safety 已开启':'top_p 命中',matched:i===2?null:i!==1,inScope:i!==3,signals:{websocket:i!==1,topP:0.98,explicit:i===1,safety:i===1?true:null}})),dropped:0}
+      else if(input.path==='api/passive')result={accounts:Array.from({length:65},(_,i)=>({accountId:i?'sample-'+i:'acct-test',requestId:i?'request-'+i:'request-passive',model:'gpt-6.3-astra',at:Date.now()-i*1000,reason:i===1?'Safety 已开启':'top_p 命中',normalCount:i===2?0:i===4?123456:120-i,abnormalCount:i===2||i===1?0:3+i,matched:i===2?null:i!==1,inScope:i!==3,signals:{websocket:i!==1,topP:0.98,explicit:i===1,safety:i===1?true:null}})),dropped:0}
       else if(input.path==='api/passive/reset')result={ok:true}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
@@ -100,11 +100,22 @@ try {
   const list=page.getByRole('region',{name:'账户观测列表'})
   await list.waitFor()
   assert.equal(await list.locator('article').count(),20)
+  assert.deepEqual((await list.locator('.captions span').allTextContents()).slice(2,4),['请求数','协议'])
+  const requests=list.locator('.request-count').first()
+  assert.equal(await requests.textContent(),'123/120/3')
+  assert.equal(await requests.getAttribute('aria-label'),'总请求数 123，正常 120，异常 3')
+  assert.deepEqual(await requests.locator('span').evaluateAll(nodes=>nodes.map(n=>getComputedStyle(n).color)),
+    await page.evaluate(()=>['--label-2','--green-text','--red-text'].map(name=>{
+      const el=document.createElement('span');el.style.color='var('+name+')';document.body.append(el)
+      const color=getComputedStyle(el).color;el.remove();return color
+    })))
   await list.locator('.row').first().click()
   await list.getByText('request-passive',{exact:true}).waitFor()
   await list.getByText('WS 只看 top_p，不检查安全缓冲。',{exact:true}).first().waitFor()
-  for (const width of [1440,390,320]) {
+  for (const width of [1440,1100,840,390,320]) {
     await page.setViewportSize({width,height:900})
+    assert.ok(await requests.isVisible())
+    assert.ok(await requests.evaluate(el=>el.getBoundingClientRect().right<=el.nextElementSibling.getBoundingClientRect().left))
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'observations overflow at '+width)
     await page.screenshot({path:resolve(shots,'requests-'+width+'.png'),animations:'disabled'})
   }
