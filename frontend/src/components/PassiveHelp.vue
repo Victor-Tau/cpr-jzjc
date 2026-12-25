@@ -2,17 +2,10 @@
 import { ref } from 'vue'
 import { BookOpen } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
-import { ZDialog } from '@codex-proxy/ui/dialog'
-import { measureVisibleArea, useVisibleArea } from '../visible-area'
+import ViewportDialog from './ViewportDialog.vue'
 
 defineProps<{ cooldown: number }>()
 const open = ref(false)
-useVisibleArea(open)
-async function showHelp() {
-  await measureVisibleArea()
-  open.value = true
-}
-
 // The table describes the shipped presets, not a verdict on any account.
 const matrix = [
   { protocol: 'HTTP', condition: '安全缓冲已开启，任何 top_p', astra: false, sol: false },
@@ -27,10 +20,10 @@ const matrix = [
 </script>
 
 <template>
-  <button class="guide-button" type="button" aria-haspopup="dialog" @click="showHelp">
+  <button class="guide-button" type="button" aria-haspopup="dialog" @click="open = true">
     <BookOpen :size="15" aria-hidden="true" />使用说明
   </button>
-  <ZDialog v-model="open" title="被动检测使用说明" width="44rem" destroy-on-close>
+  <ViewportDialog v-model="open" title="被动检测使用说明" width="44rem" destroy-on-close>
     <div class="guide">
       <p class="lead"><strong>命中只表示需要复测。</strong>插件从日常请求中找出可疑信号，再用你在「降智检测」中选择的方法主动复测。最终结果请看「检测历史」。</p>
       <section>
@@ -68,7 +61,7 @@ const matrix = [
       </section>
     </div>
     <template #footer><ZButton type="primary" @click="open=false">知道了</ZButton></template>
-  </ZDialog>
+  </ViewportDialog>
 </template>
 
 <style scoped>

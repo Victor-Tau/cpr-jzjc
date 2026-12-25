@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
+import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, Radio, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZTable, type TableColumn, type TableSort } from '@codex-proxy/ui/table'
 import { ZPagination } from '@codex-proxy/ui/pagination'
-import { ZDialog } from '@codex-proxy/ui/dialog'
+import ViewportDialog from './components/ViewportDialog.vue'
+import Observations from './components/Observations.vue'
 import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
 import { normalGroups } from './schedules'
@@ -16,7 +17,7 @@ import TriggerDetails from './components/TriggerDetails.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
-import { measureVisibleArea, useVisibleArea } from './visible-area'
+import { useVisibleArea } from './visible-area'
 import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from './types'
 import type { Account, AudioSignal, Banks, Config, DetectionConfig, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
 
@@ -26,7 +27,7 @@ type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
 const tab = ref('accounts'), loading = ref(true), busy = ref(false), error = ref(''), notice = ref('')
 // Which action is running, so only the control that started it shows a spinner.
 const pending = ref(''), loadFailed = ref(false), scrolled = ref(false)
-const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }]
+const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }, { key:'observations', label:'请求观测', icon:Radio }]
 const tabIndex = computed(() => Math.max(0, tabs.findIndex(t => t.key === tab.value)))
 const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
@@ -35,6 +36,12 @@ const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsK
 const errorTrigger = ref<ErrorTrigger>()
 const lastHit = ref<ErrorTrigger>()
 const hitOpen = ref(false)
+const timeOfDay = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const hitField = computed(() => {
+  const code = errorTrigger.value?.matchedCode
+  if (typeof code === 'number') return 'HTTP ' + code
+  return code?.replace(/^(HTTP|WebSocket|WS) · /, '').replace(/ 命中$/, '') || '—'
+})
 function showLastHit() {
   if (!errorTrigger.value?.matchedAt) return
   lastHit.value = { ...errorTrigger.value }
@@ -383,7 +390,6 @@ async function retryLoad() { error.value=''; await load(); schedulePoll(0) }
 async function openSubmit(ids:string[]) {
   if (busy.value) return
   if (config.value?.skipDetectConfirm) { confirmIds.value=ids; await submit(); return }
-  await measureVisibleArea()
   confirmIds.value=ids; muteTouched.value=false; confirmOpen.value=true
 }
 async function toggleConfirm() {
@@ -429,10 +435,10 @@ async function downgrade() {
   }, 'downgrade')
 }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }, 'bank:'+operation) }
-async function openReport(id:string) { await action(async () => { const next=await api.report(id); await measureVisibleArea(); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
+async function openReport(id:string) { await action(async () => { const next=await api.report(id); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
 async function cancel(id?:string, source?:'manual'|'schedule'|'error_code'|'passive') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
 async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }, 'delete:'+id) }
-async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.value=ids; deleteOpen.value=true }
+function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
@@ -443,7 +449,7 @@ const processingAccounts = computed(() => new Set(jobs.value.filter(j => !histor
 const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
 type MoveGroup = 'normal' | 'degraded'
 const moveOpen = ref(false)
-useVisibleArea(computed(() => confirmOpen.value || reportOpen.value || deleteOpen.value || moveOpen.value || !!error.value || !!notice.value))
+useVisibleArea(computed(() => !!error.value || !!notice.value))
 const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number }>()
 const moveOptions = computed(() => ([
   { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
@@ -456,8 +462,7 @@ const moveOptions = computed(() => ([
     hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
   }
 }))
-async function openMove(group: MoveGroup, target: string[], rows: Account[]) {
-  await measureVisibleArea()
+function openMove(group: MoveGroup, target: string[], rows: Account[]) {
   pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
   moveOpen.value = true
 }
@@ -568,10 +573,17 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template v-if="errorTrigger?.enabled">
             <span class="ov-value ov-codes" title="命中任一条件时自动检测对应账户"><span v-if="errorTrigger.passive" class="code-chip">被动检测</span><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
-            <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
+            <span class="ov-foot trigger-stats tabular">
+              <span :title="date(errorTrigger.matchedAt)">最近触发 <b>{{ errorTrigger.matchedAt ? timeOfDay.format(errorTrigger.matchedAt) : '—' }}</b></span>
+              <span>累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
+            </span>
             <button v-if="errorTrigger.matchedAt" type="button" class="ov-foot last-hit"
               aria-haspopup="dialog" :title="`${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}`"
-              @click="showLastHit">最近命中 <b>{{ when(errorTrigger.matchedAt) }}</b><ChevronRight :size="13" aria-hidden="true" /></button>
+              @click="showLastHit">
+              <span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span>
+              <span class="hit-field">{{ hitField }}</span>
+              <ChevronRight :size="13" aria-hidden="true" />
+            </button>
             <span v-else class="ov-foot">暂无命中记录</span>
           </template>
           <template v-else>
@@ -740,16 +752,18 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       </section>
     </div>
 
-    <ZDialog v-model="hitOpen" title="最近命中" width="25rem">
+    <Observations v-else-if="tab==='observations'" :accounts="accounts" :error-trigger="errorTrigger" @error="error=$event" />
+
+    <ViewportDialog v-model="hitOpen" title="最近命中" width="25rem">
       <dl v-if="lastHit" class="rpt-kv">
         <div><dt>账户</dt><dd class="selectable">{{ lastHit.matchedAccount || '—' }}</dd></div>
         <div><dt>命中条件</dt><dd class="selectable">{{ lastHit.matchedCode ?? '—' }}</dd></div>
         <div><dt>命中时间</dt><dd>{{ date(lastHit.matchedAt) }}</dd></div>
       </dl>
       <template #footer><ZButton @click="hitOpen=false">关闭</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
         <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
         <div class="dlg-accounts">
@@ -760,9 +774,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部原分组，调度状态保持不变。</span></div>
       </div>
       <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='move-selected'" :disabled="busy" @click="moveSelected">确认移组</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
       <div class="dlg">
         <div class="dlg-summary">
           <div class="dlg-count"><b class="tabular">{{ confirmIds.length }}</b><span>个账户</span></div>
@@ -780,17 +794,17 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
       <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
       <div class="dlg">
         <div class="dlg-lead">确定删除已选的 <b class="tabular">{{ deleteIds.length }}</b> 条检测记录？</div>
         <ul class="dlg-notes"><li>只删除历史与报告，不会恢复已停用账户，也不会改变账户分组或调度状态。</li><li>正在执行或等待关闭调度、移组的记录不会被删除。</li></ul>
       </div>
       <template #footer><ZButton :disabled="busy" @click="deleteOpen=false">取消</ZButton><ZButton type="danger" :loading="pending==='delete-selected'" :disabled="busy" @click="removeSelected">删除 {{ deleteIds.length }} 条</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="reportOpen" title="检测报告" width="60rem">
+    <ViewportDialog v-model="reportOpen" title="检测报告" width="60rem">
       <div v-if="report" class="rpt">
         <section class="rpt-summary">
           <div class="rpt-who">
@@ -896,6 +910,6 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </details>
         </div>
       </div>
-    </ZDialog>
+    </ViewportDialog>
   </main>
 </template>

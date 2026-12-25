@@ -14,7 +14,7 @@ import { createRequestId } from '../request-id'
 import { emptySchedule, matchesSchedule, normalizeSchedules, period, useNormalGroupList } from '../schedules'
 import { api, date, statusLabels } from '../api'
 import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from '../types'
-import type { PassiveRule, PassiveStatus, PassiveAccount, Account, Bank, Banks, Config, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
+import type { PassiveRule, Account, Bank, Banks, Config, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
 const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
@@ -86,15 +86,6 @@ function parseAliases(text: string): Record<string, string> | null {
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
 const passive = computed(() => cfg.value.passive!)
-const observations = ref<PassiveStatus>({accounts:[], dropped:0})
-const refreshing = ref(false)
-const resetting = ref('')
-const observedFilter = ref('')
-const observedLimit = ref(30)
-const accountNames = computed(() => new Map(props.accounts.map(a => [a.id, a.email || a.name])))
-const observed = computed(() => observations.value.accounts.filter(a =>
-  [a.accountId, a.model, a.requestId, accountNames.value.get(a.accountId)].join(' ').toLowerCase().includes(observedFilter.value.trim().toLowerCase())
-).sort((a,b)=>Number(b.inScope)-Number(a.inScope)||b.at-a.at))
 const safetyOptions = [
   {value:'auto',label:'自动（推荐）'},
   {value:'disabled',label:'关闭时复测'},
@@ -127,34 +118,6 @@ const passiveError = computed(() => {
   if (p.enabled && !cfg.value.keyId) return '请先在「检测请求」中选择计量 Key。'
   return ''
 })
-function showMoreObservations(event:Event) {
-  const list = event.currentTarget as HTMLElement
-  if (observedLimit.value < observed.value.length && list.scrollHeight-list.scrollTop-list.clientHeight < 120) observedLimit.value+=30
-}
-watch(observedFilter,()=>{observedLimit.value=30; resetting.value=''})
-const passiveReasons: Record<string,string> = {
-  'top_p 命中':'采样值符合复测条件', 'top_p 未命中':'采样值不符合复测条件',
-  'Safety 已开启':'安全缓冲已开启', 'Safety 已关闭':'安全缓冲已关闭',
-  'Safety 缺失':'上游没有返回安全缓冲标记', 'Safety 缺失且 top_p 命中':'缺少安全缓冲标记，采样值也符合复测条件',
-  'HTTP 条件未命中':'HTTP 信号不符合复测条件',
-  safety_buffering_enabled:'安全缓冲已开启', safety_buffering_false:'安全缓冲已关闭',
-  safety_buffering_absent:'有上游 HTTP 头，缺少安全缓冲信号',
-  safety_buffering_absent_and_top_p_098:'缺少安全缓冲信号且 top_p 接近 0.98',
-  top_p_098:'top_p 接近 0.98', top_p_1_0:'top_p 接近 1.0',
-}
-async function refreshPassive(reset?:PassiveAccount) {
-  if (refreshing.value) return
-  refreshing.value=true
-  try {
-    if (reset) {
-      await api.resetPassive(reset.accountId,reset.requestId)
-      observations.value.accounts = observations.value.accounts.filter(a => a.accountId !== reset.accountId)
-    } else observations.value = await api.passive()
-    resetting.value=''
-  } catch (e) { emit('error',(e as Error).message) }
-  finally { refreshing.value=false }
-}
-watch(currentSection,key=>{ if(key==='passive') void refreshPassive() },{immediate:true})
 const confirmBeforeDetect = computed({ get: () => !cfg.value.skipDetectConfirm, set: on => { cfg.value.skipDetectConfirm = !on } })
 const editingId = ref<string|null>(null)
 const editing = computed(() => cfg.value.schedules?.find(p => p.id === editingId.value))
@@ -428,7 +391,7 @@ function save() {
     <header ref="savebar" class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
-        <p>手动、被动、日志和定时检测共用一个检测进程。保存后对新任务生效。</p>
+        <p>保存后对新任务生效。</p>
       </div>
       <div class="savebar-actions">
         <span class="save-state" aria-live="polite"><Transition name="ui-fade" mode="out-in"><span v-if="dirty" key="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else key="saved" class="saved"><Check :size="14" aria-hidden="true" />已保存</span></Transition></span>
@@ -571,7 +534,7 @@ function save() {
     <!-- 1. Request -->
     <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3></div></div>
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
@@ -772,37 +735,6 @@ function save() {
         </div>
       </div>
       <p v-if="passiveError" role="alert" class="help text-danger">{{ passiveError }}</p>
-      <div class="plan-line">
-        <strong>账户观测 · {{ observations.accounts.length }}</strong>
-        <ZButton size="small" :loading="refreshing" @click="refreshPassive()"><template #icon><RefreshCw :size="14" /></template>刷新观测</ZButton>
-      </div>
-      <p v-if="errorTrigger?.passive && errorTrigger.error" class="help text-danger">{{ errorTrigger.error }}</p>
-      <p v-if="observations.scopePending" class="help text-danger">暂时无法读取账户列表，稍后会自动重试。</p>
-      <p v-if="observations.dropped" class="help text-danger">缓存已满，已跳过 {{ observations.dropped }} 条观测。</p>
-      <ZInput v-if="observations.accounts.length" v-model="observedFilter" aria-label="筛选被动观测" placeholder="搜索账户、模型或请求 ID" />
-      <p v-if="!observed.length" class="help">{{ observedFilter ? '没有找到匹配的记录。' : '暂无记录。收到符合规则的请求后，点击「刷新观测」查看。' }}</p>
-      <div v-else :key="observedFilter" class="observations" role="region" aria-label="账户观测列表" tabindex="0" @scroll="showMoreObservations">
-        <details v-for="a in observed.slice(0,observedLimit)" :key="a.accountId" class="observation">
-          <summary>
-            <ChevronDown :size="14" />
-            <strong>{{ accountNames.get(a.accountId) || a.accountId }}</strong>
-            <span class="pill sm" :class="a.matched && a.inScope ? 'tone-warning':'tone-neutral'">{{ !a.inScope ? '范围外' : a.matched == null ? '旧观测' : a.matched ? '命中' : '未命中' }}</span>
-            <span class="help observation-meta">{{ a.model }} · {{ a.signals.websocket ? 'WS' : 'HTTP' }} · {{ date(a.at) }}</span>
-          </summary>
-          <div class="observation-body">
-            <span>{{ passiveReasons[a.reason] || a.reason }} · top_p = {{ a.signals.topP ?? '未返回' }}{{ a.signals.explicit ? '（由客户端指定，不参与判断）' : '' }}</span>
-            <span v-if="a.signals.websocket">WS 只看 top_p，不检查安全缓冲。</span>
-            <span v-else>HTTP 安全缓冲（Safety Buffering）{{ a.signals.safety == null ? (a.signals.trustedHttp ? '未返回' : '无法确认') : a.signals.safety ? '已开启' : '已关闭' }}</span>
-            <div class="plan-line"><span class="mono">{{ a.requestId }}</span>
-              <template v-if="resetting===a.requestId">
-                <ZButton size="small" :disabled="refreshing" @click="refreshPassive(a)">确认清除观测</ZButton>
-                <ZButton size="small" @click="resetting=''">取消</ZButton>
-              </template>
-              <ZButton v-else size="small" @click="resetting=a.requestId">清除这条观测</ZButton>
-            </div>
-          </div>
-        </details>
-      </div>
     </section>
 
     <!-- 4. Request log trigger -->
@@ -986,21 +918,6 @@ function save() {
   .passive-rule > button { grid-area:1 / 2; justify-self:end; }
 }
 .rule-notes { margin-bottom:8px; }
-.observations { margin-top:8px; max-height:min(300px,40dvh); overflow-y:auto; border:1px solid var(--separator); border-radius:var(--radius-control); }
-.observation + .observation { border-top:1px solid var(--separator); }
-.observation summary { display:flex; align-items:center; gap:8px; padding:9px 10px; font-size:13px; cursor:pointer; list-style:none; }
-.observation summary::-webkit-details-marker { display:none; }
-.observation summary:hover, .observation[open] { background:var(--surface-fill); }
-.observation summary strong { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.observation summary svg { transform:rotate(-90deg); color:var(--label-3); }
-.observation[open] summary svg { transform:none; }
-.observation-meta { max-width:55%; overflow-wrap:anywhere; }
-.observation-body { padding:0 12px 10px 32px; display:grid; gap:4px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
-.observation-body .mono { flex:auto; }
-@media(max-width:760px) {
-  .observation summary { flex-wrap:wrap; row-gap:3px; }
-  .observation-meta { flex-basis:100%; max-width:none; padding-left:22px; }
-}
 .trigger { --icon-color: #f08a12; }
 .schedule { --icon-color: #1f9d6d; }
 .bank { --icon-color: #5b63d3; }
