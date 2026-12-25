@@ -1103,17 +1103,18 @@ try {
     const detect=tall.getByRole('button',{name:'检测',exact:true}).and(tall.locator(':enabled'))
     await detect.first().waitFor()
     await tall.locator('body').evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{enabled:true,passive:true,matchedAt:Date.now(),matchedAccount:'test@example.com',matchedCode:'WebSocket · top_p 命中'});document.dispatchEvent(new Event('visibilitychange'))})
-    await tall.locator('.last-hit').click()
-    const hit=tall.getByRole('dialog',{name:'最近命中'})
-    await hit.waitFor()
-    await assertCentred(hit)
-    assert.equal(await scrollTop(),0)
-    await page.keyboard.press('Escape')
-    await hit.waitFor({state:'hidden'})
+    // Playwright's locator.click retries can scroll the host before pointerdown.
+    // Let the page transition settle and send a real click at the visible control.
+    const clickVisible=async button=>{
+      const box=await button.boundingBox()
+      const x=box.x+box.width/2,y=box.y+box.height/2
+      assert(x>0&&x<viewport.width&&y>80&&y<viewport.height,JSON.stringify(box))
+      await page.mouse.click(x,y)
+    }
     const checkDialog=async(button,name)=>{
       await button.scrollIntoViewIfNeeded()
       const before=await scrollTop()
-      await button.click()
+      await clickVisible(button)
       const panel=tall.getByRole('dialog',{name,exact:true})
       await panel.waitFor()
       await assertCentred(panel)
@@ -1122,6 +1123,8 @@ try {
       await panel.waitFor({state:'hidden'})
       assert.equal(await scrollTop(),before,name)
     }
+    await tall.locator('.last-hit').waitFor()
+    await checkDialog(tall.locator('.last-hit'),'最近命中')
     const control=name=>tall.getByRole('button',{name,exact:true})
     await tall.getByLabel('选择 account-0@example.com',{exact:true}).locator('..').click()
     await tall.getByLabel('选择 account-12@example.com',{exact:true}).locator('..').click()
@@ -1137,7 +1140,7 @@ try {
     for(const button of [detect.first(),detect.last()]) {
       await button.scrollIntoViewIfNeeded()
       const before=await scrollTop()
-      await button.click()
+      await clickVisible(button)
       await dialog.waitFor()
       await assertCentred()
       assert.equal(await scrollTop(),before)
