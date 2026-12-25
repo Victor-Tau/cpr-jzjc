@@ -68,6 +68,12 @@ svg.lucide{stroke-width:1.85;flex:none}
 
 /* Notice: inline message inside a panel or dialog. */
 .notice{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:var(--radius-md);font-size:13px;line-height:1.6;overflow-wrap:anywhere;background:var(--neutral-tint);color:var(--label-2)}
+.notice.review-actions{flex-wrap:wrap}
+.notice.review-actions>span{flex-basis:22rem}
+@media(max-width:600px){
+  .notice.review-actions>span{flex-basis:calc(100% - 26px)}
+  .notice.review-actions>button{margin-left:25px}
+}
 .notice>svg{flex:none;margin-top:3px}
 .notice>span{flex:1;min-width:0}
 .notice.tone-success{background:var(--green-tint);color:var(--green-text)}

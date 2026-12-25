@@ -1121,7 +1121,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(self.host.request('api/passive')['accounts'])
 
     def test_active_top_p_survives_preview_and_restart_alongside_passive_rules(self):
-        plan=self.plan('all','group-test',detectionMethods=['audio','top_p','fingerprint'],confirmationMethod='top_p')
+        plan=self.plan('all','group-test')
         self.config(detectionMethod='top_p',confirmationRounds=2,passive=dict(enabled=True),schedules=[plan])
         saved=self.host.request('api/bootstrap')['config']
         self.assertEqual(self.host.request('api/config/preview',{'config':saved})['config'],saved)
@@ -1149,9 +1149,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),3)
 
     def test_plan_top_p_confirmation_retries_failed_stream(self):
-        plan=self.plan('check','group-test',detectionMethod='audio',confirmationMethod='top_p',
-                       failureRetries=1,autoMoveGroup=True,targetGroupId='group-degraded')
-        self.config(schedules=[plan])
+        plan=self.plan('check','group-test')
+        self.config(schedules=[plan],detectionMethod='audio',confirmationMethod='top_p',
+                    failureRetries=1,autoMoveGroup=True,targetGroupId='group-degraded')
         self.assertEqual(self.run_plan('check')['submitted'],1)
         original=self.host.callback
         def callback(method,p,body):
@@ -1290,7 +1290,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(cfg['autoDisable'] or cfg['schedules'][0]['schedule']['enabled'])
         self.assertFalse(cfg['passive']['enabled'])
         self.assertEqual(len(cfg['passive']['rules']),2)
-        self.assertEqual(cfg['schedules'][0]['detection']['detectionMethod'],'fingerprint')
+        self.assertNotIn('detection',cfg['schedules'][0])
 
     def test_overload_details_reach_jobs_and_reports(self):
         self.config(failureRetries=0)
@@ -1428,6 +1428,7 @@ class Integration(unittest.TestCase):
         # The idempotent update completed host-side, but its response missed
         # this callback. Keep the action pending instead of reporting failure.
         self.assertEqual(report['groupState'],'pending');self.assertIsNone(report['groupError'])
+        self.assertFalse(self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='during-action'))['submitted'])
         self.assertEqual(self.host.move_calls,1)
         self.host.tick()
         self.assertEqual(self.host.request('api/report?id='+identity)['groupState'],'moved')
@@ -2002,9 +2003,9 @@ class Integration(unittest.TestCase):
         for overlap in ('pending','group-degraded'):
             self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test',overlap])},ok=False)
         self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test','group-extra'])})
-        plan=self.plan('recover','group-test',normalGroupIds=['group-test','group-degraded'],targetGroupId='group-degraded')
+        plan=self.plan('recover','group-test')
         plan['autoRestore']=True
-        self.host.request('api/config/preview',{'config':{'schedules':[plan]}},ok=False)
+        self.host.request('api/config/preview',{'config':dict(schedules=[plan],keyId='key-test',normalGroupIds=['group-test','group-degraded'],targetGroupId='group-degraded')},ok=False)
 
     def test_move_normal_joins_every_selected_group(self):
         self.normal_group_setup();self.config(normalGroupIds=['group-test','group-extra'])
@@ -2041,9 +2042,9 @@ class Integration(unittest.TestCase):
 
     def test_plan_restores_multiple_normal_groups(self):
         self.normal_group_setup()
-        plan=self.plan('recovery','group-degraded',detectionMethod='audio',normalGroupIds=['group-test','group-extra'])
+        plan=self.plan('recovery','group-degraded')
         plan['autoRestore']=True
-        self.config(schedules=[plan]);self.host.memberships=['group-degraded']
+        self.config(schedules=[plan],detectionMethod='audio',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
         original=self.host.callback
         def callback(method,p,body):
             if method=='host.model.stream_read':
@@ -2108,8 +2109,9 @@ class Integration(unittest.TestCase):
         config=self.host.request('api/bootstrap')['config']
         schedule=config['schedule']
         schedule.update(enabled=True,filter={'groups':[group]})
-        return dict(id=name,name=name,priority=priority,schedule=schedule,
-                    detection=dict(keyId='key-test',retryDelaySeconds=0,**detection))
+        plan=dict(id=name,name=name,priority=priority,schedule=schedule)
+        if detection: plan['detection']=dict(keyId='key-test',retryDelaySeconds=0,**detection) # legacy fixture
+        return plan
 
     def run_plan(self,name,request='test'):
         revision=self.host.request('api/bootstrap')['configRevision']
@@ -2117,9 +2119,9 @@ class Integration(unittest.TestCase):
 
     def test_multi_plan_priority_dedup_and_snapshot(self):
         low=self.plan('low','group-test')
-        high=self.plan('high','group-test',1,detectionMethod='audio',failureRetries=1,maxConcurrency=1)
+        high=self.plan('high','group-test',1)
         low['schedule']['intervalMinutes']=60
-        self.config(schedules=[low,high])
+        self.config(schedules=[low,high],detectionMethod='audio',failureRetries=1,maxConcurrency=1)
         self.host.close()
         state=self.host.state
         control=state['control','main']['value']
@@ -2140,7 +2142,7 @@ class Integration(unittest.TestCase):
         high['name']='renamed'
         self.config(schedules=[low,high])
         self.assertEqual(self.host.request('api/progress')['scheduleStates']['high']['nextDue'],due)
-        self.config(schedules=[])
+        self.config(schedules=[],failureRetries=7)
         report=self.host.request('api/report?id='+status['jobs'][0]['id'])
         self.assertNotIn('schedules',report['config'])
         self.assertEqual(report['config']['failureRetries'],1)
@@ -2148,12 +2150,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(report['plan']['name'],'high')
         self.assertIsNone(self.host.request('api/jobs')['nextDue'])
 
-    def test_multi_plan_per_plan_and_global_parallel_limits(self):
+    def test_multi_plan_shared_parallel_limit(self):
         self.host.additional_accounts=[
             dict(id='other-'+str(i),name='other',provider='openai',enabled=True,status='normal',
                  groups=[dict(id=g,name=g)]) for i,g in enumerate(['group-test','group-degraded','group-degraded'])]
-        a=self.plan('first','group-test',maxConcurrency=1)
-        b=self.plan('second','group-degraded',maxConcurrency=2)
+        a=self.plan('first','group-test')
+        b=self.plan('second','group-degraded')
         self.config(schedules=[a,b],maxConcurrency=2)
         self.assertEqual(self.run_plan('first')['submitted'],2)
         self.assertEqual(self.run_plan('second')['submitted'],2)
@@ -2164,14 +2166,13 @@ class Integration(unittest.TestCase):
         first=[r for r in reports if r['plan']['id']=='first']
         self.assertEqual(len(first),2)
         self.assertEqual(len(self.host.executions),4)
-        order=[p['account_id'] for p,_ in self.host.executions]
-        self.assertEqual(len({'other-0','acct-test'}.intersection(order[:2])),1)
+        self.assertTrue(all(r['config']['maxConcurrency']==2 for r in reports))
         self.assertLessEqual(max(r['attempts'][0]['diagnostics']['elapsedMs'] for r in reports),2000)
 
-    def test_multi_plan_validation_error_is_isolated(self):
-        a=self.plan('first','group-test',autoMoveGroup=True,targetGroupId='group-degraded')
+    def test_multi_plan_shared_target_validation(self):
+        a=self.plan('first','group-test')
         b=self.plan('second','group-test')
-        self.config(schedules=[a,b])
+        self.config(schedules=[a,b],autoMoveGroup=True,targetGroupId='group-degraded')
         self.host.close()
         state=self.host.state
         for runtime in state['control','main']['value']['scheduleStates'].values():runtime['nextDue']=1
@@ -2180,12 +2181,12 @@ class Integration(unittest.TestCase):
         self.host.tick()
         status=self.host.request('api/jobs')
         self.assertIn('不存在',status['scheduleStates']['first']['error'])
-        self.assertEqual(status['scheduleStates']['second']['submitted'],1)
-        self.assertEqual(status['jobs'][0]['plan']['id'],'second')
+        self.assertIn('不存在',status['scheduleStates']['second']['error'])
+        self.assertFalse(status['jobs'])
 
     def test_multi_plan_restore_requires_positive_result_and_opt_in(self):
-        plan=self.plan('check','group-test',detectionMethod='audio',normalGroupId='group-degraded',failureRetries=0)
-        self.config(schedules=[plan])
+        plan=self.plan('check','group-test')
+        self.config(schedules=[plan],detectionMethod='audio',normalGroupId='group-degraded',failureRetries=0)
         self.run_plan('check')
         original=self.host.callback
         def callback(method,p,body):
@@ -2204,11 +2205,11 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.move_calls,0)
 
     def test_multi_plan_group_cycle_and_manual_clock(self):
-        normal=self.plan('normal','group-test',detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded')
+        normal=self.plan('normal','group-test')
         normal['schedule']['intervalMinutes']=60
-        recovery=self.plan('recovery','group-degraded',detectionMethod='audio',normalGroupId='group-test')
+        recovery=self.plan('recovery','group-degraded')
         recovery['autoRestore']=True
-        self.config(schedules=[normal,recovery])
+        self.config(schedules=[normal,recovery],detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
         due=self.host.request('api/jobs')['nextDue']
         original=self.host.callback
         def callback(method,p,body):
@@ -2230,9 +2231,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.disable_calls,0)
 
     def test_multi_plan_restore_guards_and_validation(self):
-        p=self.plan('recover','group-test',detectionMethod='audio',normalGroupId='group-degraded')
+        p=self.plan('recover','group-test')
         p['autoRestore']=True
-        self.config(schedules=[p])
+        self.config(schedules=[p],detectionMethod='audio',normalGroupId='group-degraded')
         self.run_plan('recover')
         self.host.memberships=[]
         original=self.host.callback
@@ -2245,8 +2246,9 @@ class Integration(unittest.TestCase):
         j=self.host.request('api/jobs')['jobs'][0]
         self.assertEqual(j['groupState'],'failed')
         self.assertEqual(self.host.move_calls,0)
-        for plans in ([p,p],[dict(p,detection={'keyId':'key-test'})],[dict(p,name=' ')]):
-            self.host.request('api/config/preview',{'config':{'schedules':plans}},ok=False)
+        for plans in ([p,p],[dict(p,name=' ')],[dict(p,schedule=dict(p['schedule'],timezone='bad'))]):
+            self.host.request('api/config/preview',{'config':dict(keyId='key-test',normalGroupId='group-test',schedules=plans)},ok=False)
+        self.host.request('api/config/preview',{'config':dict(keyId='key-test',schedules=[p])},ok=False)
         self.host.request('api/schedules/run',dict(id='recover',requestId='stale',revision=0),ok=False)
 
     def test_multi_plan_migrate_legacy_and_preserve_clock(self):
@@ -2261,7 +2263,8 @@ class Integration(unittest.TestCase):
         self.assertEqual(b['nextDue'],12345)
         self.assertEqual(b['scheduleStates']['legacy']['nextDue'],12345)
         plan=b['config']['schedules'][0]
-        self.assertEqual(plan['detection']['failureRetries'],7)
+        self.assertNotIn('detection',plan)
+        self.assertEqual(b['config']['failureRetries'],7)
         self.assertFalse(plan['autoRestore'])
         self.assertEqual(plan['schedule']['filter']['group'],'group-test')
         self.assertEqual(self.host.request('api/config/preview',{'config':cfg})['config']['schedules'],[plan])
@@ -2525,41 +2528,138 @@ class Integration(unittest.TestCase):
         self.host=Host(state=state);self.host.model_like=model_like;self.addCleanup(self.host.close)
         self.host.request('api/banks/builtin',{})
 
-    def test_manual_does_not_skip_schedule_or_change_next_due(self):
+    def test_manual_blocks_same_account_schedule_and_keeps_clock(self):
         self.arm_due_schedule()
-        # Identical request strings from different sources must remain independent.
         body={'accountIds':['acct-test'],'requestId':'schedule-1'}
         manual=self.host.request('api/submit',body)['submitted'][0]
         self.assertEqual(self.host.request('api/jobs')['nextDue'],1)
-        # Assert duplicate rejection while the manual task is still queued.
-        self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'duplicate-manual'},ok=False)
+        self.assertFalse(self.host.request('api/submit',dict(body,requestId='duplicate'))['submitted'])
         self.host.tick()
-        snapshot=self.host.request('api/jobs');jobs=snapshot['jobs']
-        self.assertEqual({j['source'] for j in jobs},{'manual','schedule'})
-        self.assertEqual(len({j['id'] for j in jobs}),2)
+        snapshot=self.host.request('api/jobs')
+        self.assertEqual([j['source'] for j in snapshot['jobs']],['manual'])
+        self.assertEqual(snapshot['scheduleStates']['legacy']['busy'],1)
         self.assertEqual(self.host.request('api/submit',body)['submitted'],[manual])
-        self.assertEqual(self.host.request('api/jobs')['nextDue'],snapshot['nextDue'])
         self.assertGreater(snapshot['nextDue'],1)
 
-    def test_schedule_does_not_block_manual_and_sources_take_turns(self):
-        self.arm_due_schedule(lowConfidencePercent=100,degradedPercent=100,lowConfidenceRetries=3)
-        self.host.tick() # Queue automatic work first.
-        scheduled=self.host.request('api/jobs')['jobs'][0]['id']
-        manual=self.submit()
-        before={identity:len(self.host.request('api/report?id='+identity)['rounds'])
-                for identity in [scheduled,manual]}
-        executions_before=len(self.host.executions)
-        # Each ready source advances one round in the shared callback.
+    def test_legacy_duplicate_waits_behind_older_retry(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100)
+        first=self.submit()
+        self.host.close()
+        state=self.host.state
+        second='j-'+'f'*32
+        state['jobs',second]=copy.deepcopy(state['jobs',first])
+        state['jobs',second]['value'].update(id=second,source='schedule',
+            plan=dict(id='legacy',name='old',autoRestore=False,originalGroups=['group-test']))
+        state['control','main']['value']['jobIds'].append(second)
+        state['jobs',first]['value']['nextAt']=int(time.time()*1000)+60000
+        self.host=Host(state=state);self.addCleanup(self.host.close)
         self.host.tick()
-        for identity in [scheduled,manual]:
-            report=self.host.request('api/report?id='+identity)
-            self.assertEqual(len(report['rounds']),before[identity]+1)
-            self.assertEqual(report['status'],'running')
-        self.assertEqual(len(self.host.executions),executions_before+2)
+        self.assertFalse(self.host.executions)
+        self.assertFalse(self.host.request('api/progress')['dispatchReady'])
+        self.host.request('api/cancel',dict(id=first))
+        self.host.tick()
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/report?id='+second)['status'],'completed')
+
+    def test_click_during_probe_is_not_replayed_after_lock_release(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100)
+        self.submit()
+        original=self.host.callback
+        clicks=[]
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and not clicks:
+                clicks.append(self.host.start_call('management.handle',
+                    dict(method='POST',path='api/submit',query='',content_type='application/json',headers=[]),
+                    raw(dict(accountIds=['acct-test'],requestId='during-probe'))))
+                self.host.callback_response_delay=0.1
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        status,body=self.host.finish_call(clicks[0],'management.handle')
+        self.assertEqual(status['status'],200)
+        self.assertEqual(json.loads(body)['submitted'],[])
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
+    def test_passive_hit_during_plan_consumed_after_dispatch(self):
+        plan=self.plan('cycle','group-test')
+        self.config(schedules=[plan],passive=dict(enabled=True),triggerCooldownMinutes=0,lowConfidencePercent=0)
+        self.run_plan('cycle')
+        self.assertTrue(self.passive_sample('during-schedule')[0]['matched'])
+        self.host.request('api/dispatch',{})
+        self.host.tick()
+        self.assertEqual([j['source'] for j in self.host.request('api/jobs')['jobs']],['schedule'])
+        self.passive_sample('after-schedule')
+        self.host.tick()
+        self.assertEqual(len(self.host.executions),2)
+
+    def test_passive_log_schedule_overlap_and_immediate_rechecks(self):
+        self.arm_due_schedule(passive=dict(enabled=True),detectionMethod='top_p',
+                              autoMoveGroup=True,targetGroupId='group-degraded',triggerCooldownMinutes=30)
+        self.passive_sample('simultaneous')
+        self.error_log('overlap')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'response.completed','response':{'top_p':0.98}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick(2)
+        snapshot=self.host.request('api/jobs')
+        self.assertEqual(snapshot['scheduleStates']['legacy']['busy'],1)
+        self.assertEqual([(j['source'],j['groupState']) for j in snapshot['jobs']],[('passive','moved')])
+        self.assertEqual((len(self.host.executions),self.host.move_calls),(1,1))
+        self.assertEqual(self.run_plan('legacy')['submitted'],1)
+        self.host.tick(2)
+        self.submit()
+        self.host.tick(2)
+        self.passive_sample('cooldown')
+        self.error_log('cooldown-log')
+        self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(sorted(j['source'] for j in jobs),['manual','passive','schedule'])
+        self.assertEqual((len(self.host.executions),self.host.move_calls),(3,1))
+
+    def test_legacy_plan_review_and_global_actions(self):
+        plan=self.plan('old','group-test',autoMoveGroup=True,targetGroupId='group-degraded',detectionMethod='audio')
+        plan['autoRestore']=True
+        config=self.config(detectionMethod='top_p',autoMoveGroup=False,normalGroupId='group-test')
+        old=dict(config,schedules=[plan])
+        preview=self.host.request('api/config/preview',dict(config=old))['config']
+        self.assertTrue(preview['reviewScheduleActions'])
+        self.assertTrue(preview['schedules'][0]['autoRestore'])
+        self.assertNotIn('detection',preview['schedules'][0])
+        self.assertFalse(preview['autoMoveGroup'])
+        self.host.close()
+        state=self.host.state
+        state['control','main']['value']['config']=old
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.host.request('api/bootstrap')['config'],preview)
+        self.assertEqual(self.run_plan('old')['submitted'],1)
+        job=self.host.request('api/jobs')['jobs'][0]
+        snapshot=self.host.request('api/report?id='+job['id'])['config']
+        self.assertEqual(snapshot['detectionMethod'],'top_p')
+        self.assertFalse(snapshot['autoMoveGroup'])
+        self.config(reviewScheduleActions=False)
+        self.assertNotIn('reviewScheduleActions',self.host.request('api/bootstrap')['config'])
+        old['normalGroupId']=''
+        self.assertFalse(self.host.request('api/config/preview',dict(config=old))['config']['schedules'][0]['autoRestore'])
+
+    def submit_other(self, request='other'):
+        self.host.additional_accounts=[dict(id='other',name='other',provider='openai',enabled=True,status='normal',groups=[])]
+        return self.host.request('api/submit',dict(accountIds=['other'],requestId=request))['submitted'][0]
+
+    def test_schedule_blocks_only_busy_account_in_manual_batch(self):
+        self.arm_due_schedule(lowConfidencePercent=100,degradedPercent=100,lowConfidenceRetries=3)
+        self.host.tick()
+        self.host.additional_accounts=[dict(id='other',name='other',provider='openai',enabled=True,status='normal',groups=[])]
+        submitted=self.host.request('api/submit',dict(accountIds=['acct-test','other'],requestId='manual'))['submitted']
+        self.assertEqual(len(submitted),1)
+        self.assertEqual(self.host.request('api/report?id='+submitted[0])['accountId'],'other')
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),2)
 
     def test_source_scoped_cancel_keeps_other_queue_and_schedule(self):
         self.arm_due_schedule(lowConfidencePercent=100,degradedPercent=100,lowConfidenceRetries=3)
-        manual=self.submit();self.host.tick()
+        manual=self.submit_other();self.host.tick()
         jobs=self.host.request('api/jobs');due=jobs['nextDue']
         scheduled=next(j['id'] for j in jobs['jobs'] if j['source']=='schedule')
         scheduled_status=self.host.request('api/report?id='+scheduled)['status']
@@ -2568,7 +2668,7 @@ class Integration(unittest.TestCase):
         self.host.request('api/cancel',{'source':'manual'})
         self.assertEqual(self.host.request('api/report?id='+manual)['status'],'cancelled')
         self.assertEqual(self.host.request('api/report?id='+scheduled)['status'],scheduled_status)
-        other=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'another-manual'})['submitted'][0]
+        other=self.submit_other('another-manual')
         self.host.request('api/cancel',{'source':'schedule'})
         self.assertEqual(self.host.request('api/report?id='+scheduled)['status'],'cancelled')
         self.assertEqual(self.host.request('api/report?id='+other)['status'],'queued')
@@ -2577,7 +2677,7 @@ class Integration(unittest.TestCase):
     def test_source_cancel_during_probe_does_not_cancel_other_source(self):
         self.arm_due_schedule(lowConfidencePercent=0,degradedPercent=100)
         self.host.tick();scheduled=self.host.request('api/jobs')['jobs'][0]['id']
-        manual=self.submit();original=self.host.callback;observed=[]
+        manual=self.submit_other();original=self.host.callback;observed=[]
         def callback(method,p,body):
             if method=='host.model.stream_read' and not observed:
                 observed.append(True)

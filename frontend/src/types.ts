@@ -28,19 +28,13 @@ export interface Config {
   degradedModels: string[]; detectionMethod: DetectionMethod; detectionMethods?: DetectionMethod[]; confirmationMethod?: DetectionMethod | null; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; normalGroupIds?: string[]; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[]; triggerPendingGroupId: string; triggerAutoRestore: boolean;
   lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
-  schedules?: SchedulePlan[]; skipDetectConfirm?: boolean;
+  schedules?: SchedulePlan[]; reviewScheduleActions?: boolean; skipDetectConfirm?: boolean;
   schedule: { enabled: boolean; kind: string; intervalMinutes: number; time: string; timezone: string; scope: string; accountIds: string[]; filter: Filter };
   autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; challengesPerRound: number;
 }
-export const detectionFields = [
-  'requestModel','keyId','temperature','reasoningEffort','maxOutputTokens','timeoutSeconds',
-  'degradedModels','detectionMethod','detectionMethods','confirmationMethod','degradeRule','normalGroupId','normalGroupIds','aliases','lowConfidencePercent',
-  'degradedPercent','confirmationRounds','lowConfidenceRetries','failureRetries','requestRejectedAction',
-  'retryDelaySeconds','autoDisable','autoMoveGroup','targetGroupId','maxConcurrency','challengesPerRound'
-] as const
-export type DetectionConfig = Pick<Config, typeof detectionFields[number]>
+export type DetectionConfig = Pick<Config, 'requestModel' | 'detectionMethod' | 'detectionMethods' | 'confirmationMethod'>
 export interface SchedulePlan {
-  id: string; name: string; priority: number; schedule: Config['schedule']; detection: DetectionConfig; autoRestore: boolean
+  id: string; name: string; priority: number; schedule: Config['schedule']; autoRestore: boolean
 }
 export interface ScheduleState {
   nextDue: number | null; lastRunAt: number | null; error: string | null

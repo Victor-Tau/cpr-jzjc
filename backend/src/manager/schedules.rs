@@ -96,7 +96,7 @@ impl Manager {
             } else {
                 format!("plan-{}-{d}", p.id)
             };
-            self.enqueue_plan(host, &p, &rows, &mut claimed, &request, true)
+            self.enqueue_plan(host, &p, &rows, &mut claimed, &request, None)
                 .await?;
         }
         Ok(())
@@ -107,6 +107,7 @@ impl Manager {
         host: &HostClient,
         id: &str,
         request: &str,
+        busy_on_arrival: &BTreeSet<String>,
     ) -> Result<Value, PluginFault> {
         if request.is_empty() || request.len() > 128 {
             return Err(fault("执行请求 ID 无效"));
@@ -121,8 +122,15 @@ impl Manager {
             .ok_or_else(|| fault("定时计划不存在"))?;
         let rows = host::accounts(host).await?;
         let request = format!("now-{}-{}", p.id, &banks::hash(request.as_bytes())[..32]);
-        self.enqueue_plan(host, &p, &rows, &mut BTreeSet::new(), &request, false)
-            .await?;
+        self.enqueue_plan(
+            host,
+            &p,
+            &rows,
+            &mut BTreeSet::new(),
+            &request,
+            Some(busy_on_arrival),
+        )
+        .await?;
         Ok(json!(self.control.schedule_states[&p.id]))
     }
 
@@ -133,7 +141,7 @@ impl Manager {
         rows: &[Account],
         claimed: &mut BTreeSet<String>,
         request: &str,
-        advance: bool,
+        manual_busy: Option<&BTreeSet<String>>,
     ) -> Result<(), PluginFault> {
         let s = &p.schedule;
         let mut state = ScheduleState::default();
@@ -150,11 +158,9 @@ impl Manager {
             state.matched += 1;
             if claimed.contains(&a.id) {
                 state.overlap += 1;
-            } else if self.jobs.iter().any(|(j, _)| {
-                j.account_id == a.id
-                    && j.source == "schedule"
-                    && (j.active() || j.actions_pending())
-            }) {
+            } else if self.account_busy(&a.id)
+                || manual_busy.is_some_and(|busy| busy.contains(&a.id))
+            {
                 state.busy += 1;
             } else {
                 ids.push(a.id.clone());
@@ -162,7 +168,7 @@ impl Manager {
         }
         if !ids.is_empty() {
             match self
-                .submit_from(host, ids.clone(), request, "schedule", Some(p), rows)
+                .submit_from(host, ids.clone(), request, Trigger::Schedule(p), rows)
                 .await
             {
                 Ok(jobs) => {
@@ -175,7 +181,7 @@ impl Manager {
         }
         let time = now();
         state.last_run_at = Some(time);
-        state.next_due = if advance {
+        state.next_due = if manual_busy.is_none() {
             Some(next_due(s, time))
         } else {
             self.control

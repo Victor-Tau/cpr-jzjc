@@ -79,8 +79,13 @@ def main():
                 if key == "schedule" and not before["config"].get("schedules") and after["config"].get("schedules"):
                     plan = after["config"]["schedules"][0]
                     equivalent(value, plan["schedule"])
-                    assert plan["detection"]["keyId"] == cfg["keyId"]
+                    assert "detection" not in plan and after["config"]["keyId"] == cfg["keyId"]
                     assert not plan["autoRestore"]
+                elif key == "schedules":
+                    expected = [{k: v for k, v in p.items() if k != "detection"} for p in value]
+                    equivalent(expected, after["config"][key])
+                    if any("detection" in p for p in value):
+                        assert after["config"]["reviewScheduleActions"]
                 elif cross_engine and key == "degradedModels":
                     assert after["config"][key] == [m for m in value if m in new_models] or (not any(m in new_models for m in value)), (value, after["config"][key])
                 elif cross_engine and key == "aliases":

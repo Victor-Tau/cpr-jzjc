@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "modeltrace-health",
   "displayName": "账号降智检测",
-  "version": "3.2.1",
+  "version": "3.3.0",
   "description": "指纹、音频和 top_p 主动检测，支持按模型被动触发主动复测、日志触发和定时复测",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.69.0-rc.4, <=3.70.0" },

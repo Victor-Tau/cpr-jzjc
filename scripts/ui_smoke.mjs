@@ -18,6 +18,7 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
   await page.addInitScript(f=>{
     f.revision=1
+    if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     if(location.search==='?group-badges') {
       f.bootstrap.config.targetGroupId='group-degraded'
@@ -71,6 +72,19 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  await page.goto('http://plugin.test/?migration')
+  await page.getByRole('button',{name:'核对降智处理'}).click()
+  await page.getByText(/旧计划已改用全局检测参数。确认降智后自动移组当前关闭/).waitFor()
+  for (const width of [1440,390,320]) {
+    await page.setViewportSize({width,height:900})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+    await page.screenshot({path:resolve(shots,'migration-'+width+'.png'),animations:'disabled',fullPage:true})
+  }
+  await page.getByRole('button',{name:'已核对，保存后不再提示'}).click()
+  await page.getByRole('button',{name:'保存全部参数'}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.reviewScheduleActions===false)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoMoveGroup),false)
+  await page.setViewportSize({width:1440,height:1050})
   await page.goto('http://plugin.test/?group-badges')
   const groupBadges=page.locator('tbody tr').first().locator('.tag-list .group-pill')
   await groupBadges.last().waitFor()
@@ -312,6 +326,7 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
+  assert.deepEqual(await page.locator('.section-nav .nav-group h3').allTextContents(),['检测进程','触发方式','插件管理'])
   const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
@@ -544,37 +559,37 @@ try {
   await page.getByRole('button',{name:'复制',exact:true}).click()
   await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
   await page.getByLabel('优先级',{exact:true}).fill('10')
-  await page.locator('.plan-tab').filter({hasText:'降智检测'}).click()
+  assert.equal(await page.locator('.plan-tab').count(),0)
+  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  await selectSection('rules')
 
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
   await topP.click()
   await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
   await page.getByRole('button',{name:'上移top_p 检测',exact:true}).click()
   await toggleOptions('确认降智前的复检方法',['top_p 检测'])
-  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
-  await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
-  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  // The copied plan already carries 正常组; toggling it here would clear it.
+  await selectSection('schedule')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
   const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
   assert.notEqual(plans[0].id,plans[1].id)
   assert.equal(plans[1].autoRestore,true)
-  assert.equal(plans[1].detection.detectionMethod,'audio')
-  assert.deepEqual(plans[1].detection.detectionMethods,['audio','top_p','fingerprint'])
-  assert.equal(plans[1].detection.confirmationMethod,'top_p')
-  assert.equal(plans[1].detection.audioProbe,undefined)
-  assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
+  assert.ok(plans.every(p=>!('detection' in p)))
+  const shared=await page.evaluate(()=>window.__fixture.bootstrap.config)
+  assert.deepEqual(shared.detectionMethods,['audio','top_p','fingerprint'])
+  assert.equal(shared.confirmationMethod,'top_p')
+  assert.deepEqual(shared.normalGroupIds,['group-normal'])
+  assert.equal(await page.locator('.plan-card').filter({hasText:'音频检测 → top_p 检测 → 指纹检测'}).count(),2)
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
   const copy=page.getByRole('article',{name:'隔离组复测'})
-  await page.screenshot({path:resolve(shots,'schedules.png')})
+  await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
+  await page.screenshot({path:resolve(shots,'schedules.png'),animations:'disabled'})
   await page.setViewportSize({width:390,height:844})
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
   await page.getByRole('button',{name:'新建计划'}).click()
   await page.getByRole('textbox',{name:'计划名称'}).fill('新建移动端计划')
-  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
-  await page.getByRole('button',{name:'从全局复制检测参数'}).click()
+  assert.equal(await page.getByRole('button',{name:'从全局复制检测参数'}).count(),0)
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
   await page.getByRole('button',{name:'返回计划列表'}).click()
   const mobilePlan=page.getByRole('article',{name:'新建移动端计划'})
@@ -810,12 +825,8 @@ try {
     f.bootstrap.jobs.find(j=>j.source==='schedule').status='running'
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
-  await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='检测' && !b.disabled),undefined,{timeout:2500})
-  assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isEnabled(),true)
-  await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
-  await page.getByRole('button',{name:'检测所选（1）'}).click()
-  await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
+  await page.getByRole('button',{name:'停止自动队列',exact:true}).waitFor()
+  assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isDisabled(),true)
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
   assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
@@ -1037,7 +1048,7 @@ try {
     await detect.last().scrollIntoViewIfNeeded()
     await detect.last().click()
     await dialog.getByRole('button',{name:'不再弹出',exact:true}).click()
-    await dialog.getByText(/参数配置 → 检测请求/).waitFor()
+    await dialog.getByText(/参数配置 → 检测进程 → 检测请求/).waitFor()
     await assertCentred()
     const buttons=await Promise.all(['不再弹出','恢复弹出','取消'].map(name=>dialog.getByRole('button',{name,exact:true}).boundingBox({timeout:500}).catch(()=>null)))
     assert(buttons[0]===null&&buttons[1].x<buttons[2].x)
@@ -1067,5 +1078,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['passive guide matrix, mobile layout and keyboard dismissal','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','dialogs centred on screen in a full-height host iframe','muted detection confirmation and its setting','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['passive guide matrix, mobile layout and keyboard dismissal','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit blocked during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','dialogs centred on screen in a full-height host iframe','muted detection confirmation and its setting','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}

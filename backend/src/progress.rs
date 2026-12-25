@@ -79,6 +79,23 @@ impl Progress {
     }
 
     /// Request-log trigger status; only bumps the revision when it changes.
+    /// Capture in-flight work before a button click waits for the manager lock.
+    pub fn busy_accounts(&self) -> BTreeSet<String> {
+        self.state
+            .read()
+            .unwrap()
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(j["status"].as_str(), Some("queued" | "running"))
+                    || ["groupState", "disableState"]
+                        .iter()
+                        .any(|k| matches!(j[*k].as_str(), Some("pending" | "attempting")))
+            })
+            .filter_map(|j| j["accountId"].as_str().map(str::to_owned))
+            .collect()
+    }
+
     pub fn set_trigger(&self, trigger: Value) {
         let mut s = self.state.write().unwrap();
         if s.trigger != trigger {

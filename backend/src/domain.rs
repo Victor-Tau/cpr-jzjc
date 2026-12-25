@@ -135,6 +135,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Plan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_schedule_actions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trigger_paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passive: Option<crate::passive::Settings>,
@@ -145,7 +147,7 @@ pub struct Config {
     /// Empty keeps the original memberships for log-triggered probes.
     pub trigger_pending_group_id: String,
     pub trigger_auto_restore: bool,
-    /// Minimum minutes between two log-triggered checks of one account.
+    /// Minimum minutes between passive or log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
     /// Legacy (<1.15) field, kept so old configs and exports still parse.
@@ -183,18 +185,11 @@ pub struct Plan {
     #[serde(default)]
     pub priority: u32,
     pub schedule: Schedule,
-    pub detection: DetectionConfig,
+    // Read old state and backups only. Never write or execute a plan override.
+    #[serde(default, rename = "detection", skip_serializing)]
+    legacy_detection: Option<DetectionConfig>,
     #[serde(default)]
     pub auto_restore: bool,
-}
-impl Plan {
-    pub fn config(&self) -> Config {
-        Config {
-            detection: self.detection.clone(),
-            schedule: self.schedule.clone(),
-            ..Config::default()
-        }
-    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -378,6 +373,7 @@ impl Default for Config {
         Self {
             detection: DetectionConfig::default(),
             schedules: vec![],
+            review_schedule_actions: false,
             trigger_paused: false,
             passive: Some(Default::default()),
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
@@ -436,13 +432,6 @@ impl Config {
         retired
     }
 
-    pub fn normalize_normal_groups(&mut self) {
-        self.detection.normalize_normal_groups();
-        for plan in &mut self.schedules {
-            plan.detection.normalize_normal_groups();
-        }
-    }
-
     pub fn passive_settings(&self) -> crate::passive::Settings {
         let mut settings = self.passive.clone().unwrap_or_default();
         settings.enabled &= !self.trigger_paused;
@@ -464,7 +453,12 @@ impl Config {
         }
         let mut migrated = global;
         for plan in &mut self.schedules {
-            if plan.detection.retire_legacy_top_p() {
+            if global
+                || plan
+                    .legacy_detection
+                    .as_mut()
+                    .is_some_and(DetectionConfig::retire_legacy_top_p)
+            {
                 plan.schedule.enabled = false;
                 plan.auto_restore = false;
                 migrated = true;
@@ -474,19 +468,30 @@ impl Config {
     }
 
     pub fn migrate_schedule(&mut self) {
+        let normal = self.detection.normal_groups();
+        for plan in &mut self.schedules {
+            if plan.legacy_detection.take().is_some() {
+                self.review_schedule_actions = true;
+                // Never restore into an empty set or the degraded destination.
+                if normal.is_empty() || normal.contains(&self.detection.target_group_id) {
+                    plan.auto_restore = false;
+                }
+            }
+        }
         if self.schedules.is_empty() && self.schedule != Schedule::default() {
             self.schedules.push(Plan {
                 id: "legacy".into(),
                 name: "默认定时计划".into(),
                 priority: 0,
                 schedule: std::mem::take(&mut self.schedule),
-                detection: self.detection.clone(),
+                legacy_detection: None,
                 auto_restore: false,
             });
         }
     }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
-        self.validate_single(model_ids)?;
+        self.validate_detection(model_ids)?;
+        self.validate_schedule(&self.schedule)?;
         if !self.schedules.is_empty() && self.schedule != Schedule::default() {
             return Err("不能同时提交旧计划与多计划".into());
         }
@@ -508,22 +513,19 @@ impl Config {
             {
                 return Err("计划名称应为 1–64 个字符".into());
             }
-            let normal = p.detection.normal_groups();
-            if p.auto_restore
-                && (normal.is_empty() || normal.contains(&p.detection.target_group_id))
-            {
+            let normal = self.normal_groups();
+            if p.auto_restore && (normal.is_empty() || normal.contains(&self.target_group_id)) {
                 return Err(format!(
                     "{}：自动移回需要选择不同于降智目标的正常分组",
                     p.name
                 ));
             }
-            p.config()
-                .validate_single(model_ids)
+            self.validate_schedule(&p.schedule)
                 .map_err(|e| format!("{}：{e}", p.name))?;
         }
         Ok(())
     }
-    fn validate_single(&self, model_ids: &[String]) -> Result<(), String> {
+    fn validate_detection(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
             || self.target_group_id.chars().any(char::is_control)
@@ -669,7 +671,9 @@ impl Config {
                 return Err("镜像前缀须为无认证、查询或片段的HTTPS地址".into());
             }
         }
-        let s = &self.schedule;
+        Ok(())
+    }
+    fn validate_schedule(&self, s: &Schedule) -> Result<(), String> {
         if !["interval", "daily"].contains(&s.kind.as_str())
             || !["filter", "ids"].contains(&s.scope.as_str())
             || !(1..=43200).contains(&s.interval_minutes)

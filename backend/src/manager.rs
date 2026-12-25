@@ -20,6 +20,13 @@ use std::{
 };
 use tokio::task::JoinSet;
 
+enum Trigger<'a> {
+    Manual(&'a BTreeSet<String>),
+    Schedule(&'a Plan),
+    Passive,
+    Log,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Control {
@@ -453,33 +460,15 @@ impl Manager {
                     .collect::<Vec<_>>(),
             )
             .map_err(fault)?;
-        let detections =
-            std::iter::once(&config.detection).chain(config.schedules.iter().map(|p| &p.detection));
-        let keys = if detections.clone().any(|d| !d.key_id.is_empty()) {
-            host::keys(host).await?
-        } else {
-            vec![]
-        };
-        let groups = if !config.trigger_pending_group_id.is_empty()
-            || detections
-                .clone()
-                .any(|d| !d.target_group_id.is_empty() || !d.normal_groups().is_empty())
+        if !config.key_id.is_empty()
+            && !host::keys(host)
+                .await?
+                .iter()
+                .any(|k| k.id == config.key_id)
         {
-            host::groups(host).await?
-        } else {
-            vec![]
-        };
-        let check = |cfg: &Config, global: bool| -> Result<(), PluginFault> {
-            if !cfg.key_id.is_empty() && !keys.iter().any(|k| k.id == cfg.key_id) {
-                return Err(fault("所选Key不存在或已停用"));
-            }
-            Self::check_groups(cfg, global, &groups)
-        };
-        check(&config, true)?;
-        for plan in &config.schedules {
-            check(&plan.config(), false)
-                .map_err(|e| fault(format!("{}：{}", plan.name, e.message)))?;
+            return Err(fault("所选Key不存在或已停用"));
         }
+        Self::validate_target_group(host, &config, true).await?;
         self.reconcile_schedules(&config);
         // Re-enabling starts from a fresh short window instead of replaying
         // errors logged while the trigger was off; disabling clears stale errors.
@@ -507,15 +496,20 @@ impl Manager {
         // 调小保留条数后立即生效。
         self.prune(host).await
     }
+    fn account_busy(&self, id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|(j, _)| j.account_id == id && (j.active() || j.actions_pending()))
+    }
     pub async fn submit(
         &mut self,
         host: &HostClient,
         ids: Vec<String>,
         request: &str,
-        source: &str,
+        busy_on_arrival: &BTreeSet<String>,
     ) -> Result<Vec<String>, PluginFault> {
         let rows = host::accounts(host).await?;
-        self.submit_from(host, ids, request, source, None, &rows)
+        self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows)
             .await
     }
     async fn submit_from(
@@ -523,10 +517,15 @@ impl Manager {
         host: &HostClient,
         ids: Vec<String>,
         request: &str,
-        source: &str,
-        plan: Option<&Plan>,
+        trigger: Trigger<'_>,
         rows: &[Account],
     ) -> Result<Vec<String>, PluginFault> {
+        let (source, plan) = match trigger {
+            Trigger::Manual(_) => ("manual", None),
+            Trigger::Schedule(p) => ("schedule", Some(p)),
+            Trigger::Passive => ("passive", None),
+            Trigger::Log => ("error_code", None),
+        };
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
         }
@@ -534,34 +533,27 @@ impl Manager {
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
         }
-        let mut cfg = if let Some(plan) = plan {
-            Config {
-                detection: plan.detection.clone(),
-                ..Config::default()
-            }
-        } else {
-            let global = &self.control.config;
-            Config {
-                detection: global.detection.clone(),
-                trigger_pending_group_id: if source == "error_code" {
-                    global.trigger_pending_group_id.clone()
-                } else {
-                    String::new()
-                },
-                trigger_auto_restore: source == "error_code" && global.trigger_auto_restore,
-                retention_per_account: global.retention_per_account,
-                ..Config::default()
-            }
+        // All entry points snapshot the same process. Only log isolation and
+        // the opt-in restoration conditions belong to individual triggers.
+        let global = &self.control.config;
+        let mut cfg = Config {
+            detection: global.detection.clone(),
+            retention_per_account: global.retention_per_account,
+            passive: None,
+            ..Config::default()
         };
-        // A job that cannot move accounts back has no use for the group list, and
-        // leaving it out keeps the record readable by older versions.
+        if matches!(trigger, Trigger::Log) {
+            cfg.trigger_pending_group_id = global.trigger_pending_group_id.clone();
+            cfg.trigger_auto_restore = global.trigger_auto_restore;
+        }
+        // Older readers reject the multi-group field. Only restoration jobs
+        // need to persist it in their snapshot.
         if !cfg.trigger_auto_restore && !plan.is_some_and(|p| p.auto_restore) {
             cfg.normal_group_ids.clear();
         }
         if !cfg.uses_fingerprint() {
             cfg.request_model = ASTRA_MODEL.into();
         }
-        cfg.passive = None;
         cfg.validate(
             &self
                 .active_bank()
@@ -599,22 +591,17 @@ impl Manager {
                 selected.push((existing, None));
                 continue;
             }
+            if self.account_busy(id)
+                || matches!(trigger, Trigger::Manual(busy) if busy.contains(id))
+            {
+                continue;
+            }
             let a = rows
                 .iter()
                 .find(|a| a.id == *id)
                 .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
             if !a.supported || !a.enabled {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
-            }
-            if self
-                .jobs
-                .iter()
-                .any(|(j, _)| j.account_id == *id && j.source == source && j.active())
-            {
-                if source == "schedule" {
-                    continue;
-                }
-                return Err(fault(format!("账户已有手动检测任务：{}", a.name)));
             }
             selected.push((existing, Some(a.clone())));
         }
@@ -938,6 +925,7 @@ impl Manager {
         let legacy = banks::legacy();
         let mut compatible = self.control.config.clone();
         compatible.schedules.clear();
+        compatible.review_schedule_actions = false;
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
         if compatible.trigger_paused {
@@ -1151,11 +1139,7 @@ impl Manager {
         to_degraded: bool,
     ) -> Result<bool, PluginFault> {
         let (groups, label) = self.manual_groups(to_degraded)?;
-        if self
-            .jobs
-            .iter()
-            .any(|(j, _)| j.account_id == account_id && (j.active() || j.actions_pending()))
-        {
+        if self.account_busy(account_id) {
             return Err(fault("该账户正在检测或处理中，请稍后再移组"));
         }
         let a = host::runtime(host, account_id).await?;
@@ -1414,9 +1398,17 @@ impl Manager {
         }
         self.save_job(host, i).await
     }
+    // Old versions allowed multiple active jobs per account. On upgrade keep
+    // their snapshots and always finish the oldest one first, even during retries.
+    fn active_jobs(&self) -> impl Iterator<Item = (usize, &Job)> {
+        let mut occupied = BTreeSet::new();
+        self.jobs.iter().enumerate().filter_map(move |(i, (j, _))| {
+            (j.active() && occupied.insert(j.account_id.as_str())).then_some((i, j))
+        })
+    }
     pub fn has_due_jobs(&self) -> bool {
         let at = now();
-        self.jobs.iter().any(|(j, _)| j.active() && j.next_at <= at)
+        self.active_jobs().any(|(_, j)| j.next_at <= at)
     }
 
     /// Run one fair pass. Only the host maintenance entry can create automatic
@@ -1446,10 +1438,7 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
         }
-        if maintenance
-            && !self.jobs.iter().any(|(j, _)| j.actions_pending())
-            && self.control.next_due.is_some_and(|d| d <= now())
-        {
+        if maintenance && self.control.next_due.is_some_and(|d| d <= now()) {
             self.run_due_plans(host).await?;
         }
         let mut visited = BTreeSet::new();
@@ -1495,12 +1484,14 @@ impl Manager {
                 break;
             }
             // Isolate all eligible accounts before spending the callback on probes.
-            if let Some(i) = self.jobs.iter().position(|(j, _)| {
-                j.source == "error_code"
+            let isolation = self.active_jobs().find_map(|(i, j)| {
+                (j.source == "error_code"
                     && j.status == "queued"
                     && !j.config.trigger_pending_group_id.is_empty()
-                    && !j.trigger_group_verified
-            }) {
+                    && !j.trigger_group_verified)
+                    .then_some(i)
+            });
+            if let Some(i) = isolation {
                 self.prepare_trigger_group(host, i).await?;
                 continue;
             }
@@ -1571,22 +1562,12 @@ impl Manager {
     ) -> Result<bool, PluginFault> {
         let limit = self.concurrency().min(ready.len());
         let reserve = self.effective_reserve(Self::finish_reserve(limit));
-        let mut candidates = ready;
-        let mut inflight = BTreeMap::<String, usize>::new();
+        let mut candidates = ready.into_iter();
         let mut probes = JoinSet::new();
         let mut deferred = false;
         loop {
             while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
-                let Some(position) = candidates.iter().position(|&i| {
-                    let j = &self.jobs[i].0;
-                    j.plan.as_ref().is_none_or(|p| {
-                        inflight.get(&p.id).copied().unwrap_or(0)
-                            < j.config.max_concurrency as usize
-                    })
-                }) else {
-                    break;
-                };
-                let i = candidates.remove(position);
+                let Some(i) = candidates.next() else { break };
                 // Only the outer loop consumes already persisted results.
                 if self.jobs[i].0.pending_outcome.is_some()
                     || self.jobs[i].0.round_ready()
@@ -1598,9 +1579,6 @@ impl Manager {
                 self.last_job_source = Some(self.jobs[i].0.source.clone());
                 match self.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
-                        if let Some(p) = &self.jobs[i].0.plan {
-                            *inflight.entry(p.id.clone()).or_default() += 1;
-                        }
                         probes.spawn(task.run());
                     }
                     Ok(None) => deferred = self.jobs[i].0.active(),
@@ -1624,9 +1602,6 @@ impl Manager {
                     .iter()
                     .position(|(j, _)| j.id == id)
                     .ok_or_else(|| fault("探针任务返回了未知任务"))?;
-                if let Some(p) = &self.jobs[index].0.plan {
-                    *inflight.get_mut(&p.id).unwrap() -= 1;
-                }
                 self.record_probe(host, index, outcome).await?;
                 received.push(index);
                 // Persist all available receipts before doing any scoring.
@@ -1679,10 +1654,9 @@ impl Manager {
     fn next_dispatch_delay(&self) -> Option<Duration> {
         let now = now();
         let remaining = self.remaining();
-        self.jobs
-            .iter()
-            .filter_map(|(job, _)| {
-                if !job.active() || job.pending_probe {
+        self.active_jobs()
+            .filter_map(|(_, job)| {
+                if job.pending_probe {
                     return None;
                 }
                 let delay = Duration::from_millis(job.next_at.saturating_sub(now));
@@ -1837,17 +1811,17 @@ impl Manager {
             };
             // One check per account: skip while any detection runs, and for
             // the cooldown after the previous log or passive trigger.
-            let busy = self.jobs.iter().any(|(j, _)| {
-                j.account_id == account.id
-                    && (j.active()
-                        || (matches!(j.source.as_str(), "error_code" | "passive")
-                            && record
-                                .origin
-                                .observed_at(started)
-                                .saturating_sub(j.created_at)
-                                < cooldown))
-            });
-            if busy {
+            let observed_at = record.origin.observed_at(started);
+            if self.account_busy(&account.id)
+                || self.jobs.iter().any(|(j, _)| {
+                    j.account_id == account.id
+                        && (j
+                            .finished_at
+                            .is_some_and(|end| j.created_at <= observed_at && observed_at < end)
+                            || (matches!(j.source.as_str(), "error_code" | "passive")
+                                && observed_at.saturating_sub(j.created_at) < cooldown))
+                })
+            {
                 continue;
             }
             let label = account
@@ -1871,12 +1845,16 @@ impl Manager {
                     host,
                     vec![account_id],
                     &request,
-                    if is_passive { "passive" } else { "error_code" },
-                    None,
+                    if is_passive {
+                        Trigger::Passive
+                    } else {
+                        Trigger::Log
+                    },
                     &accounts,
                 )
                 .await
             {
+                Ok(ids) if ids.is_empty() => continue,
                 Ok(ids) => {
                     if let Some(i) = ids
                         .first()
@@ -1959,16 +1937,13 @@ impl Manager {
     fn ready_queue(&self, visited: &BTreeSet<usize>) -> Vec<usize> {
         // Alternate sources within a pass. Stable ties keep submission order.
         let mut queue: Vec<(usize, (u8, u8, u8))> = self
-            .jobs
-            .iter()
-            .enumerate()
-            .filter(|(i, (j, _))| {
+            .active_jobs()
+            .filter(|(i, j)| {
                 !visited.contains(i)
-                    && j.active()
                     && (!j.pending_probe || j.pending_outcome.is_some())
                     && j.next_at <= now()
             })
-            .map(|(i, (j, _))| {
+            .map(|(i, j)| {
                 (
                     i,
                     (

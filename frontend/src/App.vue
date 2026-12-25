@@ -56,8 +56,7 @@ const statuses = computed(() => [{value:'',label:'全部账户状态'},{value:'d
 const accountTone = (a: Account): Tone => !a.enabled ? 'neutral' : ({ normal:'success', error:'danger', quota_paused:'warning', quota_exhausted:'warning', rate_limited:'warning' } as Record<string,Tone>)[a.status] || 'info'
 const latest = computed(() => { const result = new Map<string, Job>(); for (const job of jobs.value) if (!result.has(job.accountId)) result.set(job.accountId, job); return result })
 const jobOf = (a: Account) => latest.value.get(a.id)
-const manualActive = (a: Account) => jobs.value.some(j => j.accountId === a.id && j.source === 'manual' && active(j))
-const canDetect = (a: Account) => a.enabled && a.supported && !manualActive(a)
+const canDetect = (a: Account) => a.enabled && a.supported && !processingAccounts.value.has(a.id)
 const filtered = computed(() => accounts.value.filter(a => {
   const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
@@ -96,10 +95,6 @@ const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSiz
 // Manual move destinations. Only 移回正常 can list several groups.
 const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
-const degradedGroupIds = computed(() => new Set([
-  ...degradedTargets.value,
-  ...(config.value?.schedules ?? []).map(plan => plan.detection.targetGroupId).filter(Boolean),
-]))
 const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
@@ -393,14 +388,14 @@ async function submit() {
     const signature=[...confirmIds.value].sort().join(',')
     let id=requestIds.get(signature)
     if (!id) { id=createRequestId(); requestIds.set(signature,id) }
-    await api.submit(confirmIds.value,id)
+    const {submitted} = await api.submit(confirmIds.value,id)
+    const skipped = confirmIds.value.length - submitted.length
     requestIds.delete(signature)
-    dispatchAfter=0
-    void dispatchQueue()
+    if (submitted.length) { dispatchAfter=0; void dispatchQueue() }
     confirmOpen.value=false
     selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
     await refreshJobs()
-    notice.value='检测任务已保存，已请求立即执行。'
+    notice.value=skipped ? `已提交 ${submitted.length} 个账户，跳过 ${skipped} 个已有任务的账户。` : '检测任务已保存，已请求立即执行。'
   }, 'submit')
 }
 async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }, 'save') }
@@ -529,6 +524,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     <p v-if="loading" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户与插件配置…</p>
 
     <div v-if="tab==='accounts'" key="accounts" class="view">
+      <div v-if="config?.reviewScheduleActions" class="notice review-actions tone-warning" role="status">
+        <TriangleAlert :size="15" /><span>定时计划已改用全局检测参数，确认降智后自动移组当前{{ config.autoMoveGroup ? '开启' : '关闭' }}。</span>
+        <ZButton size="small" @click="settingsSection='actions'; tab='settings'">核对降智处理</ZButton>
+      </div>
       <section class="overview" aria-label="账户概览" :aria-busy="firstLoad || undefined">
         <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: listMode==='all' }" :aria-pressed="listMode==='all'" :aria-label="`全部账户 ${accounts.length}`" aria-describedby="ov-all-foot" @click="resultFilter='';queueOnly=false">
           <span class="ov-head"><span class="ov-icon"><Users :size="15" /></span><span class="ov-label">全部账户</span></span>
@@ -604,7 +603,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #groups="{row}">
             <div class="tag-list">
               <span v-for="g in row.groups" :key="g.id" class="pill group-pill" :title="g.name"
-                :class="degradedGroupIds.has(g.id) ? 'tone-danger' : g.id === config?.triggerPendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
+                :class="g.id === config?.targetGroupId ? 'tone-danger' : g.id === config?.triggerPendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
               <span v-if="!row.groups.length" class="cell-empty">未分组</span>
             </div>
           </template>
@@ -751,7 +750,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
-        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 检测请求」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
+        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 检测进程 → 检测请求」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
       <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>

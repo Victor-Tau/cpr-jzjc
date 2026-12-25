@@ -110,6 +110,7 @@ fn registration() -> ManagementRegistration {
 async fn handle(
     m: &mut manager::Manager,
     call: TypedCall<ManagementRequest>,
+    busy_on_arrival: &std::collections::BTreeSet<String>,
 ) -> Result<Value, PluginFault> {
     let h = &call.host;
     m.load(h).await?;
@@ -221,6 +222,7 @@ async fn handle(
                 h,
                 body["id"].as_str().unwrap_or_default(),
                 body["requestId"].as_str().unwrap_or_default(),
+                busy_on_arrival,
             )
             .await
         }
@@ -239,7 +241,7 @@ async fn handle(
             let id = body["requestId"]
                 .as_str()
                 .ok_or_else(|| host::fault("缺少提交ID"))?;
-            Ok(json!({"submitted":m.submit(h,ids,id,"manual").await?}))
+            Ok(json!({"submitted":m.submit(h,ids,id,busy_on_arrival).await?}))
         }
         ("POST", "api/cancel") => {
             m.cancel(h, body["id"].as_str(), cancel_source(&body)?)
@@ -485,12 +487,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(_) => Err(host::fault("请求JSON格式无效")),
                     }
                 } else {
+                    let busy_on_arrival = if matches!(
+                        call.request.path.as_str(),
+                        "api/submit" | "api/schedules/run"
+                    ) {
+                        progress.busy_accounts()
+                    } else {
+                        Default::default()
+                    };
                     let mut m = manager.lock().await;
                     let mut guard = ReloadOnCancel {
                         flag: reload_signal.clone(),
                         armed: true,
                     };
-                    let result = handle(&mut m, call).await;
+                    let result = handle(&mut m, call, &busy_on_arrival).await;
                     guard.armed = false;
                     if result.is_err() {
                         m.loaded = false;
