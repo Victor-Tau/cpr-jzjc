@@ -7,7 +7,7 @@ import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-pr
 const root=resolve(import.meta.dirname,'..')
 // UI_DIST / UI_SHOTS let parallel builds run side by side without sharing frontend/dist.
 const dist=resolve(root,process.env.UI_DIST||'frontend/dist'),shots=resolve(root,process.env.UI_SHOTS||'.cache')
-const fixture=JSON.parse(await readFile(resolve(root,'.cache/ui-fixture.json'),'utf8'))
+const fixture=JSON.parse(await readFile(resolve(root,process.env.UI_FIXTURE||'.cache/ui-fixture.json'),'utf8'))
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
 fixture.bootstrap.groups.push({id:'group-normal',name:'正常组'})
@@ -22,7 +22,7 @@ try {
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     if(location.search==='?group-badges') {
       f.bootstrap.config.targetGroupId='group-degraded'
-      f.bootstrap.config.triggerPendingGroupId='group-test'
+      f.bootstrap.config.pendingGroupId='group-test'
       f.accounts[0].groups=f.bootstrap.groups.slice(0,2)
     }
     window.__calls=[];window.__fixture=f
@@ -72,6 +72,30 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  await page.goto('http://plugin.test/?passive-report')
+  await page.getByRole('button',{name:'检测历史',exact:true}).click()
+  for (const [width,transport,reason,sample,safety,display] of [
+    [1440,'HTTP','Safety 缺失','缺失','无','未返回'],
+    [390,'HTTP','Safety 已关闭','0.98','false','已关闭'],
+    [320,'WebSocket','top_p 命中','0.98','无','不适用'],
+  ]) {
+    await page.setViewportSize({width,height:940})
+    await page.evaluate(({transport,reason,sample,safety})=>{
+      const report=window.__fixture.report
+      report.source='passive'
+      report.trigger={code:transport+' · '+reason,requestId:'req-observation-1234',observedAt:Date.now()-60000,
+        message:['上游模型 gpt-6.3-astra',transport,reason,'top_p = '+sample,'Safety Buffering = '+safety].join(' · ')}
+    },{transport,reason,sample,safety})
+    await page.getByRole('button',{name:'报告',exact:true}).first().click()
+    const detail=page.getByRole('region',{name:'触发来源',exact:true})
+    await detail.getByText(reason,{exact:true}).waitFor()
+    assert.deepEqual(await detail.locator('.signals dd').allTextContents().then(values=>values.map(v=>v.trim())),[sample,display])
+    assert.ok(await detail.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await detail.screenshot({path:resolve(shots,'observation-'+width+'.png'),animations:'disabled'})
+    await page.keyboard.press('Escape')
+    await detail.waitFor({state:'hidden'})
+  }
+  await page.setViewportSize({width:1440,height:1050})
   await page.goto('http://plugin.test/?migration')
   await page.getByRole('button',{name:'核对降智处理'}).click()
   await page.getByText(/旧计划已改用全局检测参数。确认降智后自动移组当前关闭/).waitFor()
@@ -151,20 +175,23 @@ try {
   await page.locator('.trigger-tile').filter({hasText:'累计触发 2 次'}).waitFor({timeout:2500})
   const triggerText=(await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' ')
   assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近检查 刚刚/)
-  assert.match(triggerText,/最近命中 user@example\.com · 503 · 3 分钟前/)
-  // Long accounts and codes shorten themselves; the time of the last hit stays readable at every width.
-  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
-  await page.locator('.last-hit').filter({hasText:'server_is_overloaded'}).waitFor({timeout:2500})
+  assert.match(triggerText,/最近命中 3 分钟前/)
+  assert.doesNotMatch(triggerText,/user@example/)
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{passive:true,matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.waitForFunction(()=>document.querySelector('.last-hit')?.title.includes('server_is_overloaded'),undefined,{timeout:2500})
   for(const width of [1440,1100,390]) {
     await page.setViewportSize({width,height:1050})
-    assert.ok(await page.locator('.last-hit').evaluate(el=>{
-      const line=el.getBoundingClientRect(),time=el.lastElementChild.getBoundingClientRect(),code=el.querySelector('.hit-code').getBoundingClientRect()
-      return time.width>0 && time.right<=line.right+1 && code.width>=40 && line.height<=60
-    }),`last trigger hit is clipped at ${width}px`)
+    assert.ok(await page.locator('.last-hit').evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.offsetHeight<=32))
+    await page.locator('.trigger-tile').screenshot({path:resolve(shots,'trigger-'+width+'.png'),animations:'disabled'})
+    await page.locator('.last-hit').click()
+    const detail=page.getByRole('dialog',{name:'最近命中'})
+    await detail.getByText('a-very-long-account-name+alias@example.com',{exact:true}).waitFor()
+    await detail.getByText('server_is_overloaded',{exact:true}).waitFor()
+    await page.keyboard.press('Escape')
+    await detail.waitFor({state:'hidden'})
   }
   await page.setViewportSize({width:1440,height:1050})
-  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
-  await page.locator('.last-hit').filter({hasText:'user@example.com'}).waitFor({timeout:2500})
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{passive:false,matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
   await page.evaluate(()=>{window.__fixture.bootstrap.errorTrigger.error='读取请求错误日志失败：模拟错误';document.dispatchEvent(new Event('visibilitychange'))})
   await page.locator('.trigger-tile .text-warning').filter({hasText:'读取请求错误日志失败：模拟错误'}).waitFor({timeout:2500})
   assert.match(await page.locator('.trigger-tile').getAttribute('class'),/\btone-warning\b/)
@@ -327,7 +354,7 @@ try {
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
   assert.deepEqual(await page.locator('.section-nav .nav-group h3').allTextContents(),['检测进程','触发方式','插件管理'])
-  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
+  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',manual:'手动触发',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
     await nav.getByRole('button',{name:sections[key],exact:true}).click()
@@ -338,8 +365,14 @@ try {
       el.getBoundingClientRect().top >= document.querySelector('.savebar').getBoundingClientRect().bottom,key),key)
   }
   await page.locator('section.request').waitFor()
+  const cooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
+  await cooldown.fill('5')
+  assert.equal(await page.getByRole('switch',{name:'手动检测前弹出确认窗口'}).count(),0)
+  await selectSection('manual')
+  assert.equal(await page.getByRole('switch',{name:'手动检测前弹出确认窗口'}).isChecked(),true)
   await selectSection('passive')
   assert.equal(await page.getByText('连续降智阈值').count(),0)
+  assert.doesNotMatch(await page.locator('section.passive').innerText(),/每项可多选|复测使用「检测请求」|分钟内只排队一次/)
   assert.equal(await page.locator('.legacy-ws').count(),0)
   const help=page.getByRole('button',{name:'使用说明',exact:true})
   const guide=page.getByRole('dialog',{name:'被动检测使用说明',exact:true})
@@ -395,13 +428,18 @@ try {
   await page.getByRole('button',{name:'确认清除观测'}).click()
   await page.getByText('没有找到匹配的记录。').waitFor()
   await selectSection('trigger')
+  assert.equal(await cooldown.count(),0)
   await toggleOptions('日志触发订阅筛选',['team','free'])
   await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
-  await toggleOptions('检测前移入待测试分组',['测试组'])
+  assert.equal(await page.getByText('检测前移入待测试分组',{exact:true}).count(),0)
+  await selectSection('actions')
+  await page.getByText('检测前移入待测试分组',{exact:true}).click()
+  await toggleOptions('待测试分组',['测试组'])
   await page.getByText('待测试分组将',{exact:false}).waitFor()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
   // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
   await toggleOptions('正常分组',['测试组','正常组'])
+  await page.screenshot({path:resolve(shots,'actions.png'),fullPage:true,animations:'disabled'})
   await selectSection('schedule')
   await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
@@ -424,6 +462,7 @@ try {
   await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
   assert.equal(await page.getByLabel('音频时长（毫秒）',{exact:true}).count(),0)
   await page.getByText(/10 ms 的 demo.wav/).waitFor()
+  assert.equal(await cooldown.inputValue(),'5')
   assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
   await selectSection('rules')
   const topP=method.getByRole('button',{name:'top_p 检测',exact:true})
@@ -488,9 +527,9 @@ try {
   assert.deepEqual(passive.rules[4],{model:'custom-upstream',safety:'disabled',httpTopP:null,wsTopP:0.93})
   assert.equal(await page.evaluate(()=>'triggerWs' in window.__fixture.bootstrap.config),false)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoRestore),true)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.pendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plans),['plus','pro'])
@@ -551,6 +590,7 @@ try {
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.requestModel==='restored-model')
   const restored=await page.evaluate(()=>window.__fixture.bootstrap.config)
+  assert.equal(restored.triggerCooldownMinutes,5)
   assert.equal(restored.schedules[0].schedule.filter.group,'')
   assert.deepEqual(restored.schedules[0].schedule.filter.groups,[])
   assert.deepEqual(restored.triggerGroups,[])
@@ -560,7 +600,7 @@ try {
   await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
   await page.getByLabel('优先级',{exact:true}).fill('10')
   assert.equal(await page.locator('.plan-tab').count(),0)
-  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  assert.equal(await page.getByText('未降智时自动移回正常分组',{exact:true}).count(),0)
   await selectSection('rules')
 
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
@@ -573,7 +613,7 @@ try {
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
   const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
   assert.notEqual(plans[0].id,plans[1].id)
-  assert.equal(plans[1].autoRestore,true)
+  assert.ok(plans.every(p=>!('autoRestore' in p)))
   assert.ok(plans.every(p=>!('detection' in p)))
   const shared=await page.evaluate(()=>window.__fixture.bootstrap.config)
   assert.deepEqual(shared.detectionMethods,['audio','top_p','fingerprint'])
@@ -1048,7 +1088,7 @@ try {
     await detect.last().scrollIntoViewIfNeeded()
     await detect.last().click()
     await dialog.getByRole('button',{name:'不再弹出',exact:true}).click()
-    await dialog.getByText(/参数配置 → 检测进程 → 检测请求/).waitFor()
+    await dialog.getByText(/参数配置 → 触发方式 → 手动触发/).waitFor()
     await assertCentred()
     const buttons=await Promise.all(['不再弹出','恢复弹出','取消'].map(name=>dialog.getByRole('button',{name,exact:true}).boundingBox({timeout:500}).catch(()=>null)))
     assert(buttons[0]===null&&buttons[1].x<buttons[2].x)
@@ -1065,6 +1105,7 @@ try {
     assert(Math.abs(toastBox.x+toastBox.width/2-viewport.width/2)<=2,`toast not centred: ${JSON.stringify(toastBox)}`)
     await host.evaluate(n=>{n.scrollTop=0})
     await tall.getByRole('button',{name:'参数配置',exact:true}).click()
+    await tall.getByRole('button',{name:'手动触发',exact:true}).click()
     const confirmSwitch=tall.getByRole('switch',{name:'手动检测前弹出确认窗口'})
     assert.equal(await confirmSwitch.isChecked(),false)
     await confirmSwitch.locator('..').click()

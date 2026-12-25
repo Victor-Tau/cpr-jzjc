@@ -977,7 +977,7 @@ class Integration(unittest.TestCase):
                               model=model,candidates=[candidate]),stage='scheduling',timeout_ms=1000)[0]
 
     def test_passive_hit_only_queues_active_recheck_and_shares_cooldown(self):
-        self.config(triggerErrorCodes=[],passive=dict(enabled=True),triggerPendingGroupId='group-degraded')
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True),moveBeforeDetection=False,pendingGroupId='group-degraded')
         sample=self.passive_sample
         for r,options in [('failed',dict(outcome='failed')),('bad',dict(status=429)),('explicit',dict(explicit=True)),
                           ('sol',dict(model='gpt-6.2-sol'))]:
@@ -996,7 +996,7 @@ class Integration(unittest.TestCase):
         report=self.host.request('api/report?id='+jobs[0]['id'])
         self.assertEqual(report['trigger']['requestId'],'first')
         self.assertIn('gpt-6.3-astra',report['trigger']['message'])
-        self.assertFalse(report['config']['triggerPendingGroupId'])
+        self.assertFalse(report['config'].get('moveBeforeDetection'))
         self.assertFalse(self.host.updates)
         self.assertEqual(len(self.host.executions),1)
         self.assertNotIn('PRIVATE_',str(self.host.state))
@@ -1239,7 +1239,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.passive_schedule()['decision'],'delegate')
 
     def test_passive_uses_active_verdict_and_independent_queue(self):
-        self.config(triggerErrorCodes=[503], triggerPendingGroupId='group-degraded',
+        self.config(triggerErrorCodes=[503],moveBeforeDetection=False,pendingGroupId='group-degraded',
                     passive=dict(enabled=True),detectionMethod='audio',confirmationRounds=1)
         self.error_log('simultaneous',upstreamStatusCode=503)
         self.passive_sample('same-window')
@@ -1591,6 +1591,8 @@ class Integration(unittest.TestCase):
 
     def test_registration_and_queries(self):
         _,payload=self.host.call('management.register',stage='registration',timeout_ms=5000);registration=json.loads(payload);self.assertIn('api/report',[r['path'] for r in registration['routes']])
+        version=json.loads((ROOT/'plugin.json').read_text())['version']
+        self.assertEqual(registration['pages'][0]['description'],f'v{version} · Powered by Tau')
         self.assertIn(('POST','api/dispatch'),[(r['method'],r['path']) for r in registration['routes']])
         self.assertEqual(self.host.request('api/accounts')['accounts'][0]['groups'][0]['id'],'group-test')
         self.assertIn('gpt-6.1-sol',self.host.request('api/models?keyId=key-test')['models'])
@@ -1999,13 +2001,12 @@ class Integration(unittest.TestCase):
         self.assertIn('正常分组不存在',bad['error']['message'])
         for invalid in (['group-test',''],['group-test','has space'],[f'g{i}' for i in range(101)]):
             self.host.request('api/config/preview',{'config':{'normalGroupIds':invalid}},ok=False)
-        restore=dict(triggerPendingGroupId='pending',triggerAutoRestore=True,targetGroupId='group-degraded')
+        restore=dict(moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,targetGroupId='group-degraded')
         for overlap in ('pending','group-degraded'):
             self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test',overlap])},ok=False)
         self.host.request('api/config/preview',{'config':dict(restore,normalGroupIds=['group-test','group-extra'])})
         plan=self.plan('recover','group-test')
-        plan['autoRestore']=True
-        self.host.request('api/config/preview',{'config':dict(schedules=[plan],keyId='key-test',normalGroupIds=['group-test','group-degraded'],targetGroupId='group-degraded')},ok=False)
+        self.host.request('api/config/preview',{'config':dict(restore,schedules=[plan],keyId='key-test',normalGroupIds=['group-test','group-degraded'])},ok=False)
 
     def test_move_normal_joins_every_selected_group(self):
         self.normal_group_setup();self.config(normalGroupIds=['group-test','group-extra'])
@@ -2043,8 +2044,7 @@ class Integration(unittest.TestCase):
     def test_plan_restores_multiple_normal_groups(self):
         self.normal_group_setup()
         plan=self.plan('recovery','group-degraded')
-        plan['autoRestore']=True
-        self.config(schedules=[plan],detectionMethod='audio',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
+        self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',normalGroupIds=['group-test','group-extra']);self.host.memberships=['group-degraded']
         original=self.host.callback
         def callback(method,p,body):
             if method=='host.model.stream_read':
@@ -2196,20 +2196,21 @@ class Integration(unittest.TestCase):
         self.host.callback=callback
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['jobs'][0]['verdict'],'no_match')
-        plan['autoRestore']=True
-        self.config(schedules=[plan])
+        self.normal_group_setup()
+        self.config(schedules=[plan],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True)
         self.host.fail_model=True
         self.run_plan('check','failed')
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['jobs'][0]['status'],'failed')
-        self.assertEqual(self.host.move_calls,0)
+        self.assertEqual(self.host.move_calls,1)
+        self.assertEqual(self.host.memberships,['pending'])
 
     def test_multi_plan_group_cycle_and_manual_clock(self):
         normal=self.plan('normal','group-test')
         normal['schedule']['intervalMinutes']=60
         recovery=self.plan('recovery','group-degraded')
-        recovery['autoRestore']=True
-        self.config(schedules=[normal,recovery],detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
+        self.normal_group_setup()
+        self.config(schedules=[normal,recovery],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
         due=self.host.request('api/jobs')['nextDue']
         original=self.host.callback
         def callback(method,p,body):
@@ -2227,13 +2228,13 @@ class Integration(unittest.TestCase):
         self.host.tick(2)
         self.assertEqual(self.host.memberships,['group-test'])
         self.assertEqual(self.host.request('api/jobs')['nextDue'],due)
-        self.assertEqual(self.host.move_calls,2)
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-degraded'],['pending'],['group-test']])
         self.assertEqual(self.host.disable_calls,0)
 
     def test_multi_plan_restore_guards_and_validation(self):
         p=self.plan('recover','group-test')
-        p['autoRestore']=True
-        self.config(schedules=[p],detectionMethod='audio',normalGroupId='group-degraded')
+        self.normal_group_setup()
+        self.config(schedules=[p],moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,detectionMethod='audio',normalGroupId='group-degraded')
         self.run_plan('recover')
         self.host.memberships=[]
         original=self.host.callback
@@ -2244,11 +2245,13 @@ class Integration(unittest.TestCase):
         self.host.callback=callback
         self.host.tick(2)
         j=self.host.request('api/jobs')['jobs'][0]
-        self.assertEqual(j['groupState'],'failed')
+        self.assertEqual(j['status'],'failed')
+        self.assertIn('分组已变化',j['message'])
+        self.assertFalse(self.host.executions)
         self.assertEqual(self.host.move_calls,0)
         for plans in ([p,p],[dict(p,name=' ')],[dict(p,schedule=dict(p['schedule'],timezone='bad'))]):
             self.host.request('api/config/preview',{'config':dict(keyId='key-test',normalGroupId='group-test',schedules=plans)},ok=False)
-        self.host.request('api/config/preview',{'config':dict(keyId='key-test',schedules=[p])},ok=False)
+        self.host.request('api/config/preview',{'config':dict(keyId='key-test',schedules=[p],autoRestore=True)},ok=False)
         self.host.request('api/schedules/run',dict(id='recover',requestId='stale',revision=0),ok=False)
 
     def test_multi_plan_migrate_legacy_and_preserve_clock(self):
@@ -2265,7 +2268,7 @@ class Integration(unittest.TestCase):
         plan=b['config']['schedules'][0]
         self.assertNotIn('detection',plan)
         self.assertEqual(b['config']['failureRetries'],7)
-        self.assertFalse(plan['autoRestore'])
+        self.assertNotIn('autoRestore',plan)
         self.assertEqual(plan['schedule']['filter']['group'],'group-test')
         self.assertEqual(self.host.request('api/config/preview',{'config':cfg})['config']['schedules'],[plan])
 
@@ -2292,10 +2295,54 @@ class Integration(unittest.TestCase):
                'clientStatusCode':None,'upstreamStatusCode':None,'providerErrorCode':'server_is_overloaded','requestKind':None,'subagentKind':None,
                'message':'OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503','metadata':{'source':source}}
         entry.update(fields);self.host.error_logs.append(entry);return entry
+    def test_shared_pending_group_and_restore_all_sources(self):
+        self.normal_group_setup()
+        self.config(schedules=[self.plan('routine','group-test')],passive=dict(enabled=True),
+                    moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,
+                    normalGroupId='group-test',triggerCooldownMinutes=0,detectionMethod='top_p')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                self.assertEqual(self.host.memberships,['pending'])
+                return model_events({'type':'response.completed','response':{'top_p':1}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        for source in ('manual','schedule','passive','error_code'):
+            if source=='manual': self.submit()
+            if source=='schedule': self.run_plan('routine')
+            if source=='passive': self.passive_sample('passive')
+            if source=='error_code': self.error_log('log')
+            self.host.tick(2)
+            j=next(j for j in self.host.request('api/jobs')['jobs'] if j['source']==source)
+            self.assertTrue(j['triggerGroupVerified'])
+            self.assertEqual((j['verdict'],j['groupState']),('no_match','moved'))
+            self.assertEqual(self.host.memberships,['group-test'])
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-test']]*4)
+
+    def test_legacy_log_pending_group_requires_opt_in_on_upgrade(self):
+        c=self.config(normalGroupId='group-test',skipDetectConfirm=True)
+        c.update(triggerPendingGroupId='group-degraded',triggerAutoRestore=True)
+        preview=self.host.request('api/config/preview',dict(config=c))['config']
+        self.host.close()
+        state=self.host.state
+        state['control','main']['value']['config']=c
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        migrated=self.host.request('api/bootstrap')['config']
+        self.assertEqual(migrated,preview)
+        self.assertTrue(migrated['skipDetectConfirm'])
+        self.assertTrue(migrated['reviewTestGroup'])
+        self.assertEqual(migrated['pendingGroupId'],'group-degraded')
+        self.assertFalse(migrated.get('moveBeforeDetection') or migrated.get('autoRestore'))
+        self.assertNotIn('triggerPendingGroupId',migrated)
+        self.error_log('old-rule')
+        self.host.tick(2)
+        self.assertFalse(self.host.move_calls)
+        self.assertTrue(self.host.executions)
+
     def test_request_log_moves_before_probe_and_then_applies_degraded_rule(self):
         self.host.groups.append({'id':'pending','name':'待测试'})
-        self.confirmed_config(triggerPendingGroupId='pending',triggerGroups=['group-test'],
-                              triggerAutoRestore=True,normalGroupId='group-test',
+        self.confirmed_config(moveBeforeDetection=True,pendingGroupId='pending',triggerGroups=['group-test'],
+                              autoRestore=True,normalGroupId='group-test',
                               autoMoveGroup=True,targetGroupId='group-degraded')
         original=self.host.callback
         def callback(method,p,body):
@@ -2312,7 +2359,7 @@ class Integration(unittest.TestCase):
         self.assertTrue(self.host.enabled)
     def run_restore_check(self, on_probe=None, **options):
         self.host.groups.append({'id':'pending','name':'待测试'})
-        cfg=dict(triggerPendingGroupId='pending',normalGroupId='group-test',triggerAutoRestore=True,
+        cfg=dict(moveBeforeDetection=True,pendingGroupId='pending',normalGroupId='group-test',autoRestore=True,
                  requestModel='gpt-5.6-luna',degradedModels=['gpt-5.6-luna'])
         self.config(**(cfg | options))
         original=self.host.callback
@@ -2334,7 +2381,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(job['verdict'],'inconclusive')
         self.assertEqual(self.host.memberships,['pending'])
     def test_request_log_restore_off(self):
-        job=self.run_restore_check(triggerAutoRestore=False)
+        job=self.run_restore_check(autoRestore=False)
         self.assertEqual(job['verdict'],'no_match')
         self.assertEqual(self.host.memberships,['pending'])
     def test_request_log_restore_external_change(self):
@@ -2351,12 +2398,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),1)
     def test_request_log_restore_validation(self):
         b=self.host.request('api/bootstrap')
-        self.assertFalse(b['config']['triggerAutoRestore'])
-        b['config'].update(triggerPendingGroupId='group-test',normalGroupId='group-test',triggerAutoRestore=True)
+        self.assertFalse(b['config'].get('autoRestore'))
+        b['config'].update(moveBeforeDetection=True,pendingGroupId='group-test',normalGroupId='group-test',autoRestore=True)
         bad=self.host.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
         self.assertIn('自动移回',bad['error']['message'])
     def test_request_log_failed_group_verification_blocks_probe(self):
-        self.config(triggerErrorCodes=[503],triggerPendingGroupId='group-degraded')
+        self.config(triggerErrorCodes=[503],moveBeforeDetection=True,pendingGroupId='group-degraded')
         self.host.ignore_move=True
         self.error_log('failed-move',upstreamStatusCode=503)
         self.host.tick(2)
@@ -2368,15 +2415,16 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.move_calls,1)
     def test_request_log_pending_group_validation_and_manual_scope(self):
         b=self.host.request('api/bootstrap')
-        self.assertEqual(b['config']['triggerPendingGroupId'],'')
-        b['config']['triggerPendingGroupId']='missing'
+        self.assertFalse(b['config'].get('pendingGroupId'))
+        b['config'].update(moveBeforeDetection=True,pendingGroupId='missing')
         bad=self.host.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
         self.assertIn('待测试分组不存在',bad['error']['message'])
-        self.config(triggerPendingGroupId='group-degraded')
+        self.config(moveBeforeDetection=True,pendingGroupId='group-degraded')
         self.submit()
         self.host.tick()
         self.assertTrue(self.host.executions)
-        self.assertEqual(self.host.move_calls,0)
+        self.assertEqual(self.host.move_calls,1)
+        self.assertEqual(self.host.memberships,['group-degraded'])
     def test_request_log_filters_by_plan_and_group_before_queueing(self):
         self.config(triggerErrorCodes=[503],triggerPlans=['plus','PRO'],triggerGroups=['group-test','__ungrouped__'])
         self.host.memberships=['group-degraded','group-test']
@@ -2396,7 +2444,7 @@ class Integration(unittest.TestCase):
         self.host.tick()
         self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],3)
     def test_removed_ws_trigger_ignores_legacy_events_and_settings(self):
-        self.config(triggerErrorCodes=[],triggerPendingGroupId='group-degraded',
+        self.config(triggerErrorCodes=[],moveBeforeDetection=False,pendingGroupId='group-degraded',
                     passive=dict(enabled=True,plans=['plus']))
         state=self.host.state
         self.host.close()
@@ -2626,7 +2674,8 @@ class Integration(unittest.TestCase):
         old=dict(config,schedules=[plan])
         preview=self.host.request('api/config/preview',dict(config=old))['config']
         self.assertTrue(preview['reviewScheduleActions'])
-        self.assertTrue(preview['schedules'][0]['autoRestore'])
+        self.assertNotIn('autoRestore',preview['schedules'][0])
+        self.assertTrue(preview['reviewTestGroup'])
         self.assertNotIn('detection',preview['schedules'][0])
         self.assertFalse(preview['autoMoveGroup'])
         self.host.close()
@@ -2641,8 +2690,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(snapshot['autoMoveGroup'])
         self.config(reviewScheduleActions=False)
         self.assertNotIn('reviewScheduleActions',self.host.request('api/bootstrap')['config'])
-        old['normalGroupId']=''
-        self.assertFalse(self.host.request('api/config/preview',dict(config=old))['config']['schedules'][0]['autoRestore'])
+        self.assertFalse(snapshot.get('autoRestore'))
 
     def submit_other(self, request='other'):
         self.host.additional_accounts=[dict(id='other',name='other',provider='openai',enabled=True,status='normal',groups=[])]

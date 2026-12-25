@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.69.0-rc.4 至 3.70.0](https://img.shields.io/badge/CPR-3.69.0--rc.4_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
+[![CPR 3.70.0 RC 至正式版](https://img.shields.io/badge/CPR-3.70.0--rc_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测、音频输入能力检测和主动 `top_p` 检测。
 
@@ -22,8 +22,8 @@
 | 失败处理 | 每轮失败后重试 0–99 次；认证、Key 权限或模型参数拒绝后，可选择停止账户调度或保留调度等待下次自动检测 |
 | 降智检测与复检 | 指纹、音频和 `top_p` 可单独或组合启用，支持调整执行顺序和指定复检方法 |
 | 检测进程 | 手动、被动、日志和定时共用检测请求、降智检测及降智处理。同一账户已有任务时跳过重复触发 |
-| 定时检查 | 同时启用多个计划，按 CPR 分组、订阅等筛选或指定账户，分别设置周期、优先级和自动移回条件，可在复测未降智后自动移回正常组 |
-| [被动检测](docs/usage.md#被动检测) | 独立筛选订阅和分组，按上游模型配置 HTTP Safety Buffering、HTTP 和 WebSocket 的 `top_p`。命中后触发主动检测，检测前不移组 |
+| 定时检查 | 同时启用多个计划，按 CPR 分组、订阅等筛选或指定账户，分别设置周期和优先级，使用统一的检测前移组和未降智自动移回设置 |
+| [被动检测](docs/usage.md#被动检测) | 独立筛选订阅和分组，按上游模型配置 HTTP Safety Buffering、HTTP 和 WebSocket 的 `top_p`。命中后按检测进程设置主动复测 |
 | 请求日志触发 | 匹配 HTTP 状态码或上游错误码，按订阅、分组和冷却规则自动排队检测 |
 | 历史保留 | 按账户保留最近 N 条检测记录（默认 10，可设 1–100） |
 | 检测报告 | 查看每轮候选模型置信度或排名分、家族概率、请求记录、配置快照与指纹库版本 |
@@ -50,8 +50,8 @@
 
 | 项目 | 当前构建版本要求 |
 | --- | --- |
-| 插件版本 | **3.3.0** |
-| CPR 宿主 | **3.69.0-rc.4 起的 3.69.0 RC，以及 3.69.0 至 3.70.0 正式版**（清单支持，3.70.0 待宿主验证） |
+| 插件版本 | **3.4.0** |
+| CPR 宿主 | **3.70.0 RC 及 3.70.0 正式版**（正式版已通过版本匹配测试，待实机验证。3.69 请使用 [v3.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.3.0)） |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -73,6 +73,8 @@
 评分在插件进程内完成，首次使用时解码参考库，后续任务可复用已解码的检测器。
 
 ### 更新现有实例
+
+**[3.4.0 变更说明](docs/releases/v3.4.0.md)** · 四种触发方式共用[检测前后移组](docs/usage.md#检测前后移组)。升级后保留旧待测试分组，自动移入与自动移回先关闭。核对后可在「检测进程 → 降智处理」启用。冷却时间移至「检测请求」，手动确认窗口移至「触发方式 → 手动触发」。
 
 **[3.3.0 变更说明](docs/releases/v3.3.0.md)** · 旧计划改用全局检测参数。升级前建议导出旧配置，升级后请核对「检测进程 → 降智处理」中的自动移组、降智目标及正常分组。
 

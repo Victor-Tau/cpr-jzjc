@@ -7,7 +7,7 @@ import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
   Activity, ArchiveRestore, ArrowDown, ArrowUp, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
-  Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
+  Info, MousePointerClick, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import PassiveHelp from './PassiveHelp.vue'
 import { createRequestId } from '../request-id'
@@ -29,6 +29,7 @@ const sectionGroups = [
     { key: 'actions', label: '降智处理', icon: UserX },
   ] },
   { label: '触发方式', items: [
+    { key: 'manual', label: '手动触发', icon: MousePointerClick },
     { key: 'passive', label: '被动检测', icon: Activity },
     { key: 'trigger', label: '日志触发', icon: BellRing },
     { key: 'schedule', label: '定时检测', icon: CalendarClock },
@@ -61,6 +62,9 @@ function normalizeFilters(config: Config) {
   config.triggerPlans ??= []
   config.triggerGroups ??= []
   config.skipDetectConfirm ??= false
+  config.pendingGroupId ??= ''
+  config.moveBeforeDetection ??= false
+  config.autoRestore ??= false
   normalizeSchedules(config)
   useNormalGroupList(config)
 }
@@ -191,7 +195,7 @@ function editPlan(p:SchedulePlan) {
 function newPlan(from?:SchedulePlan) {
   const list=cfg.value.schedules ??= []
   const plan:SchedulePlan=from ? clone(from) : {
-    id:'',name:`定时计划 ${list.length+1}`,priority:0,autoRestore:false,
+    id:'',name:`定时计划 ${list.length+1}`,priority:0,
     schedule:emptySchedule()
   }
   plan.id=createRequestId()
@@ -257,6 +261,7 @@ const requestNumbers: NumberField[] = [
   { key: 'maxOutputTokens', label: '输出 token 上限', min: 512, max: 16384, help: '范围 512–16384。' },
   { key: 'timeoutSeconds', label: '单次请求超时（秒）', min: 0, step: 1, help: '默认 120 秒，0 表示仅受宿主调用预算限制。',
     detail: '执行时会提前预留校验和保存时间；页面即时执行预算为 170 秒，后台维护预算为 180 秒，默认 120 秒请求可完整等待，更长请求仍受本次剩余预算约束。预算内收到的部分正文通过样本校验后可接纳；仅推理内容不能作为样本。' },
+  { key: 'triggerCooldownMinutes', label: '检测冷却时间（分钟）', min: 0, max: 1440, step: 1, help: '被动检测与日志触发按账户共用，手动和定时不受限制。默认 30，设为 0 关闭冷却。' },
   { key: 'maxConcurrency', label: '并行检测数（批内同时探测账户数）', min: 1, max: 16, step: 1, help: '默认 4，最多 16；过大可能触发计量 Key 限流。',
     detail: '同一后台回调内最多并行检测的账户数，可提升批量检测整体速度；宿主限制单次回调最多 16 路并发流，过大也可能触发计量 Key 限流而浪费重试。' },
 ]
@@ -270,13 +275,13 @@ const ruleNumbers: NumberField[] = [
   { key: 'retryDelaySeconds', label: '复测与失败重试间隔（秒）', min: 0, max: 3600, help: '最短间隔为 0–3600 秒。设为 0 时，时间预算充足即可连续执行。' },
 ]
 const visibleRules = computed(()=>ruleNumbers.filter(f=>(fingerprintEnabled.value || !['lowConfidencePercent','degradedPercent','lowConfidenceRetries'].includes(f.key))))
-const commonRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency'].includes(f.key))
+const commonRequestNumbers = requestNumbers.filter(f => ['timeoutSeconds', 'maxConcurrency', 'triggerCooldownMinutes'].includes(f.key))
 
 const keyOptions = computed(() => props.keys.map(k => ({ value: k.id, label: k.name })))
 const modelOptions = computed(() => models.value.map(m => ({ value: m, label: m })))
 const effortOptions = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(s => ({ value: s, label: s || '不传递' }))
 const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label: g.name })))
-const pendingOptions = computed(() => [{ value: '', label: '不移组（默认）' }, ...groupChoices.value])
+const pendingOptions = computed(() => [{ value: '', label: '未选择' }, ...groupChoices.value])
 const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
 const normalSelection = computed({
   get: () => cfg.value.normalGroupIds ?? [],
@@ -317,15 +322,17 @@ const toggleModel = (model: string, checked: boolean) => {
   cfg.value.degradedModels = checked ? [...cfg.value.degradedModels, model] : cfg.value.degradedModels.filter(x => x !== model)
 }
 
-watch(() => cfg.value.triggerPendingGroupId, group => {
-  if (!group) cfg.value.triggerAutoRestore = false
+watch(() => cfg.value.moveBeforeDetection, enabled => {
+  if (!enabled) cfg.value.autoRestore = false
 })
 const restoreError = computed(() => {
   const c = cfg.value
-  if (!c.triggerAutoRestore) return ''
+  if (!c.moveBeforeDetection) return ''
+  if (!c.pendingGroupId) return '请选择待测试分组'
+  if (!c.autoRestore) return ''
   const normal = c.normalGroupIds ?? []
   if (!normal.length) return '请选择未降智后移回的正常分组'
-  if (normal.some(g => [c.triggerPendingGroupId, c.targetGroupId].includes(g))) return '正常分组须与待测试、降智目标分组不同'
+  if (normal.some(g => [c.pendingGroupId, c.targetGroupId].includes(g))) return '正常分组须与待测试、降智目标分组不同'
   return ''
 })
 const invalidCodes = computed(() => splitCodes(codesText.value).filter(code => /^\d+$/.test(code)
@@ -348,9 +355,9 @@ const bankMeta = computed(() => [
 ])
 
 function useDefaults() {
-  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10, triggerCooldownMinutes: 30, triggerPendingGroupId: '', triggerAutoRestore: false })
+  Object.assign(cfg.value, { lowConfidencePercent: 20, degradedPercent: 90, confirmationRounds: 1, lowConfidenceRetries: 1, failureRetries: 4, requestRejectedAction: 'continue', retryDelaySeconds: 10, retentionDays: 3, retentionPerAccount: 10 })
   codesText.value = 'server_is_overloaded'
-  rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟、检测前不移组。保存后生效。'
+  rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码。保存后生效。'
 }
 function exportConfig() {
   const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: props.config }
@@ -404,13 +411,15 @@ function save() {
     emit('error',passiveError.value)
     return
   }
-  if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
+  if (restoreError.value) { showSection('actions'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
   if (!mapping) { showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
-  emit('save', clone(cfg.value))
+  const next = clone(cfg.value)
+  if (next.moveBeforeDetection) next.reviewTestGroup = false
+  emit('save', next)
 }
 </script>
 
@@ -439,9 +448,15 @@ function save() {
       </div>
     </nav>
     <div :id="id('panel')" class="section-list">
+    <div v-if="cfg.reviewTestGroup" class="notice review-actions tone-warning block" role="status">
+      <TriangleAlert :size="15" />
+      <span>待测试分组和未降智自动移回已改为四种触发方式共用。升级时已关闭这两项。请核对保留的分组，按需开启并保存。</span>
+      <ZButton v-if="currentSection !== 'actions'" size="small" @click="showSection('actions')">核对待测试分组</ZButton>
+      <ZButton v-else size="small" @click="cfg.reviewTestGroup=false">已核对分组</ZButton>
+    </div>
     <div v-if="cfg.reviewScheduleActions" class="notice review-actions tone-warning block" role="status">
       <TriangleAlert :size="15" />
-      <span>旧计划已改用全局检测参数。确认降智后自动移组当前{{ cfg.autoMoveGroup ? '开启' : '关闭' }}。请核对目标分组、正常分组和各计划的自动移回设置。正常分组为空或与降智目标冲突的旧计划已关闭自动移回。</span>
+      <span>旧计划已改用全局检测参数。确认降智后自动移组当前{{ cfg.autoMoveGroup ? '开启' : '关闭' }}。请核对降智目标和正常分组。</span>
       <ZButton v-if="currentSection !== 'actions'" size="small" @click="showSection('actions')">核对降智处理</ZButton>
       <ZButton v-else size="small" @click="cfg.reviewScheduleActions=false">已核对，保存后不再提示</ZButton>
     </div>
@@ -470,7 +485,6 @@ function save() {
         <div class="plan-line">
           <span>{{ scopeLabel(p) }}</span><span>{{ period(p) }}</span>
           <span class="pill tone-primary">{{ selectedMethods.map(m => detectionMethodLabels[m]).join(' → ') }}</span>
-          <span v-if="p.autoRestore" class="pill tone-success">正常后自动移回</span>
         </div>
         <div class="plan-line help">
           <span>当前匹配 {{ accounts.filter(a=>matchesSchedule(a,p.schedule)).length }} 个账户</span>
@@ -541,21 +555,23 @@ function save() {
         <div v-for="a in preview" :key="a.id">{{ a.email || a.name }} · {{ a.id }}</div>
       </details>
       <span class="help">动态范围在每次执行时重新匹配，每次最多提交 500 个已启用的 OpenAI 账户。</span>
-      <div class="normal-group">
-        <ZSwitch v-model="editing.autoRestore" label="未降智时自动移回正常分组" />
-        <span class="help">仅在本计划明确判定未降智时，移回「检测进程 → 降智处理」中的正常分组。失败、不确定或分组已变化时保留原分组。</span>
-      </div>
       <span v-if="preview.length>500" class="notice tone-warning block">匹配超过 500 个账户，请缩小范围。</span>
+    </section>
+
+    <section v-if="currentSection === 'manual'" ref="panel" class="panel manual" tabindex="-1" :aria-labelledby="id('manual')">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><MousePointerClick :size="17" /></span><div><h3 :id="id('manual')">手动触发</h3><p>在账户页点击「检测」或「检测所选」时生效。</p></div></div>
+      </div>
+      <div class="field">
+        <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />
+        <span class="help">关闭后直接加入检测队列。计量 Key、检测方法和移组设置均沿用「检测进程」。</span>
+      </div>
     </section>
 
     <!-- 1. Request -->
     <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
-      </div>
-      <div class="field confirm-switch">
-        <ZSwitch v-model="confirmBeforeDetect" label="手动检测前弹出确认窗口" />
-        <span class="help">关闭后，点击「检测」或「检测所选」会直接加入检测队列。</span>
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
@@ -668,11 +684,27 @@ function save() {
       </div>
     </section>
 
-    <!-- 3. Actions after confirmation -->
+    <!-- Shared account actions -->
     <section v-if="currentSection === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>达到确认轮数后自动执行；两项可同时开启，分别执行。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">降智处理</h3><p>手动、被动、日志和定时检测共用以下设置。</p></div></div>
       </div>
+      <div class="field">
+        <ZSwitch v-model="cfg.moveBeforeDetection" label="检测前移入待测试分组" />
+        <span class="help">启用后，移组并校验成功才发送检测请求。移组失败会停止本次检测。</span>
+      </div>
+      <div v-if="cfg.moveBeforeDetection || cfg.pendingGroupId" class="normal-group">
+        <span class="field-label">待测试分组</span>
+        <ZSelect v-model="cfg.pendingGroupId" class="normal-select" :options="pendingOptions" placeholder="选择已有分组" aria-label="待测试分组" />
+        <span v-if="!cfg.moveBeforeDetection" class="help">已保留所选分组，当前不会自动移入。</span>
+        <div v-else class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请核对计量 Key 的访问权限。若检测失败、取消、证据不足或未启用相应的后续移组，账户将留在待测试组。</span></div>
+      </div>
+      <div v-if="cfg.moveBeforeDetection" class="normal-group">
+        <ZSwitch v-model="cfg.autoRestore" label="未降智时自动移回正常分组" />
+        <span class="help">仅在明确判定未降智且账户仍在待测试组时，移入下方选择的正常分组。</span>
+      </div>
+      <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
+      <h4 class="pending-group">确认降智后</h4>
       <div class="options">
         <div class="option" :class="{ on: cfg.autoDisable }">
           <div class="option-main">
@@ -695,7 +727,7 @@ function save() {
       <div class="normal-group">
         <span class="field-label">正常分组</span>
         <ZSelect v-model="normalSelection" multiple clearable class="normal-select" :options="normalOptions" placeholder="不使用（隐藏移回正常按钮）" aria-label="正常分组" />
-        <span class="help">可多选，移回时账户同时加入所选的全部分组。手动移回、日志触发和定时计划的自动移回共用此设置。移组不改变账户调度状态。</span>
+        <span class="help">可多选，移回时账户同时加入所选的全部分组。手动移回和四种触发方式的自动移回共用此设置。移组不改变账户调度状态。</span>
       </div>
       <div v-if="cfg.autoDisable" class="notice tone-warning block"><TriangleAlert :size="15" />关闭账户调度后，定时计划会跳过该账户，无法自动复测恢复。</div>
       <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
@@ -714,7 +746,6 @@ function save() {
       <div class="grid">
         <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="passive.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="被动检测订阅筛选" /></div>
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="passive.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="被动检测分组筛选" /></div>
-        <p class="help span-all">每项可多选，留空表示不限。两项都选时，账户需要同时符合这两个条件。</p>
       </div>
       <div class="plan-line">
         <strong>检测内容</strong>
@@ -741,10 +772,6 @@ function save() {
         </div>
       </div>
       <p v-if="passiveError" role="alert" class="help text-danger">{{ passiveError }}</p>
-      <div class="notice tone-info block">
-        <Info :size="15" />
-        <span>复测使用「检测请求」中的计量 Key，会产生用量。<template v-if="cfg.triggerCooldownMinutes">被动检测和日志触发合计，每个账户 {{ cfg.triggerCooldownMinutes }} 分钟内只排队一次。</template><template v-else>当前未设置冷却时间。</template>复测前不移组。</span>
-      </div>
       <div class="plan-line">
         <strong>账户观测 · {{ observations.accounts.length }}</strong>
         <ZButton size="small" :loading="refreshing" @click="refreshPassive()"><template #icon><RefreshCw :size="14" /></template>刷新观测</ZButton>
@@ -791,12 +818,7 @@ function save() {
           <span v-if="invalidCodes.length" :id="id('codes-help')" class="help text-danger field-error"><CircleAlert :size="12" aria-hidden="true" />无效错误码 · {{ invalidCodes.join('、') }}</span>
           <span v-else :id="id('codes-help')" class="help">可混填 100–599 的 HTTP 状态码和上游错误码，用逗号或空格分隔，最多 32 个。留空仅关闭错误码触发。</span>
         </div>
-        <div class="field">
-          <label class="field-label" :for="id('cooldown')">冷却时间（分钟）</label>
-          <input :id="id('cooldown')" class="control" type="number" min="0" max="1440" step="1" :value="cfg.triggerCooldownMinutes" :aria-describedby="id('cooldown-help')" @input="number($event, 'triggerCooldownMinutes')">
-          <span :id="id('cooldown-help')" class="help">仅与被动检测共用。默认 30，范围 0–1440，0 表示不冷却。</span>
-        </div>
-        <div v-if="errorTrigger" class="field">
+        <div v-if="errorTrigger" class="field span-all">
           <span class="field-label">运行状态</span>
           <dl class="stats">
             <div><dt>最近检查</dt><dd class="tabular">{{ date(errorTrigger.checkedAt) }}</dd></div>
@@ -808,24 +830,6 @@ function save() {
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
         <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
       </div>
-      <div class="field pending-group">
-        <span class="field-label">检测前移入待测试分组</span>
-        <ZSelect v-model="cfg.triggerPendingGroupId" class="normal-select" :options="pendingOptions" placeholder="不移组（默认）" aria-label="检测前移入待测试分组" />
-        <span class="help">仅对通过上述筛选和冷却检查的日志触发任务生效。移组校验失败时停止本次检测，原因见检测历史。</span>
-      </div>
-      <template v-if="cfg.triggerPendingGroupId">
-        <div class="normal-group">
-          <ZSwitch v-model="cfg.triggerAutoRestore" label="未降智时自动移回正常分组" />
-          <span class="help">仅在本次日志检测明确判定为“未降智”时移回。证据不足、检测失败或取消时保留在待测试组。</span>
-        </div>
-        <div v-if="cfg.triggerAutoRestore" class="normal-group">
-          <span class="field-label">正常分组</span>
-          <ZSelect v-model="normalSelection" multiple clearable class="normal-select" :options="normalOptions" placeholder="选择正常分组（可多选）" aria-label="正常分组" />
-          <span class="help">与账户列表的“移回正常”共用，账户同时加入所选的全部分组。确认降智时按“降智处理”设置执行。</span>
-          <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
-        </div>
-        <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请确保普通用户的 Key 无权调用该组，计量 Key 可用于检测。移回时只加入所选的正常分组。</span></div>
-      </template>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>
     </section>
 
@@ -908,7 +912,7 @@ function save() {
 
 <style scoped>
 
-.confirm-switch { margin-bottom: var(--space-5); }
+.manual { --icon-color: #007aa6; }
 /* ---------- Layout: save bar on top, source list on the left ---------- */
 .settings {
   display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 16px 24px;

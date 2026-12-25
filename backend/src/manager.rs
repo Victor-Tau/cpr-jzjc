@@ -533,8 +533,7 @@ impl Manager {
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
         }
-        // All entry points snapshot the same process. Only log isolation and
-        // the opt-in restoration conditions belong to individual triggers.
+        // All four sources share the same detection and group policy.
         let global = &self.control.config;
         let mut cfg = Config {
             detection: global.detection.clone(),
@@ -542,13 +541,12 @@ impl Manager {
             passive: None,
             ..Config::default()
         };
-        if matches!(trigger, Trigger::Log) {
-            cfg.trigger_pending_group_id = global.trigger_pending_group_id.clone();
-            cfg.trigger_auto_restore = global.trigger_auto_restore;
+        if !cfg.move_before_detection {
+            cfg.pending_group_id.clear();
         }
         // Older readers reject the multi-group field. Only restoration jobs
         // need to persist it in their snapshot.
-        if !cfg.trigger_auto_restore && !plan.is_some_and(|p| p.auto_restore) {
+        if !cfg.auto_restore {
             cfg.normal_group_ids.clear();
         }
         if !cfg.uses_fingerprint() {
@@ -629,7 +627,7 @@ impl Manager {
                 plan: plan.map(|p| PlanSnapshot {
                     id: p.id.clone(),
                     name: p.name.clone(),
-                    auto_restore: p.auto_restore,
+                    legacy_auto_restore: false,
                     original_groups: a.groups.iter().map(|g| g.id.clone()).collect(),
                 }),
                 status: "queued".into(),
@@ -926,6 +924,10 @@ impl Manager {
         let mut compatible = self.control.config.clone();
         compatible.schedules.clear();
         compatible.review_schedule_actions = false;
+        compatible.review_test_group = false;
+        compatible.move_before_detection = false;
+        compatible.auto_restore = false;
+        compatible.pending_group_id.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
         if compatible.trigger_paused {
@@ -948,6 +950,10 @@ impl Manager {
         for i in 0..self.jobs.len() {
             let job = &mut self.jobs[i].0;
             let mut changed = job.config.keep_legacy_method();
+            changed |= job.config.move_before_detection || !job.config.pending_group_id.is_empty();
+            job.config.move_before_detection = false;
+            job.config.auto_restore = false;
+            job.config.pending_group_id.clear();
             job.active_top_p = false;
             changed |= job.config.passive.take().is_some();
             // Older audio enums cannot deserialize the NONE signal.
@@ -1030,27 +1036,23 @@ impl Manager {
     async fn validate_target_group(
         host: &HostClient,
         config: &Config,
-        include_trigger: bool,
+        include_pending: bool,
     ) -> Result<(), PluginFault> {
-        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
+        let check_pending = include_pending && config.move_before_detection;
         if !check_pending && config.target_group_id.is_empty() && config.normal_groups().is_empty()
         {
             return Ok(());
         }
         let groups = host::groups(host).await?;
-        Self::check_groups(config, include_trigger, &groups)
+        Self::check_groups(config, include_pending, &groups)
     }
     fn check_groups(
         config: &Config,
-        include_trigger: bool,
+        include_pending: bool,
         groups: &[Group],
     ) -> Result<(), PluginFault> {
-        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
-        if check_pending
-            && !groups
-                .iter()
-                .any(|g| g.id == config.trigger_pending_group_id)
-        {
+        let check_pending = include_pending && config.move_before_detection;
+        if check_pending && !groups.iter().any(|g| g.id == config.pending_group_id) {
             return Err(fault("待测试分组不存在，请重新选择"));
         }
         if !config.target_group_id.is_empty()
@@ -1297,16 +1299,17 @@ impl Manager {
             if group_set(&current) == wanted {
                 return Ok(());
             }
-            if let Some(plan) = &j.plan
+            if j.trigger_group_verified {
+                if current != [j.config.pending_group_id.as_str()] {
+                    return Err(fault("账户分组已变化，已停止自动移组"));
+                }
+            } else if let Some(plan) = &j.plan
                 && current.iter().collect::<BTreeSet<_>>()
                     != plan.original_groups.iter().collect::<BTreeSet<_>>()
             {
                 return Err(fault("账户分组已变化，已停止计划自动移组"));
             }
             if restore {
-                if j.plan.is_none() && current != [j.config.trigger_pending_group_id.as_str()] {
-                    return Err(fault("账户分组已变化，已停止自动移回"));
-                }
                 if !all_exist(target, &host::groups(host).await?) {
                     return Err(fault("正常分组不存在，请重新选择"));
                 }
@@ -1353,11 +1356,7 @@ impl Manager {
         self.jobs[i].0.action_message();
         self.save_job(host, i).await
     }
-    async fn prepare_trigger_group(
-        &mut self,
-        host: &HostClient,
-        i: usize,
-    ) -> Result<(), PluginFault> {
+    async fn prepare_test_group(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         let deadline = self.deadline.unwrap() - Duration::from_millis(500);
         let action = async {
             let identity = self.check_identity(host, i).await?;
@@ -1368,10 +1367,18 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
             let j = &self.jobs[i].0;
+            if let Some(plan) = &j.plan {
+                let current = host::account_groups(host, &j.account_id).await?;
+                if current != [j.config.pending_group_id.as_str()]
+                    && group_set(&current) != group_set(&plan.original_groups)
+                {
+                    return Err(fault("账户分组已变化，已停止计划自动移组"));
+                }
+            }
             Self::replace_groups(
                 host,
                 &j.account_id,
-                std::slice::from_ref(&j.config.trigger_pending_group_id),
+                std::slice::from_ref(&j.config.pending_group_id),
                 "待测试分组",
             )
             .await?;
@@ -1485,14 +1492,13 @@ impl Manager {
             }
             // Isolate all eligible accounts before spending the callback on probes.
             let isolation = self.active_jobs().find_map(|(i, j)| {
-                (j.source == "error_code"
-                    && j.status == "queued"
-                    && !j.config.trigger_pending_group_id.is_empty()
+                (j.status == "queued"
+                    && j.config.move_before_detection
                     && !j.trigger_group_verified)
                     .then_some(i)
             });
             if let Some(i) = isolation {
-                self.prepare_trigger_group(host, i).await?;
+                self.prepare_test_group(host, i).await?;
                 continue;
             }
             if deferred {

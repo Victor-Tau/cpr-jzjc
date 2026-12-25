@@ -100,7 +100,7 @@ fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "modeltrace-health".into(),
             title: "账号降智检测".into(),
-            description: None,
+            description: Some(concat!("v", env!("CARGO_PKG_VERSION"), " · Powered by Tau").into()),
             entry: "web/index.html".into(),
             icon: None,
         }],

@@ -34,7 +34,7 @@ export function matchesSchedule(a: Account, s: Config['schedule']) {
 export function normalizeSchedules(c: Config) {
   c.schedules ??= []
   if (!c.schedules.length && c.schedule.enabled) {
-    c.schedules.push({id:'legacy',name:'默认定时计划',priority:0,schedule:c.schedule,autoRestore:false})
+    c.schedules.push({id:'legacy',name:'默认定时计划',priority:0,schedule:c.schedule})
   }
   c.schedule = emptySchedule()
   for (const p of c.schedules) {

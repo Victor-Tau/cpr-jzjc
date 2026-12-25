@@ -144,9 +144,13 @@ pub struct Config {
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
     pub trigger_groups: Vec<String>,
-    /// Empty keeps the original memberships for log-triggered probes.
+    // Read the old log settings once, without enabling them for other sources.
+    #[serde(skip_serializing)]
     pub trigger_pending_group_id: String,
+    #[serde(skip_serializing)]
     pub trigger_auto_restore: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review_test_group: bool,
     /// Minimum minutes between passive or log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -188,8 +192,8 @@ pub struct Plan {
     // Read old state and backups only. Never write or execute a plan override.
     #[serde(default, rename = "detection", skip_serializing)]
     legacy_detection: Option<DetectionConfig>,
-    #[serde(default)]
-    pub auto_restore: bool,
+    #[serde(default, rename = "autoRestore", skip_serializing)]
+    legacy_auto_restore: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -225,6 +229,12 @@ pub struct DetectionConfig {
     pub failure_retries: u32,
     pub request_rejected_action: RequestRejectedAction,
     pub retry_delay_seconds: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub move_before_detection: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pending_group_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_restore: bool,
     pub auto_disable: bool,
     pub auto_move_group: bool,
     pub target_group_id: String,
@@ -271,6 +281,9 @@ impl Default for DetectionConfig {
             failure_retries: 4,
             request_rejected_action: RequestRejectedAction::Continue,
             retry_delay_seconds: 10,
+            move_before_detection: false,
+            pending_group_id: String::new(),
+            auto_restore: false,
             auto_disable: false,
             auto_move_group: false,
             target_group_id: String::new(),
@@ -381,6 +394,7 @@ impl Default for Config {
             trigger_groups: vec![],
             trigger_pending_group_id: String::new(),
             trigger_auto_restore: false,
+            review_test_group: false,
             trigger_cooldown_minutes: default_trigger_cooldown(),
             retention_days: HISTORY_RETENTION_DAYS,
             retention_per_account: DEFAULT_RETENTION_PER_ACCOUNT,
@@ -448,7 +462,8 @@ impl Config {
             // Preserve configured triggers for review.
             self.trigger_paused = self.passive.as_ref().is_some_and(|p| p.enabled)
                 || !self.trigger_error_codes.is_empty();
-            self.trigger_auto_restore = false;
+            self.auto_restore = false;
+            self.move_before_detection = false;
             self.schedule.enabled = false;
         }
         let mut migrated = global;
@@ -460,7 +475,7 @@ impl Config {
                     .is_some_and(DetectionConfig::retire_legacy_top_p)
             {
                 plan.schedule.enabled = false;
-                plan.auto_restore = false;
+                plan.legacy_auto_restore = false;
                 migrated = true;
             }
         }
@@ -468,15 +483,19 @@ impl Config {
     }
 
     pub fn migrate_schedule(&mut self) {
-        let normal = self.detection.normal_groups();
+        let mut review = !self.trigger_pending_group_id.is_empty() || self.trigger_auto_restore;
+        if !self.trigger_pending_group_id.is_empty() {
+            self.detection.pending_group_id = std::mem::take(&mut self.trigger_pending_group_id);
+        }
+        self.trigger_auto_restore = false;
         for plan in &mut self.schedules {
-            if plan.legacy_detection.take().is_some() {
-                self.review_schedule_actions = true;
-                // Never restore into an empty set or the degraded destination.
-                if normal.is_empty() || normal.contains(&self.detection.target_group_id) {
-                    plan.auto_restore = false;
-                }
-            }
+            self.review_schedule_actions |= plan.legacy_detection.take().is_some();
+            review |= std::mem::take(&mut plan.legacy_auto_restore);
+        }
+        if review {
+            self.review_test_group = true;
+            self.move_before_detection = false;
+            self.auto_restore = false;
         }
         if self.schedules.is_empty() && self.schedule != Schedule::default() {
             self.schedules.push(Plan {
@@ -485,7 +504,7 @@ impl Config {
                 priority: 0,
                 schedule: std::mem::take(&mut self.schedule),
                 legacy_detection: None,
-                auto_restore: false,
+                legacy_auto_restore: false,
             });
         }
     }
@@ -513,13 +532,6 @@ impl Config {
             {
                 return Err("计划名称应为 1–64 个字符".into());
             }
-            let normal = self.normal_groups();
-            if p.auto_restore && (normal.is_empty() || normal.contains(&self.target_group_id)) {
-                return Err(format!(
-                    "{}：自动移回需要选择不同于降智目标的正常分组",
-                    p.name
-                ));
-            }
             self.validate_schedule(&p.schedule)
                 .map_err(|e| format!("{}：{e}", p.name))?;
         }
@@ -533,19 +545,20 @@ impl Config {
         {
             return Err("开启降智移组前请选择目标分组".into());
         }
-        if self.trigger_pending_group_id.len() > 128
+        if (self.move_before_detection && self.pending_group_id.is_empty())
+            || self.pending_group_id.len() > 128
             || self
-                .trigger_pending_group_id
+                .pending_group_id
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err("待测试分组无效".into());
+            return Err("请选择有效的待测试分组".into());
         }
         let normal = self.normal_groups();
-        if self.trigger_auto_restore
-            && (self.trigger_pending_group_id.is_empty()
+        if self.auto_restore
+            && (!self.move_before_detection
                 || normal.is_empty()
-                || normal.contains(&self.trigger_pending_group_id)
+                || normal.contains(&self.pending_group_id)
                 || normal.contains(&self.target_group_id))
         {
             return Err(
@@ -933,7 +946,13 @@ pub struct ProbeOutcome {
 pub struct PlanSnapshot {
     pub id: String,
     pub name: String,
-    pub auto_restore: bool,
+    // Only jobs already submitted by older versions carry a plan-specific rule.
+    #[serde(
+        default,
+        rename = "autoRestore",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub legacy_auto_restore: bool,
     pub original_groups: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -1094,6 +1113,14 @@ impl Job {
             .get_mut("config")
             .is_some_and(Config::strip_legacy_mode);
         let mut job: Self = serde_json::from_value(value)?;
+        // Preserve the submitted log job's snapshot. Instance migration must
+        // never copy this opt-in to a new job.
+        if job.source == "error_code" && !job.config.trigger_pending_group_id.is_empty() {
+            job.config.detection.pending_group_id =
+                std::mem::take(&mut job.config.trigger_pending_group_id);
+            job.config.move_before_detection = true;
+            job.config.detection.auto_restore = job.config.trigger_auto_restore;
+        }
         // Passive settings belong to the instance, never to an active probe.
         // Config's new-instance default must not change a restored snapshot.
         job.config.passive = None;
@@ -1141,10 +1168,9 @@ impl Job {
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
     pub fn should_restore_group(&self) -> bool {
-        ((self.source == "error_code"
-            && self.trigger_group_verified
-            && self.config.trigger_auto_restore)
-            || (self.source == "schedule" && self.plan.as_ref().is_some_and(|p| p.auto_restore)))
+        ((self.trigger_group_verified && self.config.auto_restore)
+            || (self.source == "schedule"
+                && self.plan.as_ref().is_some_and(|p| p.legacy_auto_restore)))
             && self.status == "completed"
             && self.verdict == "no_match"
     }

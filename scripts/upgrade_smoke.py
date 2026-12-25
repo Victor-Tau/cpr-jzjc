@@ -80,9 +80,13 @@ def main():
                     plan = after["config"]["schedules"][0]
                     equivalent(value, plan["schedule"])
                     assert "detection" not in plan and after["config"]["keyId"] == cfg["keyId"]
-                    assert not plan["autoRestore"]
+                    assert "autoRestore" not in plan
+                elif key in ("triggerPendingGroupId","triggerAutoRestore"):
+                    assert not after["config"].get("moveBeforeDetection") and not after["config"].get("autoRestore")
+                    if key == "triggerPendingGroupId" and value:
+                        assert after["config"]["pendingGroupId"] == value
                 elif key == "schedules":
-                    expected = [{k: v for k, v in p.items() if k != "detection"} for p in value]
+                    expected = [{k: v for k, v in p.items() if k not in ("detection","autoRestore")} for p in value]
                     equivalent(expected, after["config"][key])
                     if any("detection" in p for p in value):
                         assert after["config"]["reviewScheduleActions"]

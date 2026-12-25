@@ -112,11 +112,11 @@
 .ov-foot+.ov-foot{margin-top:-4px}
 .ov-value+.ov-foot{margin-top:auto}
 .ov-foot.next-run,.ov-foot.last-hit{display:flex;gap:4px}
-.next-run>span,.last-hit>span{flex:none}
+.next-run>span{flex:none}
 .ov-foot .plan-next-name{flex:0 1 auto}
 .ov-foot .plan-next-name::before{content:'· '}
-.ov-foot :is(.hit-account,.hit-code){min-width:0;overflow:hidden;text-overflow:ellipsis}
-.ov-foot :is(.hit-account,.hit-code){flex:0 1 auto}
+.ov-foot.last-hit{align-items:center;align-self:flex-start;border:0;background:none;padding:0;cursor:pointer}
+.ov-foot.last-hit:is(:hover,:focus-visible),.last-hit:is(:hover,:focus-visible) b{color:var(--accent)}
 .ov-foot.text-warning{color:var(--orange-text)}
 .ov-foot>svg{vertical-align:-2px}
 
@@ -413,7 +413,7 @@
   .ov-filter .ov-label { white-space: normal; }
   .ov-status .ov-head { flex-wrap: wrap; }
   .ov-status .ov-foot { white-space: normal; overflow-wrap: anywhere; }
-  .ov-foot.next-run, .ov-foot.last-hit { flex-wrap: wrap; gap: 0 4px; }
+  .ov-foot.next-run { flex-wrap: wrap; gap: 0 4px; }
   .ov-foot + .ov-foot { margin-top: 0; }
   .list-actions { flex-wrap: wrap; }
   .list-actions > button { flex: 1 0 auto; }

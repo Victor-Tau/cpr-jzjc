@@ -64,7 +64,7 @@ const matrix = [
       </section>
       <section>
         <h3>为什么命中了却没看到复测？</h3>
-        <p>后台维护时才会排队。同一账户已有检测任务时会跳过。<template v-if="cooldown > 0">按当前设置，日志触发或被动触发排队后的 {{ cooldown }} 分钟内不会重复排队。</template><template v-else>当前未设置冷却时间。</template>可在「日志触发」调整共用的冷却时间。被动触发在检测前不会移组。</p>
+        <p>后台维护时才会排队。同一账户已有检测任务时会跳过。<template v-if="cooldown > 0">按当前设置，日志触发或被动触发排队后的 {{ cooldown }} 分钟内不会重复排队。</template><template v-else>当前未设置冷却时间。</template>可在「检测进程 → 检测请求」调整冷却时间。复测前是否移入待测试分组由「检测进程 → 降智处理」决定。</p>
       </section>
     </div>
     <template #footer><ZButton type="primary" @click="open=false">知道了</ZButton></template>

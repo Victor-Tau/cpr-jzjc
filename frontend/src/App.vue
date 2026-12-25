@@ -12,6 +12,7 @@ import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
 import { normalGroups } from './schedules'
 import Settings from './components/Settings.vue'
+import TriggerDetails from './components/TriggerDetails.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
@@ -32,6 +33,13 @@ const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
+const lastHit = ref<ErrorTrigger>()
+const hitOpen = ref(false)
+function showLastHit() {
+  if (!errorTrigger.value?.matchedAt) return
+  lastHit.value = { ...errorTrigger.value }
+  hitOpen.value = true
+}
 const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
 const queueOnly = ref(false)
 const resultOptions = [{value:'',label:'全部检测结果'},{value:'degraded',label:'降智'},{value:'no_match',label:'未降智'},{value:'other',label:'其他'}]
@@ -286,10 +294,11 @@ const snapshot = computed(() => {
   const planRows = r.plan ? [
     ['定时计划', r.plan.name], ['计量 Key', c.keyId], ['并行上限', c.maxConcurrency],
     ['确认降智后停用', c.autoDisable?'是':'否'], ['降智移组',c.autoMoveGroup?groupName(c.targetGroupId):'关闭'],
-    ['未降智自动移回', r.plan.autoRestore?groupNames(normalGroups(c)):'关闭']
   ] : []
   const common = [
     ...planRows,
+    ['检测前移组', c.moveBeforeDetection ? groupName(c.pendingGroupId) : '关闭'],
+    ['未降智自动移回', c.autoRestore || r.plan?.autoRestore ? groupNames(normalGroups(c)) : '关闭'],
     ['检测顺序', methodNames(c)], ['确认复检', c.confirmationMethod ? detectionMethodLabels[c.confirmationMethod] : '不要求'],
     ['请求模型', checkModels(c)],
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
@@ -524,6 +533,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     <p v-if="loading" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户与插件配置…</p>
 
     <div v-if="tab==='accounts'" key="accounts" class="view">
+      <div v-if="config?.reviewTestGroup" class="notice review-actions tone-warning" role="status">
+        <TriangleAlert :size="15" /><span>升级后检测前移组和未降智自动移回已关闭。请核对待测试分组和正常分组。</span>
+        <ZButton size="small" @click="settingsSection='actions'; tab='settings'">核对待测试分组</ZButton>
+      </div>
       <div v-if="config?.reviewScheduleActions" class="notice review-actions tone-warning" role="status">
         <TriangleAlert :size="15" /><span>定时计划已改用全局检测参数，确认降智后自动移组当前{{ config.autoMoveGroup ? '开启' : '关闭' }}。</span>
         <ZButton size="small" @click="settingsSection='actions'; tab='settings'">核对降智处理</ZButton>
@@ -556,7 +569,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <span class="ov-value ov-codes" title="命中任一条件时自动检测对应账户"><span v-if="errorTrigger.passive" class="code-chip">被动检测</span><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
             <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
-            <span class="ov-foot last-hit" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined"><template v-if="errorTrigger.matchedAt"><span>最近命中</span><span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span><span class="hit-code">· {{ errorTrigger.matchedCode }}</span><span>· {{ when(errorTrigger.matchedAt) }}</span></template><template v-else>暂无命中记录</template></span>
+            <button v-if="errorTrigger.matchedAt" type="button" class="ov-foot last-hit"
+              aria-haspopup="dialog" :title="`${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}`"
+              @click="showLastHit">最近命中 <b>{{ when(errorTrigger.matchedAt) }}</b><ChevronRight :size="13" aria-hidden="true" /></button>
+            <span v-else class="ov-foot">暂无命中记录</span>
           </template>
           <template v-else>
             <span class="ov-value ov-text off">未开启</span>
@@ -603,7 +619,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #groups="{row}">
             <div class="tag-list">
               <span v-for="g in row.groups" :key="g.id" class="pill group-pill" :title="g.name"
-                :class="g.id === config?.targetGroupId ? 'tone-danger' : g.id === config?.triggerPendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
+                :class="g.id === config?.targetGroupId ? 'tone-danger' : g.id === config?.pendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
               <span v-if="!row.groups.length" class="cell-empty">未分组</span>
             </div>
           </template>
@@ -724,6 +740,15 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       </section>
     </div>
 
+    <ZDialog v-model="hitOpen" title="最近命中" width="25rem">
+      <dl v-if="lastHit" class="rpt-kv">
+        <div><dt>账户</dt><dd class="selectable">{{ lastHit.matchedAccount || '—' }}</dd></div>
+        <div><dt>命中条件</dt><dd class="selectable">{{ lastHit.matchedCode ?? '—' }}</dd></div>
+        <div><dt>命中时间</dt><dd>{{ date(lastHit.matchedAt) }}</dd></div>
+      </dl>
+      <template #footer><ZButton @click="hitOpen=false">关闭</ZButton></template>
+    </ZDialog>
+
     <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
         <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
@@ -748,9 +773,10 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
         <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
+        <div v-if="config?.moveBeforeDetection" class="notice tone-warning"><TriangleAlert :size="15" /><span>检测前将移入 {{ groupName(config.pendingGroupId) }}，替换原有分组。{{ config.autoRestore ? '明确未降智后移回 ' + groupNames(normalGroups(config)) + '。' : '未启用自动移回。' }}</span></div>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
-        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 检测进程 → 检测请求」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
+        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 触发方式 → 手动触发」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
       <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
@@ -794,6 +820,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div><dt>请求模型</dt><dd class="mono">{{ checkModels(report.config) }}</dd></div>
             <div><dt>检测顺序</dt><dd>{{ methodNames(report.config) }}</dd></div>
             <div v-if="report.config.confirmationMethod"><dt>确认复检</dt><dd>{{ detectionMethodLabels[report.config.confirmationMethod] }}</dd></div>
+            <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.pendingGroupId) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
             <div v-if="usesDetectionMethod(report.config, 'fingerprint')"><dt>指纹库</dt><dd class="mono" :title="report.bankHash ?? undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
@@ -801,15 +829,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </dl>
         </section>
 
-        <section v-if="report.trigger" class="rpt-trigger" aria-label="触发来源">
-          <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
-          <dl class="rpt-kv">
-            <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
-            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
-            <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
-            <div v-if="report.trigger.message"><dt>{{ report.source==='passive' || String(report.trigger.code).startsWith('WS top_p=') ? '监测信息' : '错误信息' }}</dt><dd>{{ report.trigger.message }}</dd></div>
-          </dl>
-        </section>
+        <TriggerDetails v-if="report.trigger" :trigger="report.trigger" :source="report.source" :when="when(report.trigger.observedAt)" />
 
         <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-disable'" @click="retryDisable(report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
         <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-group'" @click="retryGroup(report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
