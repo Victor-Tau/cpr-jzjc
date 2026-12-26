@@ -26,6 +26,11 @@ try {
       f.accounts[0].groups=f.bootstrap.groups.slice(0,2)
     }
     window.__calls=[];window.__fixture=f
+    if(location.search==='?account-race')window.holdNext='api/accounts'
+    if(location.search==='?responsive'){
+      f.bootstrap.config.triggerPlans=['team']
+      window.pendingProgress=[]
+    }
     // RS plugin pages may run outside a secure context where randomUUID is absent.
     try { Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable:true, value:undefined }) } catch {}
     window.__randomUuidFallback = typeof globalThis.crypto?.randomUUID !== 'function'
@@ -33,7 +38,21 @@ try {
     window.codexProxyPlugin={version:2,theme:'light',async request(input){
       window.__calls.push(input)
       const b=f.bootstrap;let result={ok:true}
+      if(location.search==='?account-race' && input.path==='api/progress' && !f.disabled) {
+        f.disabled=true
+        f.accounts[1].enabled=false
+        b.jobs[0].disableState=f.report.disableState='disabled'
+      }
+      if(location.search==='?retry-config' && input.path==='api/bootstrap' && !f.failedConfig){
+        f.failedConfig=true
+        throw new Error('模拟配置读取失败')
+      }
+      if(location.search==='?responsive' && input.path==='api/accounts' && !window.failAccounts){
+        await new Promise(resolve=>{window.failAccounts=resolve})
+        throw new Error('模拟账户读取失败')
+      }
       if(input.path==='api/bootstrap')result=b
+      else if(location.search==='?account-race' && input.path==='api/accounts')result={accounts:f.accounts,nextOffset:null}
       else if(input.path==='api/accounts'){
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
@@ -50,6 +69,10 @@ try {
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
+      else if(input.path==='api/move-normal' && JSON.parse(input.body).accountId){
+        f.accounts.find(a=>a.id===JSON.parse(input.body).accountId).groups=[b.groups.find(g=>g.id==='group-test')]
+        result={moved:true}
+      }
       else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
         const {accountIds,targetGroupIds}=JSON.parse(input.body)
         if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
@@ -60,7 +83,17 @@ try {
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
       else if(input.path==='api/banks/rollback'){[b.banks.active,b.banks.previous]=[b.banks.previous,b.banks.active];result=b.banks}
-      return {status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(result)).buffer}
+      if(location.search==='?responsive' && input.path==='api/progress') {
+        if(!window.pendingProgress.length)result.jobs=[]
+        const outcome=await new Promise(resolve=>window.pendingProgress.push(resolve))
+        if(outcome==='fail')throw new Error('模拟进度刷新失败')
+      }
+      const body=new TextEncoder().encode(JSON.stringify(result)).buffer
+      if(window.holdNext===input.path){
+        window.holdNext=null
+        await new Promise(resolve=>{window.releaseSnapshot=resolve})
+      }
+      return {status:200,contentType:'application/json',body}
     }}
   },fixture)
   await page.route('http://plugin.test/**',async route=>{
@@ -72,6 +105,84 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  // A delayed account list must not block editing, saving or retrying the directory.
+  await page.goto('http://plugin.test/?responsive')
+  await page.waitForFunction(()=>window.failAccounts && window.pendingProgress.length===1)
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  const editCooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
+  await editCooldown.fill('17')
+  await page.getByRole('button',{name:'日志触发',exact:true}).click()
+  assert.ok(await page.getByLabel('日志触发订阅筛选',{exact:true}).isDisabled())
+  await page.getByRole('button',{name:'检测请求',exact:true}).click()
+  await page.evaluate(()=>window.failAccounts())
+  await page.getByText(/模拟账户读取失败/).waitFor()
+  assert.equal(await editCooldown.inputValue(),'17')
+  const saveSettings=page.getByRole('button',{name:'保存全部参数',exact:true})
+  await saveSettings.click()
+  await page.getByText('参数已保存。',{exact:true}).waitFor()
+  assert.ok(await saveSettings.isEnabled())
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team'])
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/jobs').length),0)
+  await page.waitForFunction(()=>window.pendingProgress.length===2)
+  await page.evaluate(()=>window.pendingProgress[1]('fail'))
+  await page.getByText(/任务进度刷新失败，将自动重试/).waitFor()
+  await page.evaluate(()=>window.pendingProgress[0]('stale'))
+  await editCooldown.fill('18')
+  await page.getByRole('button',{name:'重试读取账户'}).click()
+  await page.getByText('正在读取账户列表…').waitFor({state:'hidden'})
+  assert.equal(await editCooldown.inputValue(),'18')
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/bootstrap').length),1)
+  await page.getByRole('button',{name:'日志触发',exact:true}).click()
+  assert.ok(await page.getByLabel('日志触发订阅筛选',{exact:true}).isEnabled())
+  await page.getByRole('button',{name:'检测历史',exact:true}).click()
+  await page.getByRole('button',{name:'报告',exact:true}).first().waitFor()
+  await page.waitForFunction(()=>window.pendingProgress.length===3)
+  await page.evaluate(()=>window.pendingProgress[2]('recover'))
+  await page.getByText(/任务进度刷新失败/).waitFor({state:'hidden'})
+
+  // Retrying a failed bootstrap keeps the independently loaded account list.
+  await page.goto('http://plugin.test/?retry-config')
+  await page.getByText('user@example.com',{exact:true}).first().waitFor()
+  const accountsCalls=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/accounts').length)
+  await page.getByRole('button',{name:'重试读取配置'}).click()
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await saveSettings.waitFor()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/accounts').length),accountsCalls)
+
+  // Deliver stale directory and report responses only after their replacements.
+  await page.goto('http://plugin.test/?account-race')
+  const releaseSnapshot=()=>page.evaluate(async()=>{
+    window.releaseSnapshot()
+    window.releaseSnapshot=null
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+  })
+  const raceRow=page.getByRole('row').filter({hasText:'user@example.com'})
+  await raceRow.getByText('已停用',{exact:true}).waitFor({timeout:5000})
+  await releaseSnapshot()
+  assert.equal(await raceRow.locator('.account-status').innerText(),'已停用')
+  await page.evaluate(()=>{window.holdNext='api/accounts'})
+  await page.getByRole('button',{name:'刷新账户',exact:true}).click()
+  await page.waitForFunction(()=>!!window.releaseSnapshot)
+  await raceRow.getByRole('button',{name:'移回正常',exact:true}).click()
+  await raceRow.getByText('测试组',{exact:true}).waitFor({timeout:5000})
+  await releaseSnapshot()
+  assert.equal(await raceRow.locator('.group-pill').innerText(),'测试组')
+
+  await raceRow.getByRole('button',{name:'报告',exact:true}).click()
+  await page.getByRole('button',{name:'刷新报告',exact:true}).waitFor()
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    window.holdNext='api/report'
+    f.bootstrap.jobs[0].groupState=f.report.groupState='moved'
+    f.revision++
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.waitForFunction(()=>!!window.releaseSnapshot)
+  await page.evaluate(()=>{window.__fixture.report.accountName='重新读取的账户名称'})
+  await page.getByRole('button',{name:'刷新报告',exact:true}).click()
+  await page.getByText('重新读取的账户名称',{exact:true}).waitFor()
+  await releaseSnapshot()
+  assert.equal(await page.locator('.rpt-who-text b').innerText(),'重新读取的账户名称')
   await page.goto('http://plugin.test/?passive-report')
   await page.getByRole('button',{name:'检测历史',exact:true}).click()
   for (const [width,transport,reason,sample,safety,display] of [

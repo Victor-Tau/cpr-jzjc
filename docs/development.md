@@ -153,6 +153,10 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 插件 ID 为 `personal.modeltrace-health`，所有管理接口使用宿主管理员身份，路径相对插件实例命名空间。
 
+页面分别请求 `api/bootstrap` 和 `api/accounts`，配置返回后即可编辑。账户列表尚未就绪时，依赖该列表的筛选、匹配预览和执行按钮暂不可用。保存成功后，页面单独刷新进度，进度读取失败可自动重试。
+
+同一时刻只有一个调度请求可以推进队列。等待模型响应时，调度请求释放共享状态锁，允许读取和保存配置。保存会在宿主校验完成后再次核对 `revision`。已提交任务沿用提交时的检测参数，后续提交使用新参数。保存可能清理过期历史，调度恢复后按任务 ID 匹配结果，不能沿用等待前的列表下标。
+
 | 方法 | 相对路径 | 用途 |
 | --- | --- | --- |
 | GET | `api/bootstrap` / `api/accounts` / `api/models?keyId=...` | 配置、账户与可见模型目录 |

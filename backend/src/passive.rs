@@ -407,6 +407,7 @@ struct State {
     settings: Option<Settings>,
     // Only keep matching IDs. A missing snapshot must never broaden a filter.
     eligible: Option<BTreeSet<String>>,
+    scope_request: u64,
     epoch: u64,
     pending: BTreeMap<String, Attempt>,
     hits: BTreeMap<String, host::RequestLog>,
@@ -580,10 +581,8 @@ impl Monitor {
         s.epoch += 1;
         s.pending.clear();
     }
-    // Called by the serialized management/maintenance handlers only. Neither
-    // scheduling nor attempt inspection should fetch the account directory.
     pub async fn refresh_scope(&self, host: &HostClient) {
-        if !self
+        if self
             .state
             .lock()
             .unwrap()
@@ -591,27 +590,42 @@ impl Monitor {
             .as_ref()
             .is_some_and(Settings::filtered)
         {
-            return;
+            let _ = self.accounts(host).await;
         }
-        let rows = host::accounts(host).await.ok();
-        self.update_scope(rows.as_deref());
     }
-    pub fn update_scope(&self, rows: Option<&[crate::domain::Account]>) {
-        let s = self.state.lock().unwrap();
-        let Some(p) = s.settings.as_ref().filter(|p| p.filtered()).cloned() else {
-            return;
+
+    // UI directory reads may overlap a scope refresh or settings change.
+    // A late success or failure must not replace a newer eligibility decision.
+    pub async fn accounts(
+        &self,
+        host: &HostClient,
+    ) -> Result<Vec<crate::domain::Account>, PluginFault> {
+        let (epoch, request, filter) = {
+            let mut s = self.state.lock().unwrap();
+            s.scope_request += 1;
+            (
+                s.epoch,
+                s.scope_request,
+                s.settings.as_ref().filter(|p| p.filtered()).cloned(),
+            )
         };
-        drop(s);
-        let eligible = rows.map(|accounts| {
-            accounts
-                .iter()
-                .filter(|a| a.enabled && a.supported && a.matches_scope(&p.plans, &p.groups))
-                .map(|a| a.id.clone())
-                .collect()
-        });
-        let mut s = self.state.lock().unwrap();
-        s.eligible = eligible;
+        let rows = host::accounts(host).await;
+        if let Some(p) = filter {
+            let eligible = rows.as_ref().ok().map(|accounts| {
+                accounts
+                    .iter()
+                    .filter(|a| a.enabled && a.supported && a.matches_scope(&p.plans, &p.groups))
+                    .map(|a| a.id.clone())
+                    .collect()
+            });
+            let mut s = self.state.lock().unwrap();
+            if s.epoch == epoch && s.scope_request == request {
+                s.eligible = eligible;
+            }
+        }
+        rows
     }
+
     pub async fn flush(&self, host: &HostClient) -> Result<(), PluginFault> {
         let n = self.state.lock().unwrap().buckets.len();
         for i in 0..n {

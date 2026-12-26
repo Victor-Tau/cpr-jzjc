@@ -69,6 +69,7 @@ class Host:
         self.protocol_version=protocol_version
         self.send_lock=threading.Lock();self.timers=[]
         self.scheduling=[];self.pending_callbacks={};self.schedule_epochs={};self.suspended=set()
+        self.call_replies={}
         self.state={} if state is None else state
         self.enabled=True;self.streams={};self.executions=[];self.closes=0;self.fail_model=False;self.fail_download=False
         self.identity="original";self.model_like=True;self.bank=(LMFPD/"bundle.json").read_bytes();self.detector=(LMFPD/"shared_detector.bin").read_bytes()
@@ -134,6 +135,7 @@ class Host:
 
     def start_call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
         i=self.sequence;self.sequence+=2
+        self.call_replies[i]=None
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
         if stage=='attempt': context.update(resource_stream=True,request_id=params['request_id'],account_id=params['account_id'],attempt_id=params['request_id']+':1')
@@ -146,7 +148,8 @@ class Host:
 
     def finish_call(self,i,method):
         while True:
-            meta,data,body=self.receive()
+            # A concurrent management call may finish before an earlier RPC.
+            meta,data,body=self.call_replies[i] or self.receive()
             if meta['type']=='callback':
                 is_stream=meta['method']=='host.model.stream_read'
                 persistent_delay=self.model_response_delay if is_stream else 0
@@ -162,12 +165,15 @@ class Host:
                 finally:
                     if delay and is_stream and not persistent_delay:self.model_read_delay=delay
             elif meta.get('id')==i:
+                del self.call_replies[i]
                 if meta['type']=='error':raise AssertionError(meta['error'])
                 if method=='management.handle':
                     assert 200 <= data['status'] <= 599, data
                     assert data['content_type']=='application/json', data
                     assert len(body)<=1024*1024, f'CPR rejects management body: {len(body)} bytes > 1 MiB'
                 return data,body
+            elif meta['type'] in ('result','error') and self.call_replies[meta['id']] is None:
+                self.call_replies[meta['id']]=(meta,data,body)
             else:raise AssertionError(meta)
 
     def request(self,path,body=None,ok=True):
@@ -402,6 +408,47 @@ class Integration(unittest.TestCase):
             cfg=copy.deepcopy(before['config']);cfg.update(bad)
             self.host.request('api/config/preview',{'config':cfg},ok=False)
         self.assertEqual(self.host.request('api/bootstrap')['config'],before['config'])
+
+    def test_config_rejects_bank_switch_during_key_validation(self):
+        self.config()
+        before=self.host.request('api/bootstrap')
+        mutate_bank(self.host,built_at='2026-12-18T00:00:00Z')
+        self.host.request('api/banks/check',{})
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.keys.list':
+                self.host.callback=original
+                bank=self.host.request('api/banks/apply',{})['active']
+                self.assertNotEqual(bank['hash'],before['banks']['active']['hash'])
+            return original(method,p,body)
+        self.host.callback=callback
+        changed=dict(before['config'],retentionPerAccount=3)
+        conflict=self.host.request('api/config',{'config':changed,'revision':before['configRevision']},ok=False)
+        self.assertIn('指纹库已切换',conflict['error']['message'])
+        self.assertEqual(self.host.request('api/bootstrap')['config'],before['config'])
+
+    def test_config_rechecks_revision_after_concurrent_key_validation(self):
+        self.config()
+        before=self.host.request('api/bootstrap')
+        revision=before['configRevision']
+        newer=dict(before['config'],skipDetectConfirm=True)
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.keys.list':
+                # Commit the second edit before the first key lookup returns.
+                self.host.callback=original
+                result=self.host.request('api/config',{'config':newer,'revision':revision})
+                self.assertEqual(result['revision'],revision+1)
+            return original(method,p,body)
+        self.host.call_budgets['management']=6000
+        self.host.callback=callback
+        older=dict(before['config'],retentionPerAccount=3)
+        conflict=self.host.request('api/config',{'config':older,'revision':revision},ok=False)
+        self.assertIn('配置已由其他页面更新',conflict['error']['message'])
+        after=self.host.request('api/bootstrap')
+        self.assertEqual(after['configRevision'],revision+1)
+        self.assertEqual(after['config'],newer)
+        self.assertEqual(self.host.state[('control','main')]['value']['config'],newer)
 
     def test_empty_groups_and_group_pagination(self):
         self.host.groups=[{'id':f'group-{i}','name':f'组{i}'} for i in range(201)]
@@ -1044,6 +1091,28 @@ class Integration(unittest.TestCase):
         self.host.tick(2)
         self.assertEqual(len(self.host.executions),1)
 
+    def test_late_passive_lookup_failure_preserves_newer_scope(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True,groups=['group-test']))
+        self.passive_sample('inside')
+        self.host.memberships=['group-degraded']
+        self.assertFalse(self.host.request('api/passive')['accounts'][0]['inScope'])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                self.host.callback=original
+                self.host.memberships=['group-test']
+                newer=self.host.request('api/passive')
+                self.assertFalse(newer['scopePending'])
+                self.assertTrue(newer['accounts'][0]['inScope'])
+                raise SimulatedFault('older account lookup failed')
+            return original(method,p,body)
+        self.host.call_budgets['management']=6000
+        self.host.callback=callback
+        # Inspect the late reply itself. A fresh GET would start another lookup.
+        late=self.host.request('api/passive')
+        self.assertFalse(late['scopePending'])
+        self.assertTrue(late['accounts'][0]['inScope'])
+
     def test_passive_retries_account_lookup_without_expanding_scope(self):
         self.config(triggerErrorCodes=[],passive=dict(enabled=True,plans=['plus']))
         self.passive_sample('before-outage')
@@ -1534,7 +1603,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.error_log_queries),1)
 
     def test_dispatch_cancelled_by_host_does_not_replay_uncertain_request(self):
-        self.config(maxConcurrency=1,lowConfidencePercent=0,degradedPercent=100)
+        self.config(maxConcurrency=1,lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=6)
         self.host.additional_accounts=[{'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]}]
         ids=self.host.request('api/submit',{'accountIds':['acct-test','acct-two'],'requestId':'disconnect'})['submitted']
         call=self.host.start_call('management.handle',{'method':'POST','path':'api/dispatch','query':'',
@@ -1543,6 +1612,10 @@ class Integration(unittest.TestCase):
             meta,data,body=self.host.receive()
             self.assertEqual(meta['type'],'callback')
             if meta['method']=='host.model.stream_read':
+                current=self.host.request('api/bootstrap')
+                changed=dict(current['config'],skipDetectConfirm=True)
+                saved=self.host.request('api/config',{'config':changed,'revision':current['configRevision']})
+                self.assertEqual(self.host.closes,0)
                 self.host.send({'type':'cancel','id':call})
                 break
             result,out=self.host.callback(meta['method'],data,body)
@@ -1552,6 +1625,9 @@ class Integration(unittest.TestCase):
         self.host.tick(budget_ms=self.host.call_budgets['maintenance'])
         self.assertEqual([self.host.request('api/report?id='+i)['status'] for i in ids],['interrupted','completed'])
         self.assertEqual([req['account_id'] for req,_ in self.host.executions],['acct-test','acct-two'])
+        after=self.host.request('api/bootstrap')
+        self.assertEqual(after['config'],changed)
+        self.assertEqual(after['configRevision'],saved['revision'])
 
     def test_dispatch_refills_idle_slot_before_slow_peer_finishes(self):
         ids=['acct-test','acct-two','acct-three']
@@ -1593,22 +1669,121 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
         self.assertEqual(len(self.host.executions),2)
 
-    def test_maintenance_waits_for_accounts_lock_instead_of_skipping(self):
+    def test_maintenance_is_not_skipped_during_account_lookup(self):
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit()
+        self.host.call_budgets['management']=6000
         original=self.host.callback
         overlapping=[]
         def callback(method,p,body):
-            if not overlapping:
-                self.assertEqual(method,'host.http.dispatch')
+            if not overlapping and method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                # First paint must not wait for the account directory.
+                self.assertEqual(self.host.request('api/bootstrap')['config']['keyId'],'key-test')
                 overlapping.append(self.host.start_call('plugin.reconcile',stage='maintenance',timeout_ms=180000))
                 self.host.callback_response_delay=0.1
             return original(method,p,body)
         self.host.callback=callback
-        self.host.request('api/accounts')
+        self.assertEqual(self.host.request('api/accounts')['accounts'][0]['id'],'acct-test')
+        self.assertEqual(len(overlapping),1)
         self.host.finish_call(overlapping[0],'plugin.reconcile')
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
         self.assertEqual(len(self.host.executions),1)
+
+    def test_config_during_probe_is_durable_and_applies_to_the_next_job(self):
+        self.config(requestModel='gpt-6.1-sol',lowConfidencePercent=0,degradedPercent=100,
+                    timeoutSeconds=6,failureRetries=0)
+        identity=self.submit()
+        original=self.host.callback
+        saved=[]
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                # Withhold the response until all nested RPCs finish. A serialized
+                # implementation can only proceed by timing out the model call.
+                before=self.host.request('api/bootstrap')
+                revision=before['configRevision']
+                self.assertEqual(before['jobs'][0]['status'],'running')
+                self.assertEqual(self.host.request('api/accounts')['accounts'][0]['id'],'acct-test')
+                changed=dict(before['config'],requestModel='gpt-5.6-luna')
+                self.assertIn(changed['requestModel'],self.host.request('api/models?keyId=key-test')['models'])
+                preview=self.host.request('api/config/preview',{'config':changed})
+                self.assertEqual(preview['config'],changed)
+                result=self.host.request('api/config',{'config':changed,'revision':revision})
+                self.assertEqual(result,{'revision':revision+1,'config':changed})
+                self.assertEqual(self.host.state[('control','main')]['value']['config'],changed)
+                stale=self.host.request('api/config',{'config':before['config'],'revision':revision},ok=False)
+                self.assertIn('配置已由其他页面更新',stale['error']['message'])
+                current=self.host.request('api/bootstrap')
+                self.assertEqual(current['configRevision'],revision+1)
+                self.assertEqual(current['config'],changed)
+                self.assertEqual(current['jobs'][0]['status'],'running')
+                self.assertEqual(self.host.closes,0)
+                saved.append(result)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        self.host.callback=original
+        self.assertEqual(len(saved),1)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['status'],'completed')
+        self.assertEqual(report['config']['requestModel'],'gpt-6.1-sol')
+        control=self.host.state[('control','main')]['value']
+        self.assertEqual(control['config'],saved[0]['config'])
+        self.assertEqual(control['configRevision'],saved[0]['revision'])
+        self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'after-config'})
+        self.host.tick()
+        self.assertEqual([p['model'] for p,_ in self.host.executions],['gpt-6.1-sol','gpt-5.6-luna'])
+
+    def test_failed_config_write_during_probe_preserves_revision_and_inflight_job(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=6,failureRetries=0)
+        identity=self.submit()
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                before=self.host.request('api/bootstrap')
+                change={'config':dict(before['config'],skipDetectConfirm=True),'revision':before['configRevision']}
+                self.host.fail_put=lambda key,_: key==('control','main')
+                try:
+                    self.host.request('api/config',change,ok=False)
+                finally:
+                    self.host.fail_put=None
+                after=self.host.request('api/bootstrap')
+                self.assertEqual(after['config'],before['config'])
+                self.assertEqual(after['configRevision'],before['configRevision'])
+                self.assertEqual(after['jobs'][0]['status'],'running')
+                self.host.request('api/config',change)
+                self.assertEqual(self.host.closes,0)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        self.assertTrue(self.host.request('api/bootstrap')['config']['skipDetectConfirm'])
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_prune_during_probe_keeps_the_remaining_dispatch_order(self):
+        self.config(maxConcurrency=1,lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=6)
+        old=self.submit()
+        self.host.tick()
+        self.assertEqual(self.host.request('api/report?id='+old)['status'],'completed')
+        self.host.additional_accounts=[{'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]}]
+        ids=self.host.request('api/submit',{'accountIds':['acct-test','acct-two'],'requestId':'prune'})['submitted']
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and len(self.host.executions)==2:
+                # Removing the first row shifts both the in-flight and queued positions.
+                current=self.host.request('api/bootstrap')
+                changed=dict(current['config'],retentionPerAccount=1)
+                self.host.request('api/config',{'config':changed,'revision':current['configRevision']})
+                self.assertNotIn(('jobs',old),self.host.state)
+                self.assertEqual(self.host.state[('control','main')]['value']['jobIds'],ids)
+                self.host.request('api/dispatch',{})
+                self.assertEqual(len(self.host.executions),2)
+                self.assertEqual(self.host.closes,0)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.request('api/dispatch',{})
+        self.assertEqual([p['account_id'] for p,_ in self.host.executions],['acct-test','acct-test','acct-two'])
+        self.assertEqual([self.host.request('api/report?id='+i)['status'] for i in ids],['completed','completed'])
+        self.assertEqual({j['id'] for j in self.host.request('api/jobs')['jobs']},set(ids))
 
     def test_retry_sleep_releases_lock_and_cancel_wakes_maintenance(self):
         self.config(failureRetries=1,retryDelaySeconds=10)
