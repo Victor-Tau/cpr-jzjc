@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::task::JoinSet;
+use tokio::{sync::MutexGuard, task::JoinSet};
 
 enum Trigger<'a> {
     Manual(&'a BTreeSet<String>),
@@ -109,6 +109,9 @@ pub struct Manager {
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
     reload_required: Arc<AtomicBool>,
+    // A cancelled RPC drops the last owner along with its JoinSet. A settings
+    // reload during a live wave must not mark its pending probes interrupted.
+    live_wave: std::sync::Weak<()>,
     pub engine: Engine,
     pub progress: Arc<Progress>,
     deadline: Option<tokio::time::Instant>,
@@ -126,6 +129,7 @@ impl Manager {
             jobs: vec![],
             loaded: false,
             reload_required: Arc::new(AtomicBool::new(false)),
+            live_wave: Default::default(),
             engine: Engine::new(),
             progress,
             deadline: None,
@@ -204,7 +208,7 @@ impl Manager {
         // The RPC layer raises this flag so the next call re-reads persisted
         // state instead of trusting in-memory mutations that never reached the
         // host.
-        if self.loaded && !self.reload_required.swap(false, Ordering::SeqCst) {
+        if !self.reload_required.swap(false, Ordering::SeqCst) && self.loaded {
             return Ok(());
         }
         self.loaded = false;
@@ -231,7 +235,11 @@ impl Manager {
             if let Some(r) = host::state_get(host, "jobs", &id).await? {
                 let mut job =
                     Job::from_stored(r.value, now()).map_err(|_| fault("历史任务格式错误"))?;
-                if job.active() && job.pending_probe && job.pending_outcome.is_none() {
+                if job.active()
+                    && job.pending_probe
+                    && job.pending_outcome.is_none()
+                    && self.live_wave.upgrade().is_none()
+                {
                     job.finish(
                         "interrupted",
                         "inconclusive",
@@ -437,12 +445,12 @@ impl Manager {
         self.engine.load(&bank.hash, &bytes)
     }
     pub async fn set_config(
-        &mut self,
+        mut state: MutexGuard<'_, Self>,
         host: &HostClient,
         mut config: Config,
         revision: u64,
-    ) -> Result<(), PluginFault> {
-        if revision != self.control.config_revision {
+    ) -> Result<Value, PluginFault> {
+        if revision != state.control.config_revision {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
@@ -450,16 +458,13 @@ impl Manager {
         config.passive.get_or_insert_default();
         config.migrate_schedule();
         config.normalize_normal_groups();
+        let bank = state.active_bank();
         config
-            .validate(
-                &self
-                    .active_bank()
-                    .models
-                    .iter()
-                    .map(|m| m.id.clone())
-                    .collect::<Vec<_>>(),
-            )
+            .validate(&bank.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .map_err(fault)?;
+        // Directory I/O must not delay the queue owner persisting a probe.
+        let manager = MutexGuard::mutex(&state);
+        drop(state);
         if !config.key_id.is_empty()
             && !host::keys(host)
                 .await?
@@ -469,32 +474,49 @@ impl Manager {
             return Err(fault("所选Key不存在或已停用"));
         }
         Self::validate_target_group(host, &config, true).await?;
-        self.reconcile_schedules(&config);
+        state = manager.lock().await;
+        state.load(host).await?;
+        if revision != state.control.config_revision {
+            return Err(fault("配置已由其他页面更新，请刷新后重试"));
+        }
+        // Switching banks can change the accepted model IDs without a config edit.
+        if bank.hash != state.control.active_bank {
+            return Err(fault("指纹库已切换，请刷新后重试"));
+        }
+        // A stale revision or validation error is read-only. Once mutation
+        // starts, any error (including pruning) requires a durable reload.
+        state.loaded = false;
+        state.reconcile_schedules(&config);
         // Re-enabling starts from a fresh short window instead of replaying
         // errors logged while the trigger was off; disabling clears stale errors.
         match (
-            self.control.config.trigger_error_codes.is_empty(),
+            state.control.config.trigger_error_codes.is_empty(),
             config.trigger_error_codes.is_empty(),
         ) {
-            (true, false) => self.control.error_trigger.since = None,
-            (false, true) => self.control.error_trigger.error = None,
+            (true, false) => state.control.error_trigger.since = None,
+            (false, true) => state.control.error_trigger.error = None,
             _ => {}
         }
-        if self.control.config.trigger_paused && !config.trigger_paused {
-            self.control.error_trigger.since = Some(now() + TRIGGER_OVERLAP_MS);
+        if state.control.config.trigger_paused && !config.trigger_paused {
+            state.control.error_trigger.since = Some(now() + TRIGGER_OVERLAP_MS);
         }
-        self.control.config = config;
-        self.refresh_schedule_summary();
-        if serde_json::to_vec(&self.control).unwrap().len() > host::STATE_LIMIT {
+        state.control.config = config;
+        state.refresh_schedule_summary();
+        if serde_json::to_vec(&state.control).unwrap().len() > host::STATE_LIMIT {
             return Err(fault(
                 "配置与运行状态合计超过宿主单条存储预算，请减少固定账户或计划数量",
             ));
         }
-        self.control.config_revision += 1;
-        self.save(host).await?;
-        self.passive.refresh_scope(host).await;
+        state.control.config_revision += 1;
+        state.save(host).await?;
         // 调小保留条数后立即生效。
-        self.prune(host).await
+        state.prune(host).await?;
+        state.loaded = true;
+        let reply = json!({"revision":state.control.config_revision,"config":state.control.config});
+        let monitor = state.passive.clone();
+        drop(state);
+        monitor.refresh_scope(host).await;
+        Ok(reply)
     }
     fn account_busy(&self, id: &str) -> bool {
         self.jobs
@@ -1421,12 +1443,32 @@ impl Manager {
     /// Run one fair pass. Only the host maintenance entry can create automatic
     /// jobs. A UI dispatch and continuations only advance already saved work.
     pub async fn tick(
-        &mut self,
+        mut state: MutexGuard<'_, Self>,
         host: &HostClient,
         budget: Duration,
         initial_budget: Duration,
         maintenance: bool,
     ) -> Result<Option<Duration>, PluginFault> {
+        state
+            .start_tick(host, budget, initial_budget, maintenance)
+            .await?;
+        let mut visited = BTreeSet::new();
+        let mut deferred = false;
+        while let Some(ready) = state.next_wave(host, &mut visited, deferred).await? {
+            (state, deferred) = Self::probe_ready(state, host, ready, &mut visited).await?;
+        }
+        state
+            .finish_tick(host, maintenance, deferred, visited.is_empty())
+            .await
+    }
+
+    async fn start_tick(
+        &mut self,
+        host: &HostClient,
+        budget: Duration,
+        initial_budget: Duration,
+        maintenance: bool,
+    ) -> Result<(), PluginFault> {
         self.request_window = initial_budget.saturating_sub(Duration::from_secs(1));
         self.deadline =
             Some(tokio::time::Instant::now() + budget.saturating_sub(Duration::from_millis(400)));
@@ -1448,8 +1490,15 @@ impl Manager {
         if maintenance && self.control.next_due.is_some_and(|d| d <= now()) {
             self.run_due_plans(host).await?;
         }
-        let mut visited = BTreeSet::new();
-        let mut deferred = false;
+        Ok(())
+    }
+
+    async fn next_wave(
+        &mut self,
+        host: &HostClient,
+        visited: &mut BTreeSet<String>,
+        deferred: bool,
+    ) -> Result<Option<Vec<usize>>, PluginFault> {
         loop {
             // Finish confirmed actions before dispatching another account. A
             // completed action is persisted before the next one starts.
@@ -1504,13 +1553,13 @@ impl Manager {
             if deferred {
                 break;
             }
-            let ready = self.ready_queue(&visited);
+            let ready = self.ready_queue(visited);
             let Some(head) = ready.first().copied() else {
                 break;
             };
             // 先恢复已落盘的回答/样本，不能为了重新采样丢弃可重放的结果。
             if self.jobs[head].0.pending_outcome.is_some() || self.jobs[head].0.round_ready() {
-                visited.insert(head);
+                visited.insert(self.jobs[head].0.id.clone());
                 self.last_job_source = Some(self.jobs[head].0.source.clone());
                 let result = async {
                     if self.jobs[head].0.pending_outcome.is_some() {
@@ -1530,15 +1579,25 @@ impl Manager {
                 }
                 continue;
             }
-            deferred = self.probe_ready(host, ready, &mut visited).await?;
+            return Ok(Some(ready));
         }
+        Ok(None)
+    }
+
+    async fn finish_tick(
+        &mut self,
+        host: &HostClient,
+        maintenance: bool,
+        deferred: bool,
+        idle: bool,
+    ) -> Result<Option<Duration>, PluginFault> {
         // A pass visits each job once, so even zero-delay retries cannot
         // jump ahead of accounts that have not had their first chance.
         if !deferred && let Some(delay) = self.next_dispatch_delay() {
             return Ok(Some(delay));
         }
         if maintenance
-            && visited.is_empty()
+            && idle
             && !self.jobs.iter().any(|(j, _)| j.actions_pending())
             && !self.has_due_jobs()
             && self.remaining() >= Duration::from_secs(6)
@@ -1560,77 +1619,103 @@ impl Manager {
 
     /// Refill slots as peers finish. Keep the original per-pass order and
     /// never start an account action while another probe is still in flight.
-    async fn probe_ready(
-        &mut self,
+    async fn probe_ready<'a>(
+        mut state: MutexGuard<'a, Self>,
         host: &HostClient,
         ready: Vec<usize>,
-        visited: &mut BTreeSet<usize>,
-    ) -> Result<bool, PluginFault> {
-        let limit = self.concurrency().min(ready.len());
-        let reserve = self.effective_reserve(Self::finish_reserve(limit));
-        let mut candidates = ready.into_iter();
+        visited: &mut BTreeSet<String>,
+    ) -> Result<(MutexGuard<'a, Self>, bool), PluginFault> {
+        let limit = state.concurrency().min(ready.len());
+        let reserve = state.effective_reserve(Self::finish_reserve(limit));
+        let manager = MutexGuard::mutex(&state);
+        let live = Arc::new(());
+        state.live_wave = Arc::downgrade(&live);
+        // Saving a lower retention limit can remove older history while we
+        // wait. Never carry a jobs vector index across an unlocked interval.
+        let candidates: Vec<_> = ready
+            .into_iter()
+            .map(|i| state.jobs[i].0.id.clone())
+            .collect();
+        let mut candidates = candidates.into_iter();
         let mut probes = JoinSet::new();
         let mut deferred = false;
         loop {
-            while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
-                let Some(i) = candidates.next() else { break };
+            while probes.len() < limit && !deferred && state.remaining() >= Duration::from_secs(6) {
+                let Some(id) = candidates.next() else { break };
+                let Some(i) = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id && j.active())
+                else {
+                    continue;
+                };
                 // Only the outer loop consumes already persisted results.
-                if self.jobs[i].0.pending_outcome.is_some()
-                    || self.jobs[i].0.round_ready()
-                    || self.jobs.iter().any(|(j, _)| j.actions_pending())
+                if state.jobs[i].0.pending_outcome.is_some()
+                    || state.jobs[i].0.round_ready()
+                    || state.jobs.iter().any(|(j, _)| j.actions_pending())
                 {
                     break;
                 }
-                visited.insert(i);
-                self.last_job_source = Some(self.jobs[i].0.source.clone());
-                match self.begin_probe(host, i, reserve).await {
+                visited.insert(id);
+                state.last_job_source = Some(state.jobs[i].0.source.clone());
+                match state.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
                         probes.spawn(task.run());
                     }
-                    Ok(None) => deferred = self.jobs[i].0.active(),
+                    Ok(None) => deferred = state.jobs[i].0.active(),
                     Err(e) => {
-                        if !self.loaded {
+                        if !state.loaded {
                             return Err(e);
                         }
-                        self.jobs[i]
+                        state.jobs[i]
                             .0
                             .finish("failed", "inconclusive", e.message, now());
-                        self.save_job(host, i).await?;
+                        state.save_job(host, i).await?;
                     }
                 }
             }
             let mut received = vec![];
-            let mut next = probes.join_next().await;
-            while let Some(completed) = next {
-                let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
-                let index = self
-                    .jobs
-                    .iter()
-                    .position(|(j, _)| j.id == id)
-                    .ok_or_else(|| fault("探针任务返回了未知任务"))?;
-                self.record_probe(host, index, outcome).await?;
-                received.push(index);
-                // Persist all available receipts before doing any scoring.
-                // Near the deadline reserve the remaining time for the whole batch.
-                next = if self.remaining() < Duration::from_secs(6) {
-                    probes.join_next().await
+            while !probes.is_empty() {
+                let completed = if received.is_empty() || state.remaining() < Duration::from_secs(6)
+                {
+                    // Only the queue owner advances probes. Management can use
+                    // the shared state during the entire network wait.
+                    drop(state);
+                    let next = probes.join_next().await;
+                    state = manager.lock().await;
+                    state.load(host).await?;
+                    next
                 } else {
                     probes.try_join_next()
                 };
+                let Some(completed) = completed else { break };
+                let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
+                let index = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id && j.pending_probe && j.active())
+                    .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+                state.record_probe(host, index, outcome).await?;
+                received.push(id);
             }
             let mut sampled = vec![];
-            for index in received {
-                match self.validate_probe(host, index).await {
+            for id in received {
+                let index = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id)
+                    .ok_or_else(|| fault("已保存的探针任务不存在"))?;
+                match state.validate_probe(host, index).await {
                     Ok(true) => sampled.push(index),
                     Ok(false) => {}
                     Err(e) => {
-                        if !self.loaded {
+                        if !state.loaded {
                             return Err(e);
                         }
-                        self.jobs[index]
+                        state.jobs[index]
                             .0
                             .finish("failed", "inconclusive", e.message, now());
-                        self.save_job(host, index).await?;
+                        state.save_job(host, index).await?;
                     }
                 }
             }
@@ -1638,19 +1723,19 @@ impl Manager {
                 // The sample is already persisted at this point. If scoring
                 // cannot finish before the deadline it records waiting_score
                 // and the next callback retries without another model request.
-                if let Err(e) = self.score_ready(host, index).await {
-                    if !self.loaded {
+                if let Err(e) = state.score_ready(host, index).await {
+                    if !state.loaded {
                         return Err(e);
                     }
-                    self.jobs[index]
+                    state.jobs[index]
                         .0
                         .finish("failed", "inconclusive", e.message, now());
-                    self.save_job(host, index).await?;
+                    state.save_job(host, index).await?;
                 }
             }
 
             if probes.is_empty() {
-                return Ok(deferred);
+                return Ok((state, deferred));
             }
         }
     }
@@ -1760,13 +1845,9 @@ impl Manager {
         let accounts = if passive.is_some_and(|p| p.filtered())
             || fresh.iter().any(|(_, matched)| matched.is_some())
         {
-            match host::accounts(host).await {
-                Ok(accounts) => {
-                    self.passive.update_scope(Some(&accounts));
-                    accounts
-                }
+            match self.passive.accounts(host).await {
+                Ok(accounts) => accounts,
                 Err(e) => {
-                    self.passive.update_scope(None);
                     // Leave the entries unseen so the next poll retries them.
                     self.control.error_trigger.since = previous_since;
                     self.control.error_trigger.error = Some(format!("读取账户失败：{}", e.message));
@@ -1940,12 +2021,12 @@ impl Manager {
                 .saturating_sub(std::time::Duration::from_secs(1)),
         )
     }
-    fn ready_queue(&self, visited: &BTreeSet<usize>) -> Vec<usize> {
+    fn ready_queue(&self, visited: &BTreeSet<String>) -> Vec<usize> {
         // Alternate sources within a pass. Stable ties keep submission order.
         let mut queue: Vec<(usize, (u8, u8, u8))> = self
             .active_jobs()
-            .filter(|(i, j)| {
-                !visited.contains(i)
+            .filter(|(_, j)| {
+                !visited.contains(&j.id)
                     && (!j.pending_probe || j.pending_outcome.is_some())
                     && j.next_at <= now()
             })

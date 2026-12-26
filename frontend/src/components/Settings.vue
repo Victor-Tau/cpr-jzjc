@@ -16,7 +16,7 @@ import { api, date, statusLabels } from '../api'
 import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from '../types'
 import type { PassiveRule, Account, Bank, Banks, Config, DetectionMethod, SchedulePlan, ScheduleStates, ErrorTrigger, Group, TriggerCode } from '../types'
 
-const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
+const props = defineProps<{ config: Config; scheduleStates: ScheduleStates; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; accountsReady: boolean; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger; pending?: string }>()
 const emit = defineEmits<{ save: [config: Config]; run:[id:string]; downgrade:[]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
 
 const uid = useId()
@@ -450,7 +450,8 @@ function save() {
           <span class="pill tone-primary">{{ selectedMethods.map(m => detectionMethodLabels[m]).join(' → ') }}</span>
         </div>
         <div class="plan-line help">
-          <span>当前匹配 {{ accounts.filter(a=>matchesSchedule(a,p.schedule)).length }} 个账户</span>
+          <span v-if="accountsReady">当前匹配 {{ accounts.filter(a=>matchesSchedule(a,p.schedule)).length }} 个账户</span>
+          <span v-else>待获取账户列表后显示匹配数</span>
           <span>上次执行 {{ date(scheduleStates[p.id]?.lastRunAt) }}</span>
           <span>下次执行 {{ date(scheduleStates[p.id]?.nextDue) }}</span>
         </div>
@@ -459,7 +460,7 @@ function save() {
         </div>
         <div v-if="scheduleStates[p.id]?.error" class="notice tone-danger block">{{ scheduleStates[p.id].error }}</div>
         <div class="plan-line">
-          <ZButton size="small" :disabled="dirty || busy || !cfg.keyId" :loading="pending===`run:${p.id}`" @click="emit('run',p.id)">立即执行</ZButton>
+          <ZButton size="small" :disabled="!accountsReady || dirty || busy || !cfg.keyId" :loading="pending===`run:${p.id}`" @click="emit('run',p.id)">立即执行</ZButton>
           <ZButton size="small" @click="editPlan(p)">编辑</ZButton>
           <ZButton size="small" @click="newPlan(p)">复制</ZButton>
           <ZButton v-if="pendingDelete!==p.id" size="small" @click="pendingDelete=p.id">删除</ZButton>
@@ -499,7 +500,7 @@ function save() {
       <div class="grid">
         <div class="field"><span class="field-label">账户范围</span><ZSelect v-model="editing.schedule.scope" :options="scopeOptions" aria-label="定时账户范围" /></div>
         <template v-if="editing.schedule.scope === 'filter'">
-          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="editing.schedule.filter.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
+          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="editing.schedule.filter.plans" multiple clearable collapse-tags :disabled="!accountsReady" :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
           <div class="field"><span class="field-label">账户状态</span><ZSelect v-model="editing.schedule.filter.status" :options="statusOptions" aria-label="定时状态筛选" /></div>
           <div class="field"><span class="field-label">分组</span><ZSelect v-model="editing.schedule.filter.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="定时分组筛选" /></div>
           <div class="field"><span class="field-label">账户关键词</span><ZInput v-model="editing.schedule.filter.keyword" placeholder="名称、邮箱或ID" aria-label="定时关键词" /></div>
@@ -508,17 +509,17 @@ function save() {
           <div class="field-row">
             <label class="field-label" :for="id('ids')">固定账户列表</label>
             <span class="pill tone-neutral">已保存 {{ editing.schedule.accountIds.length }} 个账户</span>
-            <ZButton size="small" :disabled="!selected.length" @click="editing.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
+            <ZButton size="small" :disabled="!accountsReady || !selected.length" @click="editing.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
           </div>
           <textarea :id="id('ids')" class="control mono" :value="editing.schedule.accountIds.join('\n')" rows="3" placeholder="每行一个账户ID" spellcheck="false" @input="editing.schedule.accountIds = ($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)" />
         </div>
       </div>
-      <details class="plan-preview disclosure">
+      <details v-if="accountsReady" class="plan-preview disclosure">
         <summary>预览匹配账户（{{ preview.length }}）</summary>
         <div v-for="a in preview" :key="a.id">{{ a.email || a.name }} · {{ a.id }}</div>
       </details>
       <span class="help">动态范围在每次执行时重新匹配，每次最多提交 500 个已启用的 OpenAI 账户。</span>
-      <span v-if="preview.length>500" class="notice tone-warning block">匹配超过 500 个账户，请缩小范围。</span>
+      <span v-if="accountsReady && preview.length>500" class="notice tone-warning block">匹配超过 500 个账户，请缩小范围。</span>
     </section>
 
     <section v-if="currentSection === 'manual'" ref="panel" class="panel manual" tabindex="-1" :aria-labelledby="id('manual')">
@@ -707,7 +708,7 @@ function save() {
         </div>
       </div>
       <div class="grid">
-        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="passive.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="被动检测订阅筛选" /></div>
+        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="passive.plans" multiple clearable collapse-tags :disabled="!accountsReady" :options="planOptions" placeholder="全部订阅" aria-label="被动检测订阅筛选" /></div>
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="passive.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="被动检测分组筛选" /></div>
       </div>
       <div class="plan-line">
@@ -758,7 +759,7 @@ function save() {
             <div><dt>累计触发</dt><dd class="tabular">{{ errorTrigger.matchedTotal }} 次</dd></div>
           </dl>
         </div>
-        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="日志触发订阅筛选" /></div>
+        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :disabled="!accountsReady" :options="planOptions" placeholder="全部订阅" aria-label="日志触发订阅筛选" /></div>
         <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
         <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
       </div>
