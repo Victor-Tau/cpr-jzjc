@@ -140,7 +140,7 @@
   background: linear-gradient(#a8adb7, #858b96);
 }
 :root[data-theme=dark] :is(.list-panel, .rpt-who) .avatar { background: linear-gradient(#73767e, #55585f); }
-.row-actions { flex-wrap: nowrap; }
+.row-actions { flex-wrap: wrap; }
 .row-actions > button { padding-inline: 10px; }
 .row-actions button:not(:disabled):first-child { color: var(--accent-text); background: var(--accent-tint); box-shadow: none; }
 .row-actions button:not(:disabled):first-child:hover { background: var(--accent-tint-strong); }
@@ -243,7 +243,10 @@
 .dlg-count b{font-size:28px;font-weight:600;line-height:1;letter-spacing:-.02em;color:var(--label)}
 .dlg-facts{display:flex;flex-wrap:wrap;gap:8px 28px;margin:0 0 0 auto}
 .dlg-facts dt,.rpt-facts dt,.rpt-kv dt{font-size:var(--text-footnote);color:var(--label-3)}
-.dlg-facts dd{font-weight:600;color:var(--label)}
+.dlg-facts dd{font-weight:600;color:var(--label);overflow-wrap:anywhere}
+.original-targets{margin:0;max-height:36vh;overflow:auto;font-size:13px;overflow-wrap:anywhere}
+.original-targets>div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--separator)}
+.original-targets dd{margin:0;color:var(--accent-text)}
 .dlg-accounts{display:flex;flex-wrap:wrap;gap:6px}
 .dlg-notes{margin:0;padding-left:18px;list-style:disc;line-height:1.75;color:var(--label-2)}
 .dlg-notes li::marker{color:var(--label-3)}
@@ -272,6 +275,7 @@
 .rpt-facts{display:flex;flex-wrap:wrap;gap:1px;margin:0;border-top:1px solid var(--separator);background:var(--separator)}
 .rpt-facts>div{flex:1 1 120px;min-width:0;padding:10px 16px;background:var(--surface)}
 .rpt-facts dd{margin-top:2px;font-weight:500;color:var(--label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rpt-facts .request-models{white-space:normal;overflow-wrap:anywhere}
 .rpt-trigger{padding:12px 16px;border-radius:var(--radius-card);box-shadow:inset 0 0 0 1px var(--separator),inset 3px 0 0 var(--orange)}
 .rpt-trigger-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;color:var(--label)}
 .rpt-trigger-head>svg{color:var(--orange-text)}
@@ -352,7 +356,7 @@
 }
 @media(max-width:600px){
   .list-actions:has(.move-actions){flex-wrap:wrap}
-  .move-actions{flex-basis:100%;gap:8px;padding-right:0;margin-right:0;border-right:0}
+  .move-actions{flex-basis:100%;flex-wrap:wrap;gap:8px;padding-right:0;margin-right:0;border-right:0}
   .move-actions>button{flex:1}
   .overview{gap:8px}
   .ov-tile{padding:12px}

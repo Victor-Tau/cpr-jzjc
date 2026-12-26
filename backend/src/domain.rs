@@ -235,6 +235,8 @@ pub struct DetectionConfig {
     pub pending_group_id: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_restore: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restore_original: bool,
     pub auto_disable: bool,
     pub auto_move_group: bool,
     pub target_group_id: String,
@@ -284,6 +286,7 @@ impl Default for DetectionConfig {
             move_before_detection: false,
             pending_group_id: String::new(),
             auto_restore: false,
+            restore_original: false,
             auto_disable: false,
             auto_move_group: false,
             target_group_id: String::new(),
@@ -555,9 +558,12 @@ impl Config {
             return Err("请选择有效的待测试分组".into());
         }
         let normal = self.normal_groups();
+        if self.auto_restore && !self.move_before_detection {
+            return Err("自动移回需要先启用检测前移入待测试分组".into());
+        }
         if self.auto_restore
-            && (!self.move_before_detection
-                || normal.is_empty()
+            && !self.restore_original
+            && (normal.is_empty()
                 || normal.contains(&self.pending_group_id)
                 || normal.contains(&self.target_group_id))
         {
@@ -999,6 +1005,9 @@ pub struct Job {
     pub group_error: Option<String>,
     #[serde(default)]
     pub trigger_group_verified: bool,
+    /// None means no trusted snapshot. An empty list means ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_group_ids: Option<Vec<String>>,
     /// Log entry or passive observation that enqueued this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
@@ -1189,6 +1198,13 @@ impl Job {
         } else {
             "已确认降智".to_string()
         }];
+        let (waiting, moved, failed) = if restore && self.config.restore_original {
+            ("等待移回原分组", "已移回原分组", "移回原分组失败")
+        } else if restore {
+            ("等待移回正常分组", "已移回正常分组", "移回正常分组失败")
+        } else {
+            ("等待移入指定分组", "已移入指定分组", "移组失败")
+        };
         for (state, pending, done, failed, error) in [
             (
                 &self.disable_state,
@@ -1197,25 +1213,7 @@ impl Job {
                 "关闭调度失败",
                 &self.disable_error,
             ),
-            (
-                &self.group_state,
-                if restore {
-                    "等待移回正常分组"
-                } else {
-                    "等待移入指定分组"
-                },
-                if restore {
-                    "已移回正常分组"
-                } else {
-                    "已移入指定分组"
-                },
-                if restore {
-                    "移回正常分组失败"
-                } else {
-                    "移组失败"
-                },
-                &self.group_error,
-            ),
+            (&self.group_state, waiting, moved, failed, &self.group_error),
         ] {
             match state.as_str() {
                 "pending" | "attempting" => parts.push(pending.into()),

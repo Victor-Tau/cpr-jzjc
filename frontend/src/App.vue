@@ -18,7 +18,7 @@ import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
 import { useVisibleArea } from './visible-area'
-import { detectionMethodLabels, detectionMethodsOf, usesDetectionMethod } from './types'
+import { detectionMethodLabels, detectionMethodsOf, detectionModel, usesDetectionMethod } from './types'
 import type { Account, AudioSignal, Banks, Config, DetectionConfig, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
 
 type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
@@ -112,10 +112,10 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-// Manual move destinations. Only 移回正常 can list several groups.
+// Fixed destinations are shared. Original memberships belong to each account.
 const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
-const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(a.originalGroupIds || normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
   const ids = new Set(selected.value)
@@ -312,10 +312,13 @@ const audioLabels: Record<AudioSignal, string> = {
 }
 const roundMethod = computed(() => currentRound.value?.method ?? report.value?.config.detectionMethod)
 const methodNames = (c: DetectionConfig | undefined) => detectionMethodsOf(c).map(method => detectionMethodLabels[method]).join(' → ')
-const checkModels = (c: DetectionConfig) => [...new Set([
-  ...(usesDetectionMethod(c, 'fingerprint') ? [c.requestModel] : []),
-  ...(usesDetectionMethod(c, 'audio') || usesDetectionMethod(c, 'top_p') ? ['gpt-6.3-astra'] : []),
-])].join('、')
+const checkModels = (c: DetectionConfig) => {
+  const methods = new Set(detectionMethodsOf(c))
+  if (c.confirmationMethod) methods.add(c.confirmationMethod)
+  const models = [...methods].map(method => detectionModel(c, method))
+  if (new Set(models).size === 1) return models[0]
+  return [...methods].map(method => `${detectionMethodLabels[method]} · ${detectionModel(c, method)}`).join('，')
+}
 const snapshot = computed(() => {
   const r = report.value, c = r?.config
   if (!r || !c) return []
@@ -326,7 +329,7 @@ const snapshot = computed(() => {
   const common = [
     ...planRows,
     ['检测前移组', c.moveBeforeDetection ? groupName(c.pendingGroupId) : '关闭'],
-    ['未降智自动移回', c.autoRestore || r.plan?.autoRestore ? groupNames(normalGroups(c)) : '关闭'],
+    ['未降智自动移回', c.autoRestore || r.plan?.autoRestore ? restoreLabel(c, r.originalGroupIds) : '关闭'],
     ['检测顺序', methodNames(c)], ['确认复检', c.confirmationMethod ? detectionMethodLabels[c.confirmationMethod] : '不要求'],
     ['请求模型', checkModels(c)],
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
@@ -529,44 +532,62 @@ async function removeSelected() { await action(async () => { const ids=deleteIds
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts('verify'); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
 const groupNames = (ids: string[]) => ids.map(groupName).join('、')
+const originalName = (ids: string[]) => ids.length ? groupNames(ids) : '未分组'
+const restoreLabel = (c: Config, original?: string[]) => c.restoreOriginal
+  ? (original ? `原分组（${originalName(original)}）` : '各账户原分组')
+  : groupNames(normalGroups(c))
 const inGroups = (a: Account, ids: string[]) => a.groups.length === ids.length && a.groups.every(g => ids.includes(g.id))
 const moveHint = (a: Account, ids: string[]) => `${inGroups(a, ids) ? '已在' : '移入'}「${groupNames(ids)}」`
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
 const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
-type MoveGroup = 'normal' | 'degraded'
+type MoveGroup = 'normal' | 'degraded' | 'original'
 const moveOpen = ref(false)
 useVisibleArea(computed(() => !!error.value || !!notice.value))
-const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number }>()
-const moveOptions = computed(() => ([
-  { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
-  { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
-] as const).map(option => {
-  const { target } = option
-  const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
-  return {
-    ...option, rows,
-    hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
-  }
-}))
-function openMove(group: MoveGroup, target: string[], rows: Account[]) {
-  pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
+const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number; single: boolean }>()
+const moveOptions = computed(() => {
+  const fixed = ([
+    { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
+    { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
+  ] as const).map(option => {
+    const { target } = option
+    const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
+    return {
+      ...option, rows,
+      hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
+    }
+  })
+  const rows = selectedAccounts.value.filter(a => a.originalGroupIds && canMoveGroup(a, a.originalGroupIds))
+  return rows.length ? [...fixed, { group: 'original' as const, label: '全部移回原分组', target: [], rows, hint: '按账户分别恢复原分组' }] : fixed
+})
+function openMove(group: MoveGroup, target: string[], rows: Account[], single = false) {
+  pendingMove.value = { group, target, rows, single, skipped: single ? 0 : selectedAccounts.value.length - rows.length }
   moveOpen.value = true
 }
 async function moveSelected() {
   const move = pendingMove.value
   if (!move) return
   await action(async () => {
-    const ids = move.rows.map(a => a.id)
+    const targets = new Map<string, string[]>()
+    const batches = new Map<string, { target: string[]; ids: string[] }>()
+    for (const row of move.rows) {
+      const target = move.group === 'original' ? row.originalGroupIds! : move.target
+      targets.set(row.id, target)
+      const key = JSON.stringify([...target].sort())
+      if (!batches.has(key)) batches.set(key, { target, ids: [] })
+      batches.get(key)!.ids.push(row.id)
+    }
     const updated = new Set<string>()
     let submitted = 0
     let failure = ''
     try {
       // CPR accepts at most 1000 distinct accounts in one transaction.
-      while (submitted < ids.length) {
-        const batch = ids.slice(submitted, submitted + 1000)
-        const result = await api.moveAccounts(batch, move.group, move.target)
-        for (const id of result.movedIds) updated.add(id)
-        submitted += batch.length
+      for (const { target, ids } of batches.values()) {
+        for (let start = 0; start < ids.length; start += 1000) {
+          const batch = ids.slice(start, start + 1000)
+          const result = await api.moveAccounts(batch, move.group, target)
+          for (const id of result.movedIds) updated.add(id)
+          submitted += batch.length
+        }
       }
     } catch (e) {
       failure = (e as Error).message
@@ -578,12 +599,15 @@ async function moveSelected() {
     } catch (e) {
       throw new Error(`${failure} 无法核对移组结果，请刷新账户后确认。${(e as Error).message}`)
     }
-    const verified = new Set(rows.filter(a => updated.has(a.id) && inGroups(a, move.target)).map(a => a.id))
+    const verified = new Set(rows.filter(a => updated.has(a.id) && inGroups(a, targets.get(a.id)!)).map(a => a.id))
     selected.value = selected.value.filter(id => !verified.has(id))
     const skipped = move.skipped + submitted - updated.size
-    const summary = `已将 ${verified.size} 个账户移入「${groupNames(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
+    const actionText = move.group === 'original'
+      ? (move.single ? '移回原分组' : '移回各自的原分组')
+      : `移入「${groupNames(move.target)}」`
+    const summary = `已将 ${verified.size} 个账户${actionText}${skipped ? `，跳过 ${skipped} 个` : ''}。`
     if (failure || updated.size !== verified.size) {
-      error.value = `${summary}${ids.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
+      error.value = `${summary}${move.rows.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
     } else {
       notice.value = summary
     }
@@ -761,6 +785,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
               <ZButton v-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
+              <ZButton v-if="row.originalGroupIds" size="small" :disabled="!canMoveGroup(row, row.originalGroupIds)" :title="'移回「' + originalName(row.originalGroupIds) + '」'" @click="openMove('original', [], [row], true)">移回原分组</ZButton>
               <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="moveHint(row, degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
@@ -865,15 +890,25 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       <template #footer><ZButton @click="hitOpen=false">关闭</ZButton></template>
     </ViewportDialog>
 
-    <ViewportDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="moveOpen" :title="pendingMove?.single ? '确认移回原分组' : '确认批量移组'" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
-        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
-        <div class="dlg-accounts">
-          <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
-          <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
-        </div>
-        <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户已在目标分组或暂不可移组，将跳过。</p>
-        <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部原分组，调度状态保持不变。</span></div>
+        <template v-if="pendingMove.group === 'original'">
+          <p class="dlg-lead">将 <b>{{ pendingMove.rows.length }}</b> 个账户移回以下原分组。</p>
+          <dl class="original-targets">
+            <div v-for="a in pendingMove.rows" :key="a.id">
+              <dt>{{ a.email || a.name }}</dt><dd>{{ originalName(a.originalGroupIds!) }}</dd>
+            </div>
+          </dl>
+        </template>
+        <template v-else>
+          <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
+          <div class="dlg-accounts">
+            <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
+            <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
+          </div>
+        </template>
+        <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户{{ pendingMove.group === 'original' ? '无可用原分组记录' : '已在目标分组' }}或暂不可移组，将跳过。</p>
+        <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部当前分组，调度状态保持不变。</span></div>
       </div>
       <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='move-selected'" :disabled="busy" @click="moveSelected">确认移组</ZButton></template>
     </ViewportDialog>
@@ -889,7 +924,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
         <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
-        <div v-if="config?.moveBeforeDetection" class="notice tone-warning"><TriangleAlert :size="15" /><span>检测前将移入 {{ groupName(config.pendingGroupId) }}，替换原有分组。{{ config.autoRestore ? '明确未降智后移回 ' + groupNames(normalGroups(config)) + '。' : '未启用自动移回。' }}</span></div>
+        <div v-if="config?.moveBeforeDetection" class="notice tone-warning"><TriangleAlert :size="15" /><span>检测前将移入 {{ groupName(config.pendingGroupId) }}，替换原有分组。{{ config.autoRestore ? '明确未降智后移回 ' + restoreLabel(config) + '。' : '未启用自动移回。' }}</span></div>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 触发方式 → 手动触发」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
@@ -933,11 +968,11 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div v-if="detailText(report)" class="rpt-status" :class="detailClass(report)" role="status" aria-live="polite">{{ detailText(report) }}</div>
           </div>
           <dl class="rpt-facts">
-            <div><dt>请求模型</dt><dd class="mono">{{ checkModels(report.config) }}</dd></div>
+            <div><dt>请求模型</dt><dd class="mono request-models">{{ checkModels(report.config) }}</dd></div>
             <div><dt>检测顺序</dt><dd>{{ methodNames(report.config) }}</dd></div>
             <div v-if="report.config.confirmationMethod"><dt>确认复检</dt><dd>{{ detectionMethodLabels[report.config.confirmationMethod] }}</dd></div>
             <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.pendingGroupId) }}</dd></div>
-            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ restoreLabel(report.config, report.originalGroupIds) }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
             <div v-if="usesDetectionMethod(report.config, 'fingerprint')"><dt>指纹库</dt><dd class="mono" :title="report.bankHash ?? undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>

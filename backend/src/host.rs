@@ -192,19 +192,9 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
                 enabled: a["enabled"].as_bool().unwrap_or(false),
                 status: a["status"].as_str().unwrap_or("unknown").into(),
                 plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
-                groups: a["groups"]
-                    .as_array()
-                    .map(|g| {
-                        g.iter()
-                            .filter_map(|g| {
-                                Some(Group {
-                                    id: g["id"].as_str()?.into(),
-                                    name: g["name"].as_str()?.into(),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                // Missing/malformed memberships cannot safely be recorded as ungrouped.
+                groups: serde_json::from_value(a["groups"].clone())
+                    .map_err(|_| fault("账户分组信息缺失或格式错误"))?,
                 supported: a["provider"] == "openai",
             });
         }

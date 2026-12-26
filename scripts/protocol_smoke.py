@@ -874,7 +874,7 @@ class Integration(unittest.TestCase):
 
     def test_audio_none_ordered_and_independent_confirmation(self):
         self.config(detectionMethods=['audio','fingerprint'],confirmationMethod='audio',
-                    autoMoveGroup=True,targetGroupId='group-degraded')
+                    requestModel='custom-fingerprint',autoMoveGroup=True,targetGroupId='group-degraded')
         original=self.host.callback
         for answer, verdict in [('AUDIO','inconclusive'),(' none ','degraded')]:
             offset=len(self.host.executions)
@@ -891,11 +891,32 @@ class Integration(unittest.TestCase):
             report=self.host.request('api/report?id='+identity)
             self.assertEqual(report['verdict'],verdict)
             self.assertEqual([r['method'] for r in report['methodResults']],['audio','fingerprint','audio'])
+            params,body=self.host.executions[offset+1]
+            self.assertEqual((params['model'],body['model']),('custom-fingerprint','custom-fingerprint'))
             self.assertTrue(report['methodResults'][-1]['confirmation'])
             self.assertEqual(self.host.move_calls,int(verdict=='degraded'))
             for _,body in self.host.executions[offset::2]:
                 uri=body['input'][0]['content'][0]['audio_url']
                 self.assertEqual(base64.b64decode(uri.split(',',1)[1]),(ROOT/'demo.wav').read_bytes())
+
+    def test_fingerprint_only_as_confirmation_uses_submitted_model(self):
+        self.config(detectionMethod='top_p',confirmationMethod='fingerprint',
+                    requestModel='custom-sol',aliases={'custom-sol':'gpt-6.2-sol'},
+                    degradeRule='target_mismatch',timeoutSeconds=6)
+        identity=self.submit()
+        self.config(requestModel='gpt-5.6-luna')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and len(self.host.executions)==1:
+                return model_events({'type':'response.completed','response':{'top_p':0.98}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        self.assertEqual([(p['model'],body['model']) for p,body in self.host.executions],
+                         [('gpt-6.3-astra','gpt-6.3-astra'),('custom-sol','custom-sol')])
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['config']['requestModel'],'custom-sol')
+        self.assertTrue(report['rounds'][-1]['confirmation'])
 
     def test_top_p_ordered_detection_and_independent_confirmation(self):
         self.config(detectionMethods=['top_p','audio'],confirmationMethod='top_p',timeoutSeconds=5,
@@ -1759,7 +1780,17 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
         self.assertEqual(len(self.host.executions),1)
 
-    def test_prune_during_probe_keeps_the_remaining_dispatch_order(self):
+    def test_retention_change_prunes_immediately_when_idle(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=6)
+        old=self.submit()
+        self.host.tick()
+        new=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'again'})['submitted'][0]
+        self.host.tick()
+        self.config(retentionPerAccount=1)
+        self.assertNotIn(('jobs',old),self.host.state)
+        self.assertEqual(self.host.state[('control','main')]['value']['jobIds'],[new])
+
+    def test_retention_change_defers_deletes_until_probes_are_persisted(self):
         self.config(maxConcurrency=1,lowConfidencePercent=0,degradedPercent=100,timeoutSeconds=6)
         old=self.submit()
         self.host.tick()
@@ -1769,12 +1800,12 @@ class Integration(unittest.TestCase):
         original=self.host.callback
         def callback(method,p,body):
             if method=='host.model.stream_read' and len(self.host.executions)==2:
-                # Removing the first row shifts both the in-flight and queued positions.
+                # Even one slow delete could outlast the probe's persistence budget.
                 current=self.host.request('api/bootstrap')
                 changed=dict(current['config'],retentionPerAccount=1)
                 self.host.request('api/config',{'config':changed,'revision':current['configRevision']})
-                self.assertNotIn(('jobs',old),self.host.state)
-                self.assertEqual(self.host.state[('control','main')]['value']['jobIds'],ids)
+                self.assertIn(('jobs',old),self.host.state)
+                self.assertEqual(self.host.state[('control','main')]['value']['config']['retentionPerAccount'],1)
                 self.host.request('api/dispatch',{})
                 self.assertEqual(len(self.host.executions),2)
                 self.assertEqual(self.host.closes,0)
@@ -1783,6 +1814,9 @@ class Integration(unittest.TestCase):
         self.host.request('api/dispatch',{})
         self.assertEqual([p['account_id'] for p,_ in self.host.executions],['acct-test','acct-test','acct-two'])
         self.assertEqual([self.host.request('api/report?id='+i)['status'] for i in ids],['completed','completed'])
+        self.host.tick()
+        self.assertNotIn(('jobs',old),self.host.state)
+        self.assertEqual(self.host.state[('control','main')]['value']['jobIds'],ids)
         self.assertEqual({j['id'] for j in self.host.request('api/jobs')['jobs']},set(ids))
 
     def test_retry_sleep_releases_lock_and_cancel_wakes_maintenance(self):
@@ -2205,6 +2239,123 @@ class Integration(unittest.TestCase):
     def normal_group_setup(self):
         self.host.groups.extend([{'id':'group-extra','name':'第二正常组'},{'id':'pending','name':'待测试'}])
 
+    def test_original_groups_survive_restart_and_validate_destination(self):
+        self.normal_group_setup()
+        self.config(targetGroupId='group-degraded')
+        self.host.enabled=False
+        self.host.memberships=['group-test','group-extra']
+        self.host.request('api/move-degraded',{'accountId':'acct-test'})
+        self.host.close()
+        self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
+        self.normal_group_setup()
+        self.host.memberships=['group-degraded'];self.host.enabled=False
+        def account():return self.host.request('api/accounts')['accounts'][0]
+        self.assertEqual(account()['originalGroupIds'],['group-test','group-extra'])
+        move=dict(accountIds=['acct-test'],targetGroupIds=['group-extra','group-test'])
+        self.host.request('api/move-original',dict(move,targetGroupIds=['group-test']),ok=False)
+        self.host.memberships=['pending']
+        self.assertNotIn('originalGroupIds',account())
+        self.host.request('api/move-original',move,ok=False)
+        self.host.memberships=['group-degraded']
+        self.assertEqual(self.host.updates,[])
+        self.assertEqual(self.host.request('api/move-original',move)['movedIds'],['acct-test'])
+        self.assertEqual(self.memberships(),['group-extra','group-test'])
+        self.assertFalse(self.host.enabled)
+        self.assertNotIn('originalGroupIds',account())
+        self.host.memberships=['group-degraded']
+        self.host.request('api/move-original',move,ok=False)
+
+    def test_batch_original_groups_must_match_every_account(self):
+        self.config(targetGroupId='group-degraded')
+        second=dict(id='other',provider='openai',enabled=True,groups=[])
+        self.host.additional_accounts=[second]
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri']=='/api/admin/accounts/batch-update':
+                update=json.loads(body)
+                if 'other' in update['accountIds']:
+                    second['groups']=[dict(id=g,name=g) for g in update['groupIds']]
+                    update['accountIds'].remove('other')
+                    body=raw(update)
+            return original(method,p,body)
+        self.host.callback=callback
+        move=dict(accountIds=['acct-test','other'],targetGroupIds=['group-degraded'])
+        self.host.request('api/move-degraded',move)
+        self.assertEqual([a['originalGroupIds'] for a in self.host.request('api/accounts')['accounts']],[['group-test'],[]])
+        self.host.request('api/move-original',dict(move,targetGroupIds=['group-test']),ok=False)
+        self.assertEqual(self.host.move_calls,1)
+        self.assertEqual(second['groups'][0]['id'],'group-degraded')
+        self.assertEqual(self.host.memberships,['group-degraded'])
+
+    def test_original_groups_require_complete_account_data(self):
+        self.config(targetGroupId='group-degraded')
+        self.host.additional_accounts=[dict(id='other',provider='openai',enabled=True)]
+        result=self.host.request('api/move-degraded',dict(accountIds=['other'],targetGroupIds=['group-degraded']),ok=False)
+        self.assertIn('账户分组信息缺失',result['error']['message'])
+        self.assertEqual(self.host.updates,[])
+
+    def test_restore_original_ungrouped(self):
+        self.host.memberships=[]
+        job=self.run_restore_check(restoreOriginal=True,normalGroupId='')
+        self.assertEqual(job['groupState'],'moved')
+        self.assertEqual(self.host.request('api/report?id='+job['id'])['originalGroupIds'],[])
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],[]])
+
+    def test_original_groups_ungrouped_and_storage_failure(self):
+        self.config(targetGroupId='group-degraded')
+        self.host.memberships=[]
+        move=dict(accountIds=['acct-test'],targetGroupIds=['group-degraded'])
+        self.host.fail_put=lambda key,_:key[1].startswith('origins-')
+        self.host.request('api/move-degraded',move,ok=False)
+        self.assertEqual(self.host.updates,[])
+        self.host.fail_put=None
+        self.host.request('api/move-degraded',move)
+        self.assertEqual(self.host.request('api/accounts')['accounts'][0]['originalGroupIds'],[])
+        self.host.request('api/move-original',dict(move,targetGroupIds=[]))
+        self.assertEqual(self.host.memberships,[])
+
+    def test_restore_original_groups_across_rechecks_and_history_deletion(self):
+        self.normal_group_setup()
+        self.host.memberships=['group-test','group-extra']
+        self.config(moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,
+                    restoreOriginal=True,autoMoveGroup=True,targetGroupId='group-degraded',detectionMethod='top_p')
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'response.completed','response':{'top_p':0.98 if len(self.host.executions)==1 else 1}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+        first=self.submit();self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.host.request('api/delete',{'id':first})
+        second=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='recheck'))['submitted'][0]
+        self.config(restoreOriginal=False,normalGroupId='group-test')
+        self.host.tick(2)
+        report=self.host.request('api/report?id='+second)
+        self.assertEqual(report['message'],'未降智；已移回原分组')
+        self.assertEqual(report['originalGroupIds'],['group-test','group-extra'])
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-degraded'],['pending'],['group-test','group-extra']])
+
+    def test_restore_original_deleted_group_and_retry(self):
+        extra=dict(id='extra',name='extra')
+        self.host.groups.append(extra)
+        self.host.memberships=['extra','group-test']
+        job=self.run_restore_check(lambda:self.host.groups.remove(extra),restoreOriginal=True,normalGroupId='')
+        self.assertEqual(job['groupState'],'failed')
+        self.assertIn('原分组不存在',job['message'])
+        self.assertEqual(self.host.memberships,['pending'])
+        self.host.groups.append(dict(id='extra',name='extra'))
+        self.host.request('api/retry-group',{'id':job['id']})
+        self.assertEqual(self.host.memberships,['extra','group-test'])
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_restore_original_missing_record_does_not_use_normal(self):
+        self.host.memberships=['pending']
+        job=self.run_restore_check(restoreOriginal=True)
+        self.assertEqual(job['groupState'],'failed')
+        self.assertIn('缺少原分组',job['message'])
+        self.assertEqual(self.host.updates,[])
+
     def test_multiple_normal_groups_are_normalized_on_save(self):
         self.normal_group_setup()
         self.config(normalGroupIds=['group-test','group-extra','group-test'])
@@ -2517,10 +2668,18 @@ class Integration(unittest.TestCase):
                'message':'OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503','metadata':{'source':source}}
         entry.update(fields);self.host.error_logs.append(entry);return entry
     def test_shared_pending_group_and_restore_all_sources(self):
+        self.check_shared_restore(False)
+
+    def test_restore_original_all_sources(self):
+        self.check_shared_restore(True)
+
+    def check_shared_restore(self,restore_original):
         self.normal_group_setup()
+        groups=['group-test','group-extra'] if restore_original else ['group-test']
+        self.host.memberships=groups.copy()
         self.config(schedules=[self.plan('routine','group-test')],passive=dict(enabled=True),
-                    moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,
-                    normalGroupId='group-test',triggerCooldownMinutes=0,detectionMethod='top_p')
+                    moveBeforeDetection=True,pendingGroupId='pending',autoRestore=True,restoreOriginal=restore_original,
+                    normalGroupId='' if restore_original else 'group-test',triggerCooldownMinutes=0,detectionMethod='top_p')
         original=self.host.callback
         def callback(method,p,body):
             if method=='host.model.stream_read':
@@ -2537,8 +2696,8 @@ class Integration(unittest.TestCase):
             j=next(j for j in self.host.request('api/jobs')['jobs'] if j['source']==source)
             self.assertTrue(j['triggerGroupVerified'])
             self.assertEqual((j['verdict'],j['groupState']),('no_match','moved'))
-            self.assertEqual(self.host.memberships,['group-test'])
-        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-test']]*4)
+            self.assertEqual(self.host.memberships,groups)
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],groups]*4)
 
     def test_legacy_log_pending_group_requires_opt_in_on_upgrade(self):
         c=self.config(normalGroupId='group-test',skipDetectConfirm=True)

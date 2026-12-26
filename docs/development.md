@@ -155,7 +155,11 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 页面分别请求 `api/bootstrap` 和 `api/accounts`，配置返回后即可编辑。账户列表尚未就绪时，依赖该列表的筛选、匹配预览和执行按钮暂不可用。保存成功后，页面单独刷新进度，进度读取失败可自动重试。
 
-同一时刻只有一个调度请求可以推进队列。等待模型响应时，调度请求释放共享状态锁，允许读取和保存配置。保存会在宿主校验完成后再次核对 `revision`。已提交任务沿用提交时的检测参数，后续提交使用新参数。保存可能清理过期历史，调度恢复后按任务 ID 匹配结果，不能沿用等待前的列表下标。
+同一时刻只有一个调度请求可以推进队列。等待模型响应时，调度请求释放共享状态锁，允许读取和保存配置。保存会在宿主校验完成后再次核对 `revision`。已提交任务沿用提交时的检测参数，后续提交使用新参数。模型请求在途时，保存配置跳过逐条删除过期历史，避免占用回执落盘所需的状态锁。后续提交或后台维护按最新保留条数清理。调度恢复后按任务 ID 匹配结果，不能沿用等待前的列表下标。
+
+配置中的 `requestModel` 只指定指纹检测的请求模型。初检列表和复检方法分别由 `detectionMethods`（单方法时为 `detectionMethod`）和 `confirmationMethod` 决定。只有复检使用指纹的任务也会保留提交时的指纹模型和别名。
+
+开启 `moveBeforeDetection` 和 `autoRestore` 后，`restoreOriginal` 为 `true` 时按账户恢复原分组，默认为 `false`，沿用指定正常分组。插件在移入待测试组或降智组前，将原分组和预期位置写入 `control/origins-0` 至 `control/origins-7`，按账户 ID 分片并使用版本校验。原分组记录独立于检测历史和配置备份。自动移回原分组的任务在检测前移组成功后保留 `originalGroupIds` 快照，移回前核对当前位置和已存记录。空数组代表未分组，缺少字段代表没有可用记录。
 
 | 方法 | 相对路径 | 用途 |
 | --- | --- | --- |
@@ -171,6 +175,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/delete` | `{id}` 或 `{ids}` 删除历史；批量返回 `deleted`、`skipped` |
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |
 | POST | `api/move-normal` / `api/move-degraded` | 单个账户传 `{accountId}`，返回 `{moved}`。批量传 `{accountIds, targetGroupIds}`（单个目标也可用 `targetGroupId`），每批 1–1000 个不同 ID，目标须与当前配置一致，返回 `{movedIds}` 供页面刷新后核对。正常分组选 1 个时保存在 `normalGroupId`，选 2 个及以上时保存在 `normalGroupIds` |
+| POST | `api/move-original` | 传 `{accountIds, targetGroupIds}`，单账户也使用数组。页面按 `api/accounts` 返回的 `originalGroupIds` 分批，每批 1–1000 个账户，所有可移组账户的原分组必须与目标一致。返回 `{movedIds}` 供页面刷新核对 |
 | POST | `api/banks/check` / `api/banks/apply` / `api/banks/rollback` / `api/banks/builtin` | 检查、应用、回退或恢复内置库 |
 
 2.3.0 起，`config.schedules` 是计划数组。每项包含 `id`、`name`、`priority`、`schedule`、`detection` 和 `autoRestore`。空计划列表可省略。旧单计划从 `config.schedule` 迁移。管理页面通过 `api/bootstrap`、`api/jobs` 和 `api/progress` 的 `scheduleStates` 按 ID 读取下次时间、上次执行和跳过统计。历史记录中的 `plan` 保留提交时的计划信息。更新内置数据时需保证旧版无分片的任务引用仍可读取，2.2.1 数据保存在 `vendor/lmfpd/legacy/`。

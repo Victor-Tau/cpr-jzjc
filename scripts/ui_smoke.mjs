@@ -19,6 +19,13 @@ try {
   await page.addInitScript(f=>{
     f.revision=1
     if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
+    if(location.search==='?original') {
+      for(const i of [0,2,3]) {
+        f.accounts[i].groups=[f.bootstrap.groups.find(g=>g.id==='group-degraded')]
+        f.accounts[i].originalGroupIds=i===2?[]:['group-test','group-normal']
+      }
+      f.bootstrap.config.normalGroupId=''
+    }
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     if(location.search==='?group-badges') {
       f.bootstrap.config.targetGroupId='group-degraded'
@@ -73,10 +80,13 @@ try {
         f.accounts.find(a=>a.id===JSON.parse(input.body).accountId).groups=[b.groups.find(g=>g.id==='group-test')]
         result={moved:true}
       }
-      else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
+      else if(['api/move-normal','api/move-degraded','api/move-original'].includes(input.path)){
         const {accountIds,targetGroupIds}=JSON.parse(input.body)
         if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
-        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
+        for(const a of f.accounts)if(accountIds.includes(a.id)){
+          a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
+          delete a.originalGroupIds
+        }
         result={movedIds:accountIds}
       }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
@@ -588,9 +598,15 @@ try {
   await page.getByText('检测前移入待测试分组',{exact:true}).click()
   await toggleOptions('待测试分组',['测试组'])
   await page.getByText('待测试分组将',{exact:false}).waitFor()
-  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  await page.getByText('未降智时自动移回',{exact:true}).click()
   // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
   await toggleOptions('正常分组',['测试组','正常组'])
+  await page.getByText('移回原分组',{exact:true}).click()
+  await page.getByText(/按账户恢复首次移入/).waitFor()
+  for(const width of [320,390,1440]) {
+    await page.setViewportSize({width,height:1050})
+    assert.ok(await page.locator('section.actions').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+  }
   await page.screenshot({path:resolve(shots,'actions.png'),fullPage:true,animations:'disabled'})
   await selectSection('schedule')
   await page.getByRole('button',{name:'编辑',exact:true}).click()
@@ -598,47 +614,59 @@ try {
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
   const method=page.getByRole('group',{name:'检测方法',exact:true})
-  const audio=method.getByRole('button',{name:'音频检测'})
-  const fingerprint=method.getByRole('button',{name:'指纹检测'})
-  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
-  await audio.click()
-  assert.equal(await audio.getAttribute('aria-pressed'),'true')
-  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
-  assert.equal(await audio.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(196, 41, 52)')
-  await fingerprint.click()
-  assert.equal(await page.getByText('降智判定规则',{exact:true}).count(),0)
-  assert.equal(await page.getByText('低置信度额外复测次数',{exact:true}).count(),0)
+  const audio=method.getByRole('checkbox',{name:'音频检测'})
+  const fingerprint=method.getByRole('checkbox',{name:'指纹检测'})
+  const topP=method.getByRole('checkbox',{name:'top_p 检测',exact:true})
+  const fingerprintModel=page.getByRole('textbox',{name:'指纹检测模型',exact:true})
+  const toggleMethod=async control=>control.locator('..').click()
+  assert.ok(await fingerprint.isChecked() && await fingerprint.isDisabled())
+  await method.getByText(/10 ms 的 demo.wav/).waitFor()
+  await method.getByText(/上游返回 0.98 计为命中/).waitFor()
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  await toggleMethod(audio)
+  assert.ok(await audio.isChecked() && await fingerprint.isChecked())
+  await toggleMethod(fingerprint)
+  assert.equal(await fingerprint.isChecked(),false)
+  await page.getByText('降智判定规则',{exact:true}).waitFor()
+  await page.getByText('低置信度额外复测次数',{exact:true}).waitFor()
+  await page.getByText('每轮挑战数',{exact:true}).waitFor()
   await page.getByText('连续确认轮数',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'读取目录',exact:true}).click()
+  await toggleOptions('模型目录',['gpt-5.6-luna'])
+  assert.equal(await fingerprintModel.inputValue(),'gpt-5.6-luna')
+  await fingerprintModel.fill('my-fingerprint')
+  await method.getByText('my-fingerprint',{exact:true}).waitFor()
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  assert.equal(await fingerprint.isChecked(),false)
   await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
   await selectSection('request')
-  await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
-  assert.equal(await page.getByLabel('音频时长（毫秒）',{exact:true}).count(),0)
-  await page.getByText(/10 ms 的 demo.wav/).waitFor()
   assert.equal(await cooldown.inputValue(),'5')
-  assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
-  await selectSection('rules')
-  const topP=method.getByRole('button',{name:'top_p 检测',exact:true})
-  await topP.click()
-  await audio.click()
-  assert.equal(await topP.getAttribute('aria-pressed'),'true')
-  assert.equal(await topP.isDisabled(),true)
-  await page.getByText(/上游返回 0.98 计为命中/).waitFor()
+  assert.equal(await fingerprintModel.count(),0)
+  await page.getByRole('button',{name:'设置指纹模型',exact:true}).click()
+  assert.ok(await fingerprintModel.evaluate(el=>document.activeElement===el))
+  assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
+  await toggleMethod(topP)
+  await toggleMethod(audio)
+  assert.ok(await topP.isChecked() && await topP.isDisabled())
+  await toggleOptions('确认降智前的复检方法',['指纹检测'])
+  assert.equal(await fingerprint.isChecked(),false)
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.detectionMethod==='top_p')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.passive.enabled),true)
-  for(const width of [1440,390]) {
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.confirmationMethod),'fingerprint')
+  assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
+  assert.equal(await fingerprint.isChecked(),false)
+  await method.getByText('复检',{exact:true}).waitFor()
+  for(const width of [1440,390,320]) {
     await page.setViewportSize({width,height:840})
     assert.ok(await method.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
     await page.locator('.detection-method-field').screenshot({path:resolve(shots,'top-p-'+width+'.png')})
   }
   await page.setViewportSize({width:1440,height:1050})
-  await selectSection('request')
-  await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
-  await page.getByText(/top_p 检测向此模型单独发送文本请求/).waitFor()
-  assert.equal(await page.getByText(/10 ms 的 demo.wav/).count(),0)
-  await selectSection('rules')
-  await fingerprint.click()
-  await topP.click()
+  await toggleOptions('确认降智前的复检方法',['不要求额外复检'])
+  await toggleMethod(fingerprint)
+  await toggleMethod(topP)
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -665,7 +693,8 @@ try {
   await page.getByRole('option',{name:'停止该账户调度',exact:true}).click()
   await selectSection('request')
   await timeout.fill('3600')
-  await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('custom-request-model')
+  await selectSection('rules')
+  await fingerprintModel.fill('custom-request-model')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.getByText('参数已保存。',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
@@ -680,12 +709,14 @@ try {
   assert.equal(await page.evaluate(()=>'triggerWs' in window.__fixture.bootstrap.config),false)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoRestore),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.restoreOriginal),true)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.pendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plans),['plus','pro'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plan),'')
+  await selectSection('request')
   await timeout.fill('0')
   await selectSection('rules')
   await failureRetries.fill('0')
@@ -700,7 +731,8 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoMoveGroup),true)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.targetGroupId),'group-degraded')
   // Download saved values even while the form has unsaved edits.
-  await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('unsaved-model')
+  await selectSection('rules')
+  await fingerprintModel.fill('unsaved-model')
   await selectSection('backup')
   const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'导出配置',exact:true}).click()])
   assert.equal(download.suggestedFilename(),'modeltrace-health-config.json')
@@ -723,8 +755,8 @@ try {
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))})
   await page.getByText('配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。',{exact:true}).waitFor()
-  await selectSection('request')
-  assert.equal(await page.getByRole('textbox',{name:'请求模型',exact:true}).inputValue(),'restored-model')
+  await selectSection('rules')
+  assert.equal(await fingerprintModel.inputValue(),'restored-model')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
   await selectSection('schedule')
@@ -752,11 +784,11 @@ try {
   await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
   await page.getByLabel('优先级',{exact:true}).fill('10')
   assert.equal(await page.locator('.plan-tab').count(),0)
-  assert.equal(await page.getByText('未降智时自动移回正常分组',{exact:true}).count(),0)
+  assert.equal(await page.getByText('未降智时自动移回',{exact:true}).count(),0)
   await selectSection('rules')
 
-  await page.getByRole('button',{name:'音频检测',exact:true}).click()
-  await topP.click()
+  await toggleMethod(audio)
+  await toggleMethod(topP)
   await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
   await page.getByRole('button',{name:'上移top_p 检测',exact:true}).click()
   await toggleOptions('确认降智前的复检方法',['top_p 检测'])
@@ -799,8 +831,6 @@ try {
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
   await page.getByRole('button',{name:'关闭错误提示',exact:true}).click()
-  await selectSection('request')
-  await page.getByRole('button',{name:'读取',exact:true}).click()
   await selectSection('bank')
   await page.getByRole('button',{name:'检查更新',exact:true}).click()
   await page.getByRole('button',{name:'下载并应用',exact:true}).click()
@@ -1197,6 +1227,31 @@ try {
   await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
   assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupIds:['group-test']}])
   assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
+  // The same confirmation works for one account and heterogeneous selections.
+  await page.goto('http://plugin.test/?original')
+  await batchButton('移回原分组').first().click()
+  const originalDialog=page.getByRole('dialog',{name:'确认移回原分组'})
+  await originalDialog.getByText('测试组、正常组',{exact:true}).waitFor()
+  await originalDialog.getByRole('button',{name:'确认移组'}).click()
+  await page.getByText(/已将 1 个账户移回/).waitFor()
+  await selectAccount(2)
+  await selectAccount(3)
+  await selectAccount(4)
+  await page.setViewportSize({width:320,height:812})
+  await checkMobileWidth()
+  await batchButton('全部移回原分组').click()
+  await batchDialog.getByText('未分组',{exact:true}).waitFor()
+  await batchDialog.getByText('测试组、正常组',{exact:true}).waitFor()
+  await batchDialog.getByText(/另有 1 个账户/).waitFor()
+  await batchButton('确认移组').click()
+  await page.getByText(/已将 2 个账户移回各自的原分组，跳过 1 个/).waitFor()
+  assert.deepEqual(await moveCalls(),[
+    ['api/move-original',{accountIds:['acct-0'],targetGroupIds:['group-test','group-normal']}],
+    ['api/move-original',{accountIds:['acct-2'],targetGroupIds:[]}],
+    ['api/move-original',{accountIds:['acct-3'],targetGroupIds:['group-test','group-normal']}],
+  ])
+  assert.equal(await batchButton('移回原分组').count(),0)
+  await page.setViewportSize({width:1440,height:1050})
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')

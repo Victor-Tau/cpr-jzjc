@@ -70,6 +70,7 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/retry-disable"),
         ("POST", "api/retry-group"),
         ("POST", "api/move-normal"),
+        ("POST", "api/move-original"),
         ("POST", "api/move-degraded"),
         ("POST", "api/banks/check"),
         ("POST", "api/banks/apply"),
@@ -148,8 +149,9 @@ async fn handle(
         if offset > rows.len() {
             return Err(host::fault("账户分页位置无效，请刷新"));
         }
+        let accounts = manager::Manager::account_page(h, &rows[offset..end]).await?;
         return Ok(
-            json!({"accounts":&rows[offset..end],"nextOffset":if end<rows.len(){Some(end)}else{None}}),
+            json!({"accounts":accounts,"nextOffset":if end<rows.len(){Some(end)}else{None}}),
         );
     }
     if route == ("GET", "api/bootstrap") {
@@ -336,8 +338,12 @@ async fn handle_locked(
             m.move_group(h, i).await?;
             Ok(json!({"ok":true}))
         }
-        ("POST", path @ ("api/move-normal" | "api/move-degraded")) => {
-            let to_degraded = path == "api/move-degraded";
+        ("POST", path @ ("api/move-normal" | "api/move-degraded" | "api/move-original")) => {
+            let destination = match path {
+                "api/move-original" => manager::Destination::Original,
+                "api/move-degraded" => manager::Destination::Degraded,
+                _ => manager::Destination::Normal,
+            };
             if let Some(ids) = body.get("accountIds") {
                 if body.get("accountId").is_some() {
                     return Err(host::fault("请仅提交一个账户列表"));
@@ -354,14 +360,14 @@ async fn handle_locked(
                             .to_owned(),
                     ],
                 };
-                let moved = m.move_accounts(h, &ids, to_degraded, &targets).await?;
+                let moved = m.move_accounts(h, &ids, destination, &targets).await?;
                 return Ok(json!({"movedIds":moved}));
             }
             let id = body["accountId"].as_str().unwrap_or("");
             if id.is_empty() || id.len() > 128 {
                 return Err(host::fault("账户ID无效"));
             }
-            let moved = m.move_account_group(h, id, to_degraded).await?;
+            let moved = m.move_account_group(h, id, destination).await?;
             Ok(json!({"moved":moved}))
         }
         ("POST", "api/banks/check") => {
