@@ -84,11 +84,16 @@ class Host:
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
         manifest = Path(binary).parent.parent / 'plugin.json'
         if not manifest.is_file(): manifest = ROOT / 'plugin.json'
-        if 'observer' in json.loads(manifest.read_text())['contributes']:
+        declared=json.loads(manifest.read_text())['contributes']
+        if 'observer' in declared:
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
-        if 'scheduler' in json.loads(manifest.read_text())['contributes']:
+        if 'scheduler' in declared:
             contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
-            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['attempt']}
+        if 'middleware' in declared:
+            # Upgrade tests start both the old and the new package with their own contract.
+            middleware=declared['middleware']
+            contributes['middleware']={'id':'personal.modeltrace-health.middleware',
+                                       'version':middleware['version'],'stages':middleware['stages']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
         self.call_budgets=ready.get('call_budgets',{})
@@ -992,13 +997,14 @@ class Integration(unittest.TestCase):
 
     def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
                        headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False,
-                       completed_operation='generate'):
+                       completed_operation='generate',account_relation='unknown'):
         # Run the actual SDK continuation and stream with source facts and credit.
         request={'model':'client-alias','input':'PRIVATE_PROMPT'}
         if explicit: request['top_p']=0.98
         head=dict(settings_sources={},request_id=req,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='/v1/responses',
-                  transport='http_sse',provider='openai',model='client-alias',account_id=account,headers=[])
+                  transport='http_sse',provider='openai',model='client-alias',account_id=account,
+                  account_relation=account_relation,headers=[])
         i=self.host.start_call('middleware.handle',head,raw(request),stage='attempt')
         meta,data,body=self.host.receive()
         self.assertEqual(meta.get('method'),'host.middleware.next',meta)
@@ -1182,7 +1188,7 @@ class Integration(unittest.TestCase):
     def assert_passive_pass_through(self,operation,endpoint,transport,model,session='business'):
         head=dict(settings_sources={},request_id=operation,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation=operation,protocol='openai',endpoint=endpoint,
-                  transport=transport,provider='openai',model=model,account_id='acct-test',
+                  transport=transport,provider='openai',model=model,account_id='acct-test',account_relation='unknown',
                   headers=[dict(name='session-id',value=list(session.encode()))])
         i=self.host.start_call('middleware.handle',head,raw({'model':model}),stage='attempt')
         meta,data,body=self.host.receive()
@@ -1224,8 +1230,8 @@ class Integration(unittest.TestCase):
         self.passive_sample('failed',outcome='failed')
         self.passive_sample('ignored',explicit=True)
         self.passive_sample('hit',transport='http_sse',headers={'cf-ray':'test'})
-        self.passive_sample('hit-again')
-        self.passive_sample('other',account='acct-other',top=1.0)
+        self.passive_sample('hit-again',account_relation='same')
+        self.passive_sample('other',account='acct-other',account_relation='different',top=1.0)
         expected={'acct-test':(1,2),'acct-other':(1,0)}
         self.assertEqual(counts(),expected)
         self.host.tick(2)

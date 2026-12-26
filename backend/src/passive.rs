@@ -751,6 +751,8 @@ impl Monitor {
         if skip || self.warm(&call.host).await.is_err() {
             return call.next.run(call.request).await;
         }
+        // account_relation describes session affinity. Even after a switch,
+        // attribute signals to the selected account and verify it in complete().
         let (Some(index), Some(account)) = (
             head.attempt_index,
             head.account_id.as_deref().and_then(bounded),

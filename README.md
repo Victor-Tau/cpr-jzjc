@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **提示：**
 > 
-> **v3.7.0** 手动和自动移回目标可分别设置。点击整张检测方法卡片即可切换选择，指纹检测参数和通用设置可独立折叠。
+> **v3.7.1** 适配 CPR 3.70.0-rc.3。若启用时提示「middleware v6 不在宿主支持范围内」，请上传新版安装包并更新现有实例。RC1、RC2 请继续使用 [v3.7.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.0)。
 > 
 > **26/12/15：** 降智号目前均路由到 **`gpt-5.6-luna`** 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 **`5.6luna`**，模型信号非常强烈。
 
@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.70.0 RC 至正式版](https://img.shields.io/badge/CPR-3.70.0--rc_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
+[![CPR 3.70.0 RC3 至正式版](https://img.shields.io/badge/CPR-3.70.0--rc.3_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测、音频输入能力检测和主动 `top_p` 检测。
 
@@ -53,8 +53,8 @@
 
 | 项目 | 当前构建版本要求 |
 | --- | --- |
-| 插件版本 | **3.7.0** |
-| CPR 宿主 | **3.70.0 RC 及 3.70.0 正式版**（正式版已通过版本匹配测试，待实机验证。3.69 请使用 [v3.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.3.0)） |
+| 插件版本 | **3.7.1** |
+| CPR 宿主 | **3.70.0-rc.3 至 3.70.0**（正式版待实机验证）。RC1、RC2 请使用 [v3.7.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.0)，3.69 请使用 [v3.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.3.0) |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -76,6 +76,8 @@
 评分在插件进程内完成，首次使用时解码参考库，后续任务可复用已解码的检测器。
 
 ### 更新现有实例
+
+**[3.7.1 变更说明](docs/releases/v3.7.1.md)** · CPR 3.70.0-rc.3 要求 `middleware v7`。请更新原实例后再启用，保留已有配置、计划、历史和指纹库。
 
 **[3.7.0 变更说明](docs/releases/v3.7.0.md)** · 在「降智处理 → 移回目标」设置单个和批量移回按钮。手动移回默认使用正常分组。如需恢复各账户的原分组，请选择「移回原分组」并保存。自动移回沿用已有设置。
 
