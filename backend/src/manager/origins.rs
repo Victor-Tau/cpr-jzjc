@@ -72,9 +72,23 @@ impl Origins {
         (entry.at == *group || entry.previous.as_ref() == Some(group)).then_some(&entry.groups)
     }
 
-    pub fn capture(&mut self, id: &str, current: Vec<String>, target: &str) {
+    pub fn capture(
+        &mut self,
+        id: &str,
+        current: Vec<String>,
+        target: &str,
+        config: &DetectionConfig,
+    ) {
+        let isolated = current == [config.pending_group_id.as_str()]
+            || current == [config.target_group_id.as_str()];
         let (groups, previous) = match self.get(id, &current) {
             Some(original) => (original.to_vec(), Some(current[0].clone())),
+            // A legacy account moving between isolation groups has no known
+            // origin. Don't turn either location (or a stale entry) into one.
+            None if isolated => {
+                self.finish(id, true);
+                return;
+            }
             None => (current, None),
         };
         let bucket = &mut self.0[shard(id)];

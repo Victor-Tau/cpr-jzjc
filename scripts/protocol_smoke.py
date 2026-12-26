@@ -2353,8 +2353,64 @@ class Integration(unittest.TestCase):
         self.host.memberships=['pending']
         job=self.run_restore_check(restoreOriginal=True)
         self.assertEqual(job['groupState'],'failed')
-        self.assertIn('缺少原分组',job['message'])
+        self.assertIn('无历史原分组信息',job['message'])
         self.assertEqual(self.host.updates,[])
+
+    def test_legacy_isolation_groups_never_become_original(self):
+        self.host.memberships=['group-degraded']
+        job=self.run_restore_check(restoreOriginal=True,targetGroupId='group-degraded')
+        self.assertEqual(job['groupState'],'failed')
+        self.assertIn('无历史原分组信息',job['message'])
+        self.assertEqual(self.host.memberships,['pending'])
+        self.config(manualRestoreOriginal=True,autoRestore=False,moveBeforeDetection=False)
+        self.host.request('api/move-degraded',dict(accountId='acct-test'))
+        self.assertNotIn('originalGroupIds',self.host.request('api/accounts')['accounts'][0])
+        for target in [['pending'],['group-degraded'],[]]:
+            result=self.host.request('api/move-original',dict(accountIds=['acct-test'],targetGroupIds=target),ok=False)
+            self.assertIn('无历史原分组信息',result['error']['message'])
+        self.assertEqual([u['groupIds'] for u in self.host.updates],[['pending'],['group-degraded']])
+
+    def test_manual_original_after_pending_and_degraded_with_auto_restore_off(self):
+        self.normal_group_setup()
+        self.host.memberships=['group-test','group-extra']
+        self.config(moveBeforeDetection=True,pendingGroupId='pending',targetGroupId='group-degraded',
+                    normalGroupId='group-test',autoRestore=False)
+        self.submit()
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['pending'])
+        def original():return self.host.request('api/accounts')['accounts'][0]['originalGroupIds']
+        self.assertEqual(original(),['group-test','group-extra'])
+        self.host.request('api/move-degraded',dict(accountId='acct-test'))
+        self.config(manualRestoreOriginal=True)
+        cfg=self.host.request('api/bootstrap')['config']
+        self.assertTrue(cfg['manualRestoreOriginal'])
+        self.assertFalse(cfg.get('restoreOriginal'))
+        self.host.request('api/move-normal',dict(accountId='acct-test'),ok=False)
+        self.assertEqual(original(),['group-test','group-extra'])
+        self.host.request('api/move-original',dict(accountIds=['acct-test'],targetGroupIds=original()))
+        self.assertEqual(self.memberships(),['group-extra','group-test'])
+        self.host.memberships=['group-extra']
+        self.host.request('api/move-degraded',dict(accountId='acct-test'))
+        self.assertEqual(original(),['group-extra'])
+
+    def test_auto_degraded_saves_original_without_pending(self):
+        self.normal_group_setup()
+        self.host.memberships=['group-extra']
+        self.confirmed_config(autoMoveGroup=True,targetGroupId='group-degraded',normalGroupId='group-test')
+        self.submit()
+        self.host.tick(2)
+        self.assertEqual(self.host.memberships,['group-degraded'])
+        self.assertEqual(self.host.request('api/accounts')['accounts'][0]['originalGroupIds'],['group-extra'])
+
+    def test_unapplied_batch_move_keeps_original_at_pending_group(self):
+        self.run_restore_check(autoRestore=False,targetGroupId='group-degraded')
+        self.assertEqual(self.host.memberships,['pending'])
+        self.host.ignore_move=True
+        self.host.request('api/move-degraded',dict(accountIds=['acct-test'],targetGroupIds=['group-degraded']))
+        self.assertEqual(self.host.request('api/accounts')['accounts'][0]['originalGroupIds'],['group-test'])
+        self.host.ignore_move=False
+        self.host.request('api/move-original',dict(accountIds=['acct-test'],targetGroupIds=['group-test']))
+        self.assertEqual(self.host.memberships,['group-test'])
 
     def test_multiple_normal_groups_are_normalized_on_save(self):
         self.normal_group_setup()

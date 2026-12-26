@@ -35,6 +35,9 @@ const tabIndex = computed(() => Math.max(0, tabs.findIndex(t => t.key === tab.va
 const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
+// Saving remounts the settings form. Keep the user's disclosure state.
+const fingerprintOpen = ref(false)
+const generalOpen = ref(false)
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
 const lastHit = ref<ErrorTrigger>()
@@ -113,9 +116,10 @@ const sortedAccounts = computed(() => {
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
 // Fixed destinations are shared. Original memberships belong to each account.
+const manualOriginal = computed(() => !!config.value?.manualRestoreOriginal)
 const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
-const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(a.originalGroupIds || normalTargets.value.length || degradedTargets.value.length))
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(manualOriginal.value || normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
   const ids = new Set(selected.value)
@@ -539,28 +543,33 @@ const restoreLabel = (c: Config, original?: string[]) => c.restoreOriginal
 const inGroups = (a: Account, ids: string[]) => a.groups.length === ids.length && a.groups.every(g => ids.includes(g.id))
 const moveHint = (a: Account, ids: string[]) => `${inGroups(a, ids) ? '已在' : '移入'}「${groupNames(ids)}」`
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
-const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
+const canMoveGroup = (a: Account, ids?: string[]) => a.supported && !busy.value && !processingAccounts.value.has(a.id) && (!ids || !inGroups(a, ids))
 type MoveGroup = 'normal' | 'degraded' | 'original'
 const moveOpen = ref(false)
 useVisibleArea(computed(() => !!error.value || !!notice.value))
-const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number; single: boolean }>()
+const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number; missing: number; single: boolean }>()
 const moveOptions = computed(() => {
-  const fixed = ([
-    { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
-    { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
-  ] as const).map(option => {
-    const { target } = option
+  function fixed(group: 'normal' | 'degraded', label: string, target: string[], setting: string) {
     const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
     return {
-      ...option, rows,
-      hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
+      group, label, target, rows,
+      hint: !target.length ? `请先在参数配置中选择${setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
     }
-  })
-  const rows = selectedAccounts.value.filter(a => a.originalGroupIds && canMoveGroup(a, a.originalGroupIds))
-  return rows.length ? [...fixed, { group: 'original' as const, label: '全部移回原分组', target: [], rows, hint: '按账户分别恢复原分组' }] : fixed
+  }
+  const restore = manualOriginal.value
+    ? { group: 'original' as const, label: '全部移回原分组', target: [], hint: '按账户分别恢复原分组',
+        rows: selectedAccounts.value.filter(a => canMoveGroup(a, a.originalGroupIds)) }
+    : fixed('normal', '全部移回正常', normalTargets.value, '正常分组')
+  return [restore, fixed('degraded', '全部移入降智', degradedTargets.value, '降智目标分组')]
 })
-function openMove(group: MoveGroup, target: string[], rows: Account[], single = false) {
-  pendingMove.value = { group, target, rows, single, skipped: single ? 0 : selectedAccounts.value.length - rows.length }
+function openMove(group: MoveGroup, target: string[], candidates: Account[], single = false) {
+  const rows = group === 'original' ? candidates.filter(a => a.originalGroupIds !== undefined) : candidates
+  if (!rows.length) {
+    notice.value = ''
+    error.value = `${single ? candidates[0].email || candidates[0].name : '所选账户'} 无历史原分组信息，请核对账户分组。`
+    return
+  }
+  pendingMove.value = { group, target, rows, missing: candidates.length - rows.length, single, skipped: single ? 0 : selectedAccounts.value.length - rows.length }
   moveOpen.value = true
 }
 async function moveSelected() {
@@ -608,6 +617,8 @@ async function moveSelected() {
     const summary = `已将 ${verified.size} 个账户${actionText}${skipped ? `，跳过 ${skipped} 个` : ''}。`
     if (failure || updated.size !== verified.size) {
       error.value = `${summary}${move.rows.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
+    } else if (move.missing) {
+      error.value = summary + `${move.missing} 个账户无历史原分组信息。`
     } else {
       notice.value = summary
     }
@@ -784,8 +795,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #actions="{row}">
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
-              <ZButton v-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
-              <ZButton v-if="row.originalGroupIds" size="small" :disabled="!canMoveGroup(row, row.originalGroupIds)" :title="'移回「' + originalName(row.originalGroupIds) + '」'" @click="openMove('original', [], [row], true)">移回原分组</ZButton>
+              <ZButton v-if="manualOriginal" size="small" :disabled="!canMoveGroup(row, row.originalGroupIds)" :title="row.originalGroupIds ? '移回「' + originalName(row.originalGroupIds) + '」' : '无历史原分组信息'" @click="openMove('original', [], [row], true)">移回原分组</ZButton>
+              <ZButton v-else-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
               <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="moveHint(row, degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
@@ -805,7 +816,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     </div>
 
     <div v-else-if="tab==='settings' && config && banks" key="settings" class="view">
-    <Settings :key="settingsKey" :pending="pending" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :accounts-ready="accountsReady" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <Settings :key="settingsKey" :pending="pending" v-model:section="settingsSection"
+      v-model:fingerprint-open="fingerprintOpen" v-model:general-open="generalOpen" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :accounts-ready="accountsReady" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
     </div>
 
     <div v-else-if="tab==='history'" key="history" class="view">
@@ -907,7 +919,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
           </div>
         </template>
-        <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户{{ pendingMove.group === 'original' ? '无可用原分组记录' : '已在目标分组' }}或暂不可移组，将跳过。</p>
+        <p v-if="pendingMove.missing" class="help text-danger">另有 {{ pendingMove.missing }} 个账户无历史原分组信息，将跳过。</p>
+        <p v-if="pendingMove.skipped > pendingMove.missing" class="help">另有 {{ pendingMove.skipped - pendingMove.missing }} 个账户已在目标分组或暂不可移组，将跳过。</p>
         <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部当前分组，调度状态保持不变。</span></div>
       </div>
       <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='move-selected'" :disabled="busy" @click="moveSelected">确认移组</ZButton></template>

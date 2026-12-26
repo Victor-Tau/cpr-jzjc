@@ -24,7 +24,7 @@ try {
         f.accounts[i].groups=[f.bootstrap.groups.find(g=>g.id==='group-degraded')]
         f.accounts[i].originalGroupIds=i===2?[]:['group-test','group-normal']
       }
-      f.bootstrap.config.normalGroupId=''
+      f.bootstrap.config.manualRestoreOriginal=true
     }
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     if(location.search==='?group-badges') {
@@ -597,12 +597,16 @@ try {
   await selectSection('actions')
   await page.getByText('检测前移入待测试分组',{exact:true}).click()
   await toggleOptions('待测试分组',['测试组'])
-  await page.getByText('待测试分组将',{exact:false}).waitFor()
+  await page.getByText(/移组成功后才发送请求/).waitFor()
   await page.getByText('未降智时自动移回',{exact:true}).click()
   // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
   await toggleOptions('正常分组',['测试组','正常组'])
-  await page.getByText('移回原分组',{exact:true}).click()
-  await page.getByText(/按账户恢复首次移入/).waitFor()
+  const autoReturn=page.getByRole('radiogroup',{name:'自动移回目标'})
+  const manualReturn=page.getByRole('radiogroup',{name:'手动移回目标'})
+  await autoReturn.getByText('移回原分组',{exact:true}).click()
+  assert.ok(await manualReturn.getByRole('radio',{name:'移回正常分组'}).isChecked())
+  await manualReturn.getByText('移回原分组',{exact:true}).click()
+  await page.getByText(/按账户恢复原分组/).waitFor()
   for(const width of [320,390,1440]) {
     await page.setViewportSize({width,height:1050})
     assert.ok(await page.locator('section.actions').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
@@ -623,10 +627,15 @@ try {
   await method.getByText(/10 ms 的 demo.wav/).waitFor()
   await method.getByText(/上游返回 0.98 计为命中/).waitFor()
   assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
-  await toggleMethod(audio)
+  const fingerSection=page.getByText('指纹检测参数',{exact:true})
+  const commonSection=page.getByText('通用设置',{exact:true})
+  assert.equal(await page.locator('.rule-fold[open]').count(),0)
+  await method.getByText(/10 ms 的 demo.wav/).click()
   assert.ok(await audio.isChecked() && await fingerprint.isChecked())
-  await toggleMethod(fingerprint)
+  await fingerprint.press('Space')
   assert.equal(await fingerprint.isChecked(),false)
+  await fingerSection.click()
+  await commonSection.click()
   await page.getByText('降智判定规则',{exact:true}).waitFor()
   await page.getByText('低置信度额外复测次数',{exact:true}).waitFor()
   await page.getByText('每轮挑战数',{exact:true}).waitFor()
@@ -639,13 +648,20 @@ try {
   assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
   assert.equal(await fingerprint.isChecked(),false)
   await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
+  await fingerSection.click()
+  assert.equal(await fingerprintModel.isVisible(),false)
+  assert.ok(await page.getByText('连续确认轮数',{exact:true}).isVisible())
+  await commonSection.click()
+  assert.equal(await page.locator('.rule-fold[open]').count(),0)
   await selectSection('request')
   assert.equal(await cooldown.inputValue(),'5')
   assert.equal(await fingerprintModel.count(),0)
   await page.getByRole('button',{name:'设置指纹模型',exact:true}).click()
   assert.ok(await fingerprintModel.evaluate(el=>document.activeElement===el))
   assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
-  await toggleMethod(topP)
+  await commonSection.click()
+  await topP.locator('../..').click({position:{x:6,y:6}})
+  assert.ok(await topP.isChecked())
   await toggleMethod(audio)
   assert.ok(await topP.isChecked() && await topP.isDisabled())
   await toggleOptions('确认降智前的复检方法',['指纹检测'])
@@ -710,6 +726,7 @@ try {
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoRestore),true)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.restoreOriginal),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.manualRestoreOriginal),true)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.pendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
@@ -1229,6 +1246,12 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
   // The same confirmation works for one account and heterogeneous selections.
   await page.goto('http://plugin.test/?original')
+  await batchButton('移回原分组').first().waitFor()
+  assert.equal(await batchButton('移回正常').count(),0)
+  await batchButton('移回原分组').nth(4).click()
+  await page.getByRole('alert').filter({hasText:'无历史原分组信息'}).waitFor()
+  assert.deepEqual(await moveCalls(),[])
+  await batchButton('关闭错误提示').click()
   await batchButton('移回原分组').first().click()
   const originalDialog=page.getByRole('dialog',{name:'确认移回原分组'})
   await originalDialog.getByText('测试组、正常组',{exact:true}).waitFor()
@@ -1242,7 +1265,7 @@ try {
   await batchButton('全部移回原分组').click()
   await batchDialog.getByText('未分组',{exact:true}).waitFor()
   await batchDialog.getByText('测试组、正常组',{exact:true}).waitFor()
-  await batchDialog.getByText(/另有 1 个账户/).waitFor()
+  await batchDialog.getByText(/另有 1 个账户无历史原分组信息/).waitFor()
   await batchButton('确认移组').click()
   await page.getByText(/已将 2 个账户移回各自的原分组，跳过 1 个/).waitFor()
   assert.deepEqual(await moveCalls(),[
@@ -1250,7 +1273,7 @@ try {
     ['api/move-original',{accountIds:['acct-2'],targetGroupIds:[]}],
     ['api/move-original',{accountIds:['acct-3'],targetGroupIds:['group-test','group-normal']}],
   ])
-  assert.equal(await batchButton('移回原分组').count(),0)
+  await page.getByRole('alert').filter({hasText:'无历史原分组信息'}).waitFor()
   await page.setViewportSize({width:1440,height:1050})
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')

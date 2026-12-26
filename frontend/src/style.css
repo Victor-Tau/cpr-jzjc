@@ -154,7 +154,7 @@
 .list-filter{flex:0 1 140px;width:140px;min-width:112px}
 .list-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
 .move-actions{display:flex;align-items:center;gap:6px;padding-right:8px;margin-right:2px;border-right:1px solid var(--separator)}
-.move-actions .normal:not(:disabled){color:var(--green-text)}
+.move-actions :is(.normal,.original):not(:disabled){color:var(--green-text)}
 .move-actions .degraded:not(:disabled){color:var(--red-text)}
 .list-hint{font-size:var(--text-footnote);color:var(--label-3);white-space:nowrap}
 .queue-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-top:12px;padding:6px 6px 6px 12px;border-radius:var(--radius-md);background:var(--accent-tint);color:var(--accent-text);font-size:13px}

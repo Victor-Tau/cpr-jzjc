@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import { ZButton } from '@codex-proxy/ui/button'
-import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import {
-  Activity, ArchiveRestore, ArrowDown, ArrowUp, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint,
+  Activity, ArchiveRestore, ArrowDown, ArrowUp, BellRing, CalendarClock, Check, ChevronDown, ChevronLeft, CircleAlert, Clock, Copy, DatabaseBackup, Download, Fingerprint, FolderOpen,
   Info, MousePointerClick, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import PassiveHelp from './PassiveHelp.vue'
@@ -54,9 +53,12 @@ async function showSection(key: string) {
   }
 }
 
-async function showFingerprintModel() {
+const fingerprintOpen = defineModel<boolean>('fingerprintOpen', { required: true })
+const generalOpen = defineModel<boolean>('generalOpen', { required: true })
+async function showFingerprintModel(field = 'model') {
+  fingerprintOpen.value = true
   await showSection('rules')
-  const input = document.getElementById(id('model'))
+  const input = document.getElementById(id(field))
   input?.focus({ preventScroll: true })
   input?.scrollIntoView({ block: 'center', behavior: 'instant' })
 }
@@ -74,6 +76,7 @@ function normalizeFilters(config: Config) {
   config.moveBeforeDetection ??= false
   config.autoRestore ??= false
   config.restoreOriginal ??= false
+  config.manualRestoreOriginal ??= false
   normalizeSchedules(config)
   useNormalGroupList(config)
 }
@@ -304,10 +307,14 @@ watch(() => cfg.value.moveBeforeDetection, enabled => {
   if (!enabled) cfg.value.autoRestore = false
 })
 const restoreOptions = [{ value: 'normal', label: '移回正常分组' }, { value: 'original', label: '移回原分组' }]
-const restoreTarget = computed({
-  get: () => cfg.value.restoreOriginal ? 'original' : 'normal',
-  set: (value: string) => { cfg.value.restoreOriginal = value === 'original' },
-})
+function restoreTarget(field: 'restoreOriginal' | 'manualRestoreOriginal') {
+  return computed({
+    get: () => cfg.value[field] ? 'original' : 'normal',
+    set: (value: string) => { cfg.value[field] = value === 'original' },
+  })
+}
+const autoTarget = restoreTarget('restoreOriginal')
+const manualTarget = restoreTarget('manualRestoreOriginal')
 const restoreError = computed(() => {
   const c = cfg.value
   if (!c.moveBeforeDetection) return ''
@@ -409,7 +416,7 @@ function save() {
     return
   }
   const mapping = parseAliases(aliases.value)
-  if (!mapping) { showSection('rules'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
+  if (!mapping) { showFingerprintModel('aliases'); emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
   cfg.value.aliases = mapping
   cfg.value.triggerErrorCodes = uniqueCodes(cfg.value.triggerErrorCodes)
   const next = clone(cfg.value)
@@ -568,7 +575,7 @@ function save() {
     <section v-if="currentSection === 'request'" ref="panel" class="panel request" tabindex="-1" :aria-labelledby="id('request')">
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>三种方法共用以下设置。指纹模型和采样参数可在「降智检测」中单独设置。</p></div></div>
-        <ZButton size="small" @click="showFingerprintModel">设置指纹模型</ZButton>
+        <ZButton size="small" @click="showFingerprintModel()">设置指纹模型</ZButton>
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
@@ -591,16 +598,17 @@ function save() {
       <div class="field rule-field detection-method-field">
         <span :id="id('method')" class="field-label">检测方法</span>
         <div class="method-options" role="group" :aria-labelledby="id('method')">
-          <div v-for="option in methodOptions" :key="option.value" class="method-option" :class="{ selected: selectedMethods.includes(option.value) }">
-            <div class="field-row">
-              <ZCheckbox :label="option.label" :model-value="selectedMethods.includes(option.value)"
-                :disabled="selectedMethods.length === 1 && selectedMethods[0] === option.value"
-                @change="toggleMethod(option.value)" />
+          <label v-for="option in methodOptions" :key="option.value" class="method-option" :class="{ selected: selectedMethods.includes(option.value) }">
+            <span class="field-row">
+              <input type="checkbox" :aria-label="option.label" :aria-describedby="id(option.value + '-help')"
+                :checked="selectedMethods.includes(option.value)" :disabled="selectedMethods.length === 1 && selectedMethods[0] === option.value"
+                @change="toggleMethod(option.value)">
+              {{ option.label }}
               <span v-if="cfg.confirmationMethod === option.value" class="pill sm tone-primary">复检</span>
-            </div>
+            </span>
             <span class="method-model">{{ option.value === 'fingerprint' ? '指定模型' : '固定模型' }} <b class="mono">{{ detectionModel(cfg, option.value) || '待填写' }}</b></span>
-            <span class="help">{{ methodHelp[option.value] }}</span>
-          </div>
+            <span :id="id(option.value + '-help')" class="help">{{ methodHelp[option.value] }}</span>
+          </label>
         </div>
       </div>
 
@@ -624,78 +632,81 @@ function save() {
         </div>
       </div>
 
-      <h4 class="subhead">指纹检测参数</h4>
-      <div class="grid fingerprint-fields">
-        <div class="field">
-          <label class="field-label" :for="id('model')">指纹检测模型</label>
-          <ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="指纹检测模型" />
-          <span class="help">手动输入模型名或从目录选择。指纹初检和复检均使用此模型。</span>
-        </div>
-        <div class="field">
-          <span class="field-label">从模型目录选择</span>
-          <div class="inline-control">
-            <ZSelect :model-value="models.includes(cfg.requestModel) ? cfg.requestModel : undefined"
-              :options="modelOptions" :disabled="!models.length" @update:model-value="value => { if (value) cfg.requestModel = value }"
-              placeholder="读取后选择模型" aria-label="模型目录" />
-            <ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取目录</ZButton>
+      <details class="disclosure rule-fold" :open="fingerprintOpen" @toggle="fingerprintOpen = ($event.target as HTMLDetailsElement).open">
+        <summary><strong>指纹检测参数</strong><span class="help">{{ cfg.requestModel.trim() || '待填写模型' }} · 每轮 {{ cfg.challengesPerRound }} 个挑战</span></summary>
+        <div class="grid fingerprint-fields">
+          <div class="field">
+            <label class="field-label" :for="id('model')">指纹检测模型</label>
+            <ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="指纹检测模型" />
+            <span class="help">手动输入模型名或从目录选择。指纹初检和复检均使用此模型。</span>
           </div>
-          <span v-if="!cfg.keyId" class="help">请先在「检测请求」选择计量 Key。</span>
-        </div>
-        <div class="field">
-          <label class="field-label" :for="id('temperature')">temperature</label>
-          <input :id="id('temperature')" class="control" :value="cfg.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="cfg.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
-          <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
-        </div>
-        <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
-        <div v-for="f in fingerprintNumbers" :key="f.key" class="field">
-          <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
-          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
-          <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
-        </div>
-        <div class="field span-all">
-          <label class="field-label" :for="id('aliases')">模型别名</label>
-          <textarea :id="id('aliases')" v-model="aliases" class="control mono" rows="2" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
-          <span :id="id('aliases-help')" class="help">每行填写一条 <code>请求名称=指纹库模型ID</code>。别名仅用于判定，不会修改发给上游的模型名。</span>
-        </div>
-      </div>
-      <div class="field rule-field">
-        <span :id="id('rule')" class="field-label">降智判定规则</span>
-        <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
-        <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选在下方名单内时计为命中。指纹检测模型本身在名单内时不判定。</span>
-        <span v-else class="help">最高候选与目标模型 <b class="mono">{{ targetModel }}</b> 不一致即视为降智（目标模型为请求模型经别名映射后的结果，需在当前指纹库内）。
-          <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
-      </div>
-
-      <div v-if="cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
-        <div class="models-head">
-          <span :id="id('models')" class="field-label">降级模型名单</span>
-          <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
-          <span class="help">点选即可加入或移出名单，至少选择 1 个。</span>
-        </div>
-        <div v-for="fam in modelFamilies" :key="fam.family" class="family">
-          <span class="family-name" :class="{ 'text-warning': fam.missing }">{{ fam.name }}</span>
-          <div class="chips">
-            <label v-for="m in fam.models" :key="m.value" class="chip" :class="{ on: cfg.degradedModels.includes(m.value), missing: fam.missing }" :title="fam.missing ? '当前指纹库不存在此模型，保存前请移出' : m.value">
-              <input type="checkbox" class="visually-hidden" :checked="cfg.degradedModels.includes(m.value)" @change="toggleModel(m.value, ($event.target as HTMLInputElement).checked)">
-              <span class="tick"><Check v-if="cfg.degradedModels.includes(m.value)" :size="10" :stroke-width="3.5" /></span>{{ m.label }}
-            </label>
+          <div class="field">
+            <span class="field-label">从模型目录选择</span>
+            <div class="inline-control">
+              <ZSelect :model-value="models.includes(cfg.requestModel) ? cfg.requestModel : undefined"
+                :options="modelOptions" :disabled="!models.length" @update:model-value="value => { if (value) cfg.requestModel = value }"
+                placeholder="读取后选择模型" aria-label="模型目录" />
+              <ZButton :disabled="!cfg.keyId" :loading="loadingModels" @click="fetchModels"><template #icon><RefreshCw :size="14" /></template>读取目录</ZButton>
+            </div>
+            <span v-if="!cfg.keyId" class="help">请先在「检测请求」选择计量 Key。</span>
+          </div>
+          <div class="field">
+            <label class="field-label" :for="id('temperature')">temperature</label>
+            <input :id="id('temperature')" class="control" :value="cfg.temperature ?? ''" type="number" min="0" max="2" step="0.1" placeholder="模型默认" :aria-describedby="id('temperature-help')" @input="cfg.temperature = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)">
+            <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
+          </div>
+          <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
+          <div v-for="f in fingerprintNumbers" :key="f.key" class="field">
+            <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
+            <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
+            <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
+          </div>
+          <div class="field span-all">
+            <label class="field-label" :for="id('aliases')">模型别名</label>
+            <textarea :id="id('aliases')" v-model="aliases" class="control mono" rows="2" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
+            <span :id="id('aliases-help')" class="help">每行填写一条 <code>请求名称=指纹库模型ID</code>。别名仅用于判定，不会修改发给上游的模型名。</span>
           </div>
         </div>
-      </div>
+        <div class="field rule-field">
+          <span :id="id('rule')" class="field-label">降智判定规则</span>
+          <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
+          <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选在下方名单内时计为命中。指纹检测模型本身在名单内时不判定。</span>
+          <span v-else class="help">最高候选与目标模型 <b class="mono">{{ targetModel }}</b> 不一致即视为降智（目标模型为请求模型经别名映射后的结果，需在当前指纹库内）。
+            <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
+        </div>
 
-      <h4 class="subhead">通用设置</h4>
-      <div class="grid">
-        <div v-for="f in ruleNumbers" :key="f.key" class="field">
-          <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
-          <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
-          <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
+        <div v-if="cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
+          <div class="models-head">
+            <span :id="id('models')" class="field-label">降级模型名单</span>
+            <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
+            <span class="help">点选即可加入或移出名单，至少选择 1 个。</span>
+          </div>
+          <div v-for="fam in modelFamilies" :key="fam.family" class="family">
+            <span class="family-name" :class="{ 'text-warning': fam.missing }">{{ fam.name }}</span>
+            <div class="chips">
+              <label v-for="m in fam.models" :key="m.value" class="chip" :class="{ on: cfg.degradedModels.includes(m.value), missing: fam.missing }" :title="fam.missing ? '当前指纹库不存在此模型，保存前请移出' : m.value">
+                <input type="checkbox" class="visually-hidden" :checked="cfg.degradedModels.includes(m.value)" @change="toggleModel(m.value, ($event.target as HTMLInputElement).checked)">
+                <span class="tick"><Check v-if="cfg.degradedModels.includes(m.value)" :size="10" :stroke-width="3.5" /></span>{{ m.label }}
+              </label>
+            </div>
+          </div>
         </div>
-        <div class="field span-all">
-          <span class="field-label">请求被拒绝后的处理</span>
-          <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
-          <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
+      </details>
+      <details class="disclosure rule-fold" :open="generalOpen" @toggle="generalOpen = ($event.target as HTMLDetailsElement).open">
+        <summary><strong>通用设置</strong><span class="help">连续确认 {{ cfg.confirmationRounds }} 轮 · 失败重试 {{ cfg.failureRetries }} 次</span></summary>
+        <div class="grid">
+          <div v-for="f in ruleNumbers" :key="f.key" class="field">
+            <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
+            <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
+            <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
+          </div>
+          <div class="field span-all">
+            <span class="field-label">请求被拒绝后的处理</span>
+            <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
+            <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
+          </div>
         </div>
-      </div>
+      </details>
     </section>
 
     <!-- Shared account actions -->
@@ -703,54 +714,74 @@ function save() {
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">降智处理</h3><p>手动、被动、日志和定时检测共用以下设置。</p></div></div>
       </div>
-      <div class="field">
-        <ZSwitch v-model="cfg.moveBeforeDetection" label="检测前移入待测试分组" />
-        <span class="help">启用后，移组并校验成功才发送检测请求。移组失败会停止本次检测。</span>
-      </div>
-      <div v-if="cfg.moveBeforeDetection || cfg.pendingGroupId" class="normal-group">
-        <span class="field-label">待测试分组</span>
-        <ZSelect v-model="cfg.pendingGroupId" class="normal-select" :options="pendingOptions" placeholder="选择已有分组" aria-label="待测试分组" />
-        <span v-if="!cfg.moveBeforeDetection" class="help">已保留所选分组，当前不会自动移入。</span>
-        <div v-else class="notice tone-warning block"><TriangleAlert :size="15" /><span>待测试分组将<b>替换原有全部分组</b>。请核对计量 Key 的访问权限。若检测失败、取消、证据不足或未启用相应的后续移组，账户将留在待测试组。</span></div>
-      </div>
-      <div v-if="cfg.moveBeforeDetection" class="normal-group">
-        <ZSwitch v-model="cfg.autoRestore" label="未降智时自动移回" />
-        <span class="help">仅在明确判定未降智且账户仍在待测试组时执行。</span>
-      </div>
-      <div v-if="cfg.moveBeforeDetection && cfg.autoRestore" class="normal-group">
-        <span class="field-label" :id="id('restore')">移回目标</span>
-        <ZSegmented v-model="restoreTarget" :options="restoreOptions" :aria-labelledby="id('restore')" />
-        <span v-if="cfg.restoreOriginal" class="help">按账户恢复首次移入待测试组或降智组前的全部分组，包括未分组。缺少记录或原分组已删除时停止移回。</span>
-        <span v-else class="help">所有账户都移入下方选择的正常分组。</span>
-      </div>
-      <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
-      <h4 class="pending-group">确认降智后</h4>
-      <div class="options">
-        <div class="option" :class="{ on: cfg.autoDisable }">
-          <div class="option-main">
-            <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
-            <span class="help option-help">账户停止接收调度，需由管理员在宿主中手动恢复。</span>
+      <div class="action-section span-all" role="group" :aria-labelledby="id('destinations')">
+        <h4 :id="id('destinations')"><FolderOpen :size="16" />分组设置</h4>
+        <div class="action-box destinations">
+          <div class="field">
+            <span class="field-label">待测试分组</span>
+            <ZSelect v-model="cfg.pendingGroupId" :options="pendingOptions" placeholder="选择已有分组" aria-label="待测试分组" />
+            <span class="help">检测前移入，请核对计量 Key 权限</span>
+          </div>
+          <div class="field">
+            <span class="field-label">降智目标分组</span>
+            <ZSelect v-model="cfg.targetGroupId" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
+            <span class="help">手动和自动「移入降智」共用</span>
+          </div>
+          <div class="field">
+            <span class="field-label">正常分组</span>
+            <ZSelect v-model="normalSelection" multiple clearable :options="normalOptions" placeholder="选择一个或多个分组" aria-label="正常分组" />
+            <span class="help">移回正常时加入全部所选分组</span>
           </div>
         </div>
-        <div class="option" :class="{ on: cfg.autoMoveGroup }">
-          <div class="option-main">
+        <p class="help">移组会替换账户的全部分组。首次移入待测试组或降智组前会保存原分组，复测时保留这份记录。</p>
+        <span v-if="restoreError" class="help text-danger field-error" role="status"><CircleAlert :size="12" aria-hidden="true" />{{ restoreError }}</span>
+      </div>
+
+      <div class="action-section" role="group" :aria-labelledby="id('before')">
+        <h4 :id="id('before')"><Activity :size="16" />检测前与未降智时</h4>
+        <div class="action-box">
+          <div class="action-row">
+            <ZSwitch v-model="cfg.moveBeforeDetection" label="检测前移入待测试分组" />
+            <span class="help">移组成功后才发送请求。失败、取消或证据不足时，账户留在待测试组。</span>
+          </div>
+          <div class="action-row">
+            <ZSwitch v-model="cfg.autoRestore" :disabled="!cfg.moveBeforeDetection" label="未降智时自动移回" />
+            <span class="help">{{ cfg.moveBeforeDetection ? '仅在明确判定未降智且账户仍在待测试组时执行。' : '需先开启检测前移组。' }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="action-section" role="group" :aria-labelledby="id('degraded')">
+        <h4 :id="id('degraded')"><ShieldAlert :size="16" class="text-danger" />确认降智后</h4>
+        <div class="action-box">
+          <div class="action-row">
             <ZSwitch v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
-            <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
+            <span class="help">关闭后仍可手动移入降智目标分组。</span>
+          </div>
+          <div class="action-row">
+            <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
+            <span class="help" :class="{ 'text-warning': cfg.autoDisable }">关闭调度后，定时计划会跳过该账户，需在宿主中手动恢复调度。</span>
           </div>
         </div>
       </div>
-      <div class="normal-group">
-        <span class="field-label">降智目标分组</span>
-        <ZSelect v-model="cfg.targetGroupId" class="normal-select" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
-        <span class="help">所有检测入口和「移入降智」按钮共用。关闭自动移组时仍可手动移入。</span>
+
+      <div class="action-section span-all" role="group" :aria-labelledby="id('return-targets')">
+        <h4 :id="id('return-targets')"><Undo2 :size="16" />移回目标</h4>
+        <div class="action-box">
+          <div class="action-row target-row">
+            <span class="field-label" :id="id('restore')">自动移回目标</span>
+            <ZSegmented v-model="autoTarget" :disabled="!cfg.autoRestore" :options="restoreOptions" :aria-labelledby="id('restore')" />
+            <span class="help">{{ cfg.autoRestore ? '用于未降智时自动移回。' : '开启「未降智时自动移回」后可设置。' }}</span>
+          </div>
+          <div class="action-row target-row">
+            <span class="field-label" :id="id('manual-target')">手动移回目标</span>
+            <ZSegmented v-model="manualTarget" :options="restoreOptions" :aria-labelledby="id('manual-target')" />
+            <span class="help">账户列表中的「{{ cfg.manualRestoreOriginal ? '移回原分组' : '移回正常' }}」适用于单个和批量操作。</span>
+          </div>
+        </div>
+        <p v-if="cfg.manualRestoreOriginal || (cfg.autoRestore && cfg.restoreOriginal)" class="help">按账户恢复原分组，包括未分组。无历史原分组信息时会报错，账户分组保持不变。</p>
+        <p v-if="!cfg.manualRestoreOriginal && !normalSelection.length" class="help">尚未选择正常分组，单个账户的「移回正常」按钮将隐藏。</p>
       </div>
-      <div class="normal-group">
-        <span class="field-label">正常分组</span>
-        <ZSelect v-model="normalSelection" multiple clearable class="normal-select" :options="normalOptions" placeholder="不使用（隐藏移回正常按钮）" aria-label="正常分组" />
-        <span class="help">用于手动「移回正常」和自动「移回正常分组」。可多选，移回时同时加入全部所选分组。「移回原分组」无需设置正常分组。</span>
-      </div>
-      <div v-if="cfg.autoDisable" class="notice tone-warning block"><TriangleAlert :size="15" />关闭账户调度后，定时计划会跳过该账户，无法自动复测恢复。</div>
-      <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
     </section>
 
     <section v-if="currentSection === 'passive'" ref="panel" class="panel passive" tabindex="-1" :aria-labelledby="id('passive')">
@@ -1015,8 +1046,6 @@ function save() {
 .confirm-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--red); }
 .danger-zone { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 25%, transparent); background: color-mix(in srgb, var(--red) 4%, var(--surface)); }
 /* ---------- Fields ---------- */
-.pending-group { margin-top: 20px; border-top: 1px solid var(--separator); padding-top: 20px; }
-.pending-group .normal-select { max-width: 420px; }
 .grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px 20px; }
 .span-all { grid-column: 1 / -1; }
 .field-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
@@ -1092,20 +1121,48 @@ html[data-theme='dark'] .control { color-scheme: dark; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
 /* ---------- Action options: grouped rows ---------- */
-.options { display: grid; overflow: hidden; border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--separator); }
-.option {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 24px;
-  min-width: 0; padding: 14px 16px; transition: background-color var(--dur-hover) var(--ease-out);
+/* Scannable groups, with the control at the trailing edge of each row. */
+.panel.actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.actions .panel-head { grid-column: 1 / -1; margin: 0; }
+.action-section { min-width: 0; }
+@media (min-width: 1024px) {
+  .panel.actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .action-section:not(.span-all) { display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0; }
+  .action-section:not(.span-all) .action-box { display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 0; }
+  .action-row { align-content: start; }
 }
-.option + .option { border-top: 1px solid var(--separator); }
-.option.on { background: var(--accent-tint); }
-.option-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 280px; }
-.option-main :deep(label) { flex-direction: row-reverse; justify-content: space-between; min-height: 32px; }
-.option-main :deep(label > span:last-child) { white-space: normal; line-height: 1.5; }
-.normal-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 14px; }
-.normal-group .field-label { white-space: nowrap; font-size: 13px; }
-.normal-group .normal-select { flex: 0 1 340px; min-width: 200px; }
-.normal-group .help { flex-basis: 100%; }
+.action-section h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px 4px; font-weight: 600; }
+.action-section h4 svg:not(.text-danger) { color: var(--label-2); }
+.action-section > .help { margin: 6px 4px 0; }
+.action-box { padding-inline: 16px; border-radius: var(--radius-md); background: var(--surface-fill); }
+.destinations { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 16px; padding-block: 16px; }
+.action-row { display: grid; align-items: center; gap: 4px 16px; padding: 10px 0; font-size: var(--text-control); }
+.action-row + .action-row { border-top: 1px solid var(--separator); }
+.action-row :deep(label) { flex-direction: row-reverse; justify-content: space-between; min-height: 32px; }
+.action-row :deep(label > span:last-child) { white-space: normal; line-height: 1.5; }
+.action-row .help { padding-right: 52px; }
+.target-row { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; }
+.target-row .help { flex: 1 0 100%; padding: 0; }
+@media (min-width: 1024px) {
+  .target-row .help { flex: 1; order: 1; }
+  .target-row :deep([role=radiogroup]) { order: 2; }
+}
+.target-row :deep([role=radiogroup]) { background: var(--fill-2); }
+@media (pointer: coarse) { .action-row :deep(label) { min-height: 44px; } }
+@media (max-width: 599px) {
+  .action-box { padding-inline: 12px; }
+  .action-row .help { padding: 0; }
+  .target-row :deep([role=radiogroup]) { width: 100%; }
+}
+.rule-fold { margin-top: 16px; }
+.rule-fold > summary { gap: 12px; min-height: 48px; padding: 12px 16px; background: var(--surface-fill); border-radius: var(--radius-md); }
+.rule-fold > summary strong { font-weight: 600; }
+.rule-fold > summary .help { margin-left: auto; text-align: right; overflow-wrap: anywhere; }
+.rule-fold[open] > summary { margin-bottom: 16px; }
+@media (max-width: 599px) {
+  .rule-fold > summary { flex-wrap: wrap; row-gap: 2px; }
+  .rule-fold > summary .help { flex-basis: 100%; margin-left: 22px; text-align: left; }
+}
 .rule-field { margin-bottom: 16px; }
 .detection-method-field { gap: 8px; margin-bottom: 20px; }
 .method-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -1114,7 +1171,16 @@ html[data-theme='dark'] .control { color-scheme: dark; }
   border-radius: var(--radius-md); border: 1px solid var(--separator-strong); overflow-wrap: anywhere;
 }
 .method-option.selected { border-color: var(--accent); background: var(--accent-tint); }
-.method-option .field-row { justify-content: space-between; gap: 6px; min-height: 24px; }
+.method-option .field-row { gap: 8px; min-height: 24px; font-weight: 500; }
+.method-option input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); cursor: inherit; }
+.method-option .pill { margin-left: auto; }
+.method-option:has(input:enabled) { cursor: pointer; }
+.method-option:has(input:focus-visible) { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
+@media (hover: hover) {
+  .method-option:has(input:enabled):hover { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .rule-fold > summary:hover { background: var(--fill-2); }
+}
+.method-option:has(input:enabled):active, .rule-fold > summary:active { background: var(--accent-tint-strong); }
 .method-model { font-size: 12px; color: var(--label-2); }
 .method-model b { color: var(--label); font-weight: 500; }
 .fingerprint-fields { margin-bottom: 20px; }

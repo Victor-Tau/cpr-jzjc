@@ -159,7 +159,9 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 配置中的 `requestModel` 只指定指纹检测的请求模型。初检列表和复检方法分别由 `detectionMethods`（单方法时为 `detectionMethod`）和 `confirmationMethod` 决定。只有复检使用指纹的任务也会保留提交时的指纹模型和别名。
 
-开启 `moveBeforeDetection` 和 `autoRestore` 后，`restoreOriginal` 为 `true` 时按账户恢复原分组，默认为 `false`，沿用指定正常分组。插件在移入待测试组或降智组前，将原分组和预期位置写入 `control/origins-0` 至 `control/origins-7`，按账户 ID 分片并使用版本校验。原分组记录独立于检测历史和配置备份。自动移回原分组的任务在检测前移组成功后保留 `originalGroupIds` 快照，移回前核对当前位置和已存记录。空数组代表未分组，缺少字段代表没有可用记录。
+`manualRestoreOriginal` 控制账户列表单个和批量移回的目标。默认值为 `false`，使用指定正常分组。设为 `true` 时，页面使用 `api/move-original`，旧页面发出的 `api/move-normal` 请求会被拒绝。该设置独立于自动移回，不写入检测任务快照。
+
+开启 `moveBeforeDetection` 和 `autoRestore` 后，`restoreOriginal` 为 `true` 时按账户恢复原分组，默认为 `false`，沿用指定正常分组。插件在移入待测试组或降智组前，将原分组和预期位置写入 `control/origins-0` 至 `control/origins-7`，按账户 ID 分片并使用版本校验。原分组记录独立于检测历史和配置备份。自动移回原分组的任务在检测前移组成功后保留 `originalGroupIds` 快照，移回前核对当前位置和已存记录。空数组代表未分组，缺少字段代表没有可用记录。若账户只在已配置的待测试组或降智目标组中，且没有匹配的原分组记录，在这两组之间移组时保留缺失状态，防止误将隔离分组作为原分组。
 
 | 方法 | 相对路径 | 用途 |
 | --- | --- | --- |

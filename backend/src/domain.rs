@@ -167,6 +167,9 @@ pub struct Config {
     /// older versions, which reject unknown fields, can still read the state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_detect_confirm: bool,
+    /// Manual return destination is independent of a detection job's policy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_restore_original: bool,
 }
 // Retain the flat configuration wire format used by existing backups and reports.
 impl std::ops::Deref for Config {
@@ -406,6 +409,7 @@ impl Default for Config {
             update_interval_hours: 24,
             mirror_prefix: String::new(),
             skip_detect_confirm: false,
+            manual_restore_original: false,
         }
     }
 }

@@ -577,7 +577,8 @@ impl Manager {
             passive: None,
             ..Config::default()
         };
-        if !cfg.move_before_detection {
+        // Auto-isolation also needs to recognize legacy accounts in the test group.
+        if !cfg.move_before_detection && !cfg.auto_move_group {
             cfg.pending_group_id.clear();
         }
         // Older readers reject the multi-group field. Only restoration jobs
@@ -972,6 +973,7 @@ impl Manager {
         compatible.pending_group_id.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
+        compatible.manual_restore_original = false;
         if compatible.trigger_paused {
             compatible.trigger_error_codes.clear();
         }
@@ -1133,6 +1135,9 @@ impl Manager {
     fn manual_groups(&self, destination: Destination) -> Result<&[String], PluginFault> {
         let config = &self.control.config;
         match destination {
+            Destination::Normal if config.manual_restore_original => {
+                Err(fault("手动移回目标已改为原分组，请刷新页面后重新确认"))
+            }
             Destination::Normal if !config.normal_groups().is_empty() => Ok(config.normal_groups()),
             Destination::Normal => Err(fault("请先在参数配置中选择正常分组")),
             Destination::Degraded if !config.target_group_id.is_empty() => {
@@ -1181,18 +1186,27 @@ impl Manager {
                 selected.contains(a.id.as_str())
                     && a.supported
                     && !processing.contains(a.id.as_str())
-                    && a.groups
-                        .iter()
-                        .map(|g| g.id.as_str())
-                        .collect::<BTreeSet<_>>()
-                        != target
+                    && (destination == Destination::Original
+                        || a.groups
+                            .iter()
+                            .map(|g| g.id.as_str())
+                            .collect::<BTreeSet<_>>()
+                            != target)
             })
             .map(|a| (a.id, a.groups.into_iter().map(|g| g.id).collect()))
             .collect();
         if eligible.is_empty() {
             return Ok(vec![]);
         }
-        Self::write_groups(host, eligible, groups, destination, true).await
+        Self::write_groups(
+            host,
+            &self.control.config,
+            eligible,
+            groups,
+            destination,
+            true,
+        )
+        .await
     }
 
     pub async fn move_account_group(
@@ -1215,6 +1229,7 @@ impl Manager {
         }
         Self::write_groups(
             host,
+            &self.control.config,
             vec![(account_id.to_owned(), current)],
             groups,
             destination,
@@ -1226,6 +1241,7 @@ impl Manager {
 
     async fn write_groups(
         host: &HostClient,
+        config: &DetectionConfig,
         rows: Vec<(String, Vec<String>)>,
         groups: &[String],
         destination: Destination,
@@ -1245,17 +1261,23 @@ impl Manager {
         let target = group_set(groups);
         let mut ids = Vec::with_capacity(rows.len());
         for (id, current) in rows {
-            if destination == Destination::Original
-                && origins
+            if destination == Destination::Original {
+                let saved = origins
                     .get(&id, &current)
-                    .is_none_or(|saved| group_set(saved) != target)
-            {
-                return Err(fault("原分组记录缺失或账户分组已变化，请刷新账户后核对"));
-            }
-            if !returning {
-                origins.capture(&id, current, &groups[0]);
+                    .ok_or_else(|| fault("无历史原分组信息，请刷新并核对账户分组"))?;
+                if group_set(saved) != target {
+                    return Err(fault("原分组已变化，请刷新账户后核对"));
+                }
+                if group_set(&current) == target {
+                    continue;
+                }
+            } else if !returning {
+                origins.capture(&id, current, &groups[0], config);
             }
             ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(ids);
         }
         // A lost reply must never leave an isolated account without its snapshot.
         origins.save(host).await?;
@@ -1269,8 +1291,9 @@ impl Manager {
         if !batch && group_set(&host::account_groups(host, &ids[0]).await?) != target {
             return Err(fault(format!("移入{label}后校验未通过")));
         }
-        if batch && returning {
-            // Only discard a snapshot once the account has actually returned.
+        if batch {
+            // A batch may succeed for only some accounts. Keep the previous
+            // location until each move between isolation groups is verified.
             let verified: BTreeSet<_> = host::accounts(host)
                 .await?
                 .into_iter()
@@ -1284,7 +1307,7 @@ impl Manager {
                 .map(|a| a.id)
                 .collect();
             for id in ids.iter().filter(|id| verified.contains(*id)) {
-                origins.finish(id, true);
+                origins.finish(id, returning);
             }
         } else {
             for id in &ids {
@@ -1400,7 +1423,7 @@ impl Manager {
                 (
                     j.original_group_ids
                         .as_deref()
-                        .ok_or_else(|| fault("缺少原分组记录，请手动核对账户分组"))?,
+                        .ok_or_else(|| fault("无历史原分组信息，请手动核对账户分组"))?,
                     Destination::Original,
                 )
             } else if restore {
@@ -1434,6 +1457,7 @@ impl Manager {
             }
             Self::write_groups(
                 host,
+                &j.config,
                 vec![(j.account_id.clone(), current)],
                 target,
                 destination,
@@ -1489,6 +1513,7 @@ impl Manager {
                 }
                 Self::write_groups(
                     host,
+                    &j.config,
                     vec![(j.account_id.clone(), current)],
                     pending,
                     Destination::Pending,
