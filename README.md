@@ -61,6 +61,9 @@
 
 其他宿主版本请查看 [版本兼容表](CHANGELOG.md#宿主兼容性)，下载对应插件版本。
 
+> [!WARNING]
+> 若 CPR 提示中间件版本不兼容，请使用与宿主匹配的安装包，避免强制启用。旧宿主强制加载 v3.7.1 时，即使被动检测已关闭，普通模型请求也可能在发往上游前返回 502。若升级后出现 `Upstream protocol handling failed.`，且请求记录为 `NotSent`、尝试次数为 0，请先停用该插件实例，用相同请求验证恢复情况，再核对宿主和插件版本。
+
 ### 首次安装
 
 1. 从 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases/latest) 下载匹配宿主架构的安装包。x86_64 选择 `x86_64-unknown-linux-gnu.tar.gz`，ARM64 选择 `aarch64-unknown-linux-gnu.tar.gz`，可同时下载对应的 `.sha256` 校验文件。

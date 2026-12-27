@@ -9,10 +9,13 @@ mod passive;
 mod progress;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
-    call::management::*,
+    call::{
+        management::*,
+        middleware::{AccountRelation, HANDLE_METHOD},
+    },
     client::{
-        Empty, HostClient, PluginBuilder, PluginSession, SessionConfig, TypedCall, TypedReply,
-        methods,
+        CallFuture, ComposedPlugin, Empty, HostClient, PluginBuilder, PluginCall, PluginHandler,
+        PluginSession, SessionConfig, TypedCall, TypedReply, methods,
     },
 };
 use serde_json::{Value, json};
@@ -444,6 +447,23 @@ async fn run_queue(
     }
 }
 
+/// A v6 host can be manually allowed to start a v7 plugin. Its attempt head
+/// lacks affinity information, which the SDK requires before calling inspect.
+struct AttemptCompatibility(ComposedPlugin);
+
+impl PluginHandler for AttemptCompatibility {
+    fn call(&self, mut call: PluginCall) -> CallFuture<'_> {
+        if call.context.stage == Stage::Attempt
+            && call.method == HANDLE_METHOD
+            && let Some(head) = call.params.as_object_mut()
+            && !head.contains_key("account_relation")
+        {
+            head.insert("account_relation".into(), json!(AccountRelation::Unknown));
+        }
+        self.0.call(call)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = PluginSession::accept(
@@ -579,7 +599,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })?
         .build()?;
-    let result = session.run(plugin).await;
+    let result = session.run(AttemptCompatibility(plugin)).await;
     shutdown
         .state
         .lock()

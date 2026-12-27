@@ -1004,7 +1004,8 @@ class Integration(unittest.TestCase):
         head=dict(settings_sources={},request_id=req,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='/v1/responses',
                   transport='http_sse',provider='openai',model='client-alias',account_id=account,
-                  account_relation=account_relation,headers=[])
+                  headers=[])
+        if account_relation is not None: head['account_relation']=account_relation
         i=self.host.start_call('middleware.handle',head,raw(request),stage='attempt')
         meta,data,body=self.host.receive()
         self.assertEqual(meta.get('method'),'host.middleware.next',meta)
@@ -1185,11 +1186,13 @@ class Integration(unittest.TestCase):
         self.host.tick()
         self.assertFalse(self.host.executions)
 
-    def assert_passive_pass_through(self,operation,endpoint,transport,model,session='business'):
+    def assert_passive_pass_through(self,operation,endpoint,transport,model,session='business',
+                                    account_relation='unknown'):
         head=dict(settings_sources={},request_id=operation,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation=operation,protocol='openai',endpoint=endpoint,
-                  transport=transport,provider='openai',model=model,account_id='acct-test',account_relation='unknown',
+                  transport=transport,provider='openai',model=model,account_id='acct-test',
                   headers=[dict(name='session-id',value=list(session.encode()))])
+        if account_relation is not None: head['account_relation']=account_relation
         i=self.host.start_call('middleware.handle',head,raw({'model':model}),stage='attempt')
         meta,data,body=self.host.receive()
         self.assertEqual(meta.get('method'),'host.middleware.next')
@@ -1219,6 +1222,31 @@ class Integration(unittest.TestCase):
         self.assertFalse(self.passive_sample('mismatch',completed_operation='search'))
         self.host.tick(2)
         self.assertFalse(self.host.request('api/jobs')['jobs'] or self.host.executions)
+
+    def test_attempt_without_account_relation_preserves_traffic(self):
+        # CPR 3.69 can load the v7 declaration but its v6 attempt head omits account_relation.
+        self.config(triggerErrorCodes=[],passive=dict(enabled=False))
+        self.passive_sample('legacy-disabled',account_relation=None,skip=True)
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
+        for transport in ('http_json','http_sse','web_socket'):
+            with self.subTest(transport=transport):
+                self.assert_passive_pass_through('generate','/v1/responses',transport,'unmonitored-model',
+                                                 account_relation=None)
+        observed=self.passive_sample('legacy-stream',account_relation=None,transport='http_sse',
+                                     headers={'X-Codex-Safety-Buffering-Enabled':'yes'},top=1.0)
+        self.assertEqual([(a['accountId'],a['normalCount']) for a in observed],[('acct-test',1)])
+        self.assertFalse(self.host.executions or self.host.updates)
+
+    def test_attempt_compatibility_still_rejects_invalid_headers(self):
+        head=dict(settings_sources={},request_id='invalid',client_key_id='key-test',account_group_ids=[],
+                  mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='/v1/responses',
+                  transport='http_sse',provider='openai',model='client-alias',account_id='acct-test')
+        for invalid in [dict(account_relation=None),dict(account_relation='invalid'),dict(attempt_index=0)]:
+            with self.subTest(invalid=invalid):
+                i=self.host.start_call('middleware.handle',{**head,**invalid},b'{}',stage='attempt')
+                meta,_,_=self.host.receive()
+                self.assertEqual((meta['type'],meta['id']),('error',i),meta)
+                self.assertEqual(meta['error']['code'],'invalid_input')
 
     def test_passive_counts_valid_observations_per_account(self):
         self.config(triggerErrorCodes=[],passive=dict(enabled=True))
