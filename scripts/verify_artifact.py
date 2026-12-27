@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
     middleware=manifest['contributes']['middleware']
     for field in ('version', 'stages'):
         assert middleware[field] == source_manifest['contributes']['middleware'][field], f'Middleware {field} differs from source'
-    assert manifest['package']['protocolVersion'] == 7
+    assert manifest['package']['protocolVersion'] == 9
     assert manifest['package']['target'] == {'os': 'linux', 'architecture': target.split('-')[0]}
     assert set(manifest['package']['files']) == {manifest['main'], *manifest['resources']}
     for path, expected in manifest['package']['files'].items():
@@ -62,6 +62,12 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
     # Score through the packaged binary: the detector is embedded and decoded in-process.
     host=Host(binary=root/'bin/modeltrace-health')
     try:
+        registration,body=host.call('plugin.register',stage='registration',timeout_ms=5000)
+        assert not body and registration['contributes']==manifest['contributes']
+        _,body=host.call('management.register',stage='registration',timeout_ms=5000)
+        management=json.loads(body)
+        assert [page['entry'] for page in management['pages']]==['web/index.html']
+        assert all(resource['path'] in manifest['resources'] for resource in management['resources'])
         b=host.request('api/bootstrap');host_models=b['banks']['active']['models'];config=b['config'];config.update(keyId='key-test',lowConfidencePercent=0,degradedPercent=100,retryDelaySeconds=0)
         host.request('api/config',{'config':config,'revision':b['configRevision']})
         job=host.request('api/submit',{'accountIds':['acct-test'],'requestId':'artifact-runtime-check'})['submitted'][0]

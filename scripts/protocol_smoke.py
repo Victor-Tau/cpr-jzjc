@@ -23,6 +23,9 @@ BINARY=ROOT/"backend/target/debug/modeltrace-health"
 LMFPD=ROOT/"vendor/lmfpd/data"
 def raw(v): return json.dumps(v,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
 
+def header_value(text):
+    return base64.b64encode(text.encode()).decode('ascii')
+
 def model_events(*values, end=False, wire_kind='json', parsed=True):
     events=[]
     for value in values:
@@ -65,7 +68,8 @@ def model_reply(count=330):
     return ','.join(str((i*137)%177+1 if i%2==0 else 178+(i*89)%178) for i in range(count))
 
 class Host:
-    def __init__(self, binary=BINARY, state=None, protocol_version=7):
+    def __init__(self, binary=None, state=None, protocol_version=9):
+        if binary is None:binary=BINARY
         self.protocol_version=protocol_version
         self.send_lock=threading.Lock();self.timers=[]
         self.scheduling=[];self.pending_callbacks={};self.schedule_epochs={};self.suspended=set()
@@ -96,14 +100,38 @@ class Host:
                                        'version':middleware['version'],'stages':middleware['stages']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
+        if protocol_version==9:
+            assert ready['protocol_version']==9 and ready['incarnation']=='test-run',ready
         self.call_budgets=ready.get('call_budgets',{})
 
     def send(self,meta,data=None,payload=b''):
-        meta=copy.deepcopy(meta);encoded=b'' if data is None else raw(data)
+        meta=copy.deepcopy(meta)
+        context=b''
+        # Older packages in upgrade_smoke keep the v7 header layout.
+        if self.protocol_version==9:
+            if meta['type']=='hello':
+                data=dict(meta.pop('handshake'),configuration=data)
+            elif meta['type']=='call':
+                context=raw(meta.pop('context'))
+                meta['context_bytes']=len(context)
+            elif meta['type']=='error':
+                data=meta.pop('error')
+                response=data.pop('response',None)
+                if response is not None:
+                    content_type=response.get('content_type')
+                    headers=response['headers']
+                    body=response['body']
+                    data['response']=dict(status=response['status'],content_type_bytes=None if content_type is None else len(content_type),
+                                          headers=[dict(name=k,value_bytes=len(v)) for k,v in headers],
+                                          body_bytes=len(body))
+                    payload=(content_type or b'')+b''.join(v for _,v in headers)+body
+        encoded=b'' if data is None else raw(data)
         if encoded:meta['data_bytes']=len(encoded)
         head=raw(meta)
+        assert 0<len(head)<=65536
         with self.send_lock:
-            self.process.stdin.write(struct.pack('>IQ',len(head),len(encoded)+len(payload))+head+encoded+payload);self.process.stdin.flush()
+            self.process.stdin.write(struct.pack('>IQ',len(head),len(context)+len(encoded)+len(payload))+head+context+encoded+payload)
+            self.process.stdin.flush()
 
     def receive(self):
         def read(n):
@@ -115,8 +143,16 @@ class Host:
                 out+=chunk
             return out
         while True:
-            a,b=struct.unpack('>IQ',read(12));meta=json.loads(read(a));body=read(b);d=meta.get('data_bytes',0);r=meta.get('request_context_bytes',0)
+            a,b=struct.unpack('>IQ',read(12))
+            assert 0<a<=65536
+            meta=json.loads(read(a));body=read(b);d=meta.get('data_bytes',0);r=meta.get('request_context_bytes',0)
             kind=meta['type']
+            if self.protocol_version==9:
+                assert 'context_bytes' not in meta and r==0 and 0<=d<=b, meta
+                if kind in ('callback','result','error'):assert d>0,meta
+                elif kind=='end':assert meta['data_bytes']==b==0,body
+                elif kind=='stream':assert d==0 and b>0,meta
+                else:assert b==0,meta
             if kind in ('suspend','resume','callback_consumed'):
                 assert self.protocol_version >= 7, meta
                 self.scheduling.append(meta)
@@ -143,7 +179,11 @@ class Host:
         self.call_replies[i]=None
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
-        if stage=='attempt': context.update(resource_stream=True,request_id=params['request_id'],account_id=params['account_id'],attempt_id=params['request_id']+':1')
+        if stage=='attempt':
+            context.update(resource_stream=True,request_id=params['request_id'],account_id=params['account_id'],attempt_id=params['request_id']+':1')
+            if self.protocol_version==9:
+                context['request']=dict(method='POST',uri=params['endpoint'],http_version='HTTP/1.1',
+                                        headers=params['headers'],peer_addr=None,client_ip=None)
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
         return i
 
@@ -171,7 +211,7 @@ class Host:
                     if delay and is_stream and not persistent_delay:self.model_read_delay=delay
             elif meta.get('id')==i:
                 del self.call_replies[i]
-                if meta['type']=='error':raise AssertionError(meta['error'])
+                if meta['type']=='error':raise AssertionError(data if self.protocol_version==9 else meta['error'])
                 if method=='management.handle':
                     assert 200 <= data['status'] <= 599, data
                     assert data['content_type']=='application/json', data
@@ -206,6 +246,14 @@ class Host:
 
     def stream(self,body):
         s='stream-'+str(len(self.streams));self.streams[s]=[body];return s
+
+    def read_chunk(self,handle,limit):
+        assert limit>0
+        chunks=self.streams[handle]
+        if not chunks:return {'eof':True},b''
+        chunk=chunks.pop(0)
+        if len(chunk)>limit:chunks.insert(0,chunk[limit:])
+        return {'eof':False},chunk[:limit]
 
     def callback(self,method,p,body):
         if method=='host.state.get':return {'record':copy.deepcopy(self.state.get((p['namespace'],p['key'])))},b''
@@ -266,8 +314,11 @@ class Host:
             else:raise AssertionError(uri)
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
         if method=='host.http.body_read':
-            chunks=self.streams[p['handle']]
-            return ({'eof':False,'trailers':None},chunks.pop(0)) if chunks else ({'eof':True,'trailers':None},b'')
+            # CPR 3.70 caps each HTTP body read at 256 KiB, even for a larger upstream frame.
+            limit=p['maximum_bytes']
+            if self.protocol_version==9:limit=min(limit,256*1024)
+            result,chunk=self.read_chunk(p['handle'],limit)
+            return dict(result,trailers=None),chunk
         if method=='host.http.body_close':return {},b''
         if method=='host.model.execute_stream':
             self.executions.append((p,json.loads(body)))
@@ -285,7 +336,9 @@ class Host:
         if method=='host.model.stream_close':self.closes+=1;return {},b''
         if method=='host.http.do_stream':
             url=p['url']
-            if self.protocol_version >= 5:
+            if self.protocol_version==9:
+                assert any(k.lower()=='user-agent' and base64.b64decode(v,validate=True).startswith(b'modeltrace-health/') for k,v in p['headers'])
+            elif self.protocol_version >= 5:
                 assert all(isinstance(v,list) and all(isinstance(b,int) and 0<=b<=255 for b in v) for _,v in p['headers'])
             if self.fail_download:raise SimulatedFault('network unavailable')
             assert url.startswith(('https://lm.ikale.io/data/','https://cdn.jsdmirror.com/npm/lmfpd-data@latest/')),url
@@ -300,12 +353,7 @@ class Host:
             if self.protocol_version >= 5:response.update(http_version='HTTP/1.1',trailers=[])
             return response,b''
         if method=='host.http.stream_read':
-            chunks=self.streams[p['stream']]
-            if chunks:
-                chunk=chunks.pop(0);limit=p['maximum_bytes'];part=chunk[:limit]
-                if len(chunk)>limit:chunks.insert(0,chunk[limit:])
-                return {'eof':False},part
-            return {'eof':True},b''
+            return self.read_chunk(p['stream'],p['maximum_bytes'])
         if method=='host.http.stream_close':return {},b''
         raise AssertionError('Unhandled host callback: '+method+' '+str(p)[:200])
 
@@ -807,11 +855,16 @@ class Integration(unittest.TestCase):
         self.config(detectionMethod='audio',failureRetries=1,autoDisable=True,autoMoveGroup=True,
                     targetGroupId='group-degraded',requestRejectedAction='disable')
         original=self.host.callback
-        for case,signal in [('short','too_short'),('accepted','accepted'),('timeout',None),
+        for case,signal in [('short','too_short'),('binary','too_short'),('accepted','accepted'),('timeout',None),
                             ('partial',None),('partial_none',None),('invalid_terminal',None),('other',None),('invalid',None),('denied',None)]:
             with self.subTest(case=case):
                 def callback(method,p,body):
                     if method!='host.model.stream_read':return original(method,p,body)
+                    if case=='binary':
+                        # Large error details must be in the payload, outside the 64 KiB header.
+                        raise SimulatedFault('Upstream request failed',http_status=400,details={'padding':'x'*65536},response={
+                            'status':400,'content_type':b'application/json','headers':[('x-test',b'\xff')],
+                            'body':raw({'error':{'code':'audio_too_short'},'private':'secret-do-not-display'})})
                     if case=='short':
                         return model_events({'type':'error','error':{'code':'audio_too_short'}},end=True)
                     if case=='accepted':
@@ -837,6 +890,7 @@ class Integration(unittest.TestCase):
                 self.host.tick(2)
                 report=self.host.request('api/report?id='+identity)
                 self.assertEqual(self.host.disable_calls+self.host.move_calls,0)
+                self.assertNotIn('secret-do-not-display',json.dumps(report))
                 if signal:
                     self.assertEqual(report['verdict'],'no_match')
                     self.assertEqual(report['rounds'][0]['audio'],signal)
@@ -997,7 +1051,7 @@ class Integration(unittest.TestCase):
 
     def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
                        headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False,
-                       completed_operation='generate',account_relation='unknown'):
+                       completed_operation='generate',account_relation='unknown',credit=256*1024):
         # Run the actual SDK continuation and stream with source facts and credit.
         request={'model':'client-alias','input':'PRIVATE_PROMPT'}
         if explicit: request['top_p']=0.98
@@ -1012,7 +1066,7 @@ class Integration(unittest.TestCase):
         metadata=dict(provider='openai',upstream_model=model,provider_account_id=account,transport='websocket')
         self.host.send({'type':'result','id':meta['id']},dict(response=req,protocol='openai',status=200,metadata=metadata,
                        headers=[],body=dict(handle='body',framing='sse_event')))
-        self.host.send({'type':'credit','id':i,'bytes':65536,'frames':8})
+        self.host.send({'type':'credit','id':i,'bytes':credit,'frames':32})
         meta,data,body=self.host.receive()
         self.assertEqual(meta['type'],'result',meta)
         self.assertEqual(data['header_mutations'],[])
@@ -1023,17 +1077,25 @@ class Integration(unittest.TestCase):
         self.assertEqual(data['body']['kind'],'stream')
         frames=[b'data: '+raw(dict(type='response.created',response=dict(top_p=top,model='response-alias')))+b'\n\n',
                 b'data: '+raw(dict(type='response.completed',response=dict(top_p=1,output='PRIVATE_OUTPUT')))+b'\n\n']
+        sequence=0
         for n,frame in enumerate(frames,1):
             meta,data,_=self.host.receive()
             self.assertEqual(meta['method'],'host.middleware.body_read')
             self.host.send({'type':'result','id':meta['id']},dict(framing='sse_event',source_id=n,terminal=n==2,eof=False),frame)
             meta,data,_=self.host.receive()
             self.assertEqual(meta['method'],'host.middleware.body_facts')
-            obs=dict(transport=transport,status_code=status,client_headers=[dict(name=k,value=list(v.encode())) for k,v in (headers or {}).items()])
+            obs=dict(transport=transport,status_code=status,client_headers=[dict(name=k,value=header_value(v)) for k,v in (headers or {}).items()])
             event=raw(dict(host=dict(middleware_transformed=False,observation=obs)))
             self.host.send({'type':'result','id':meta['id']},{'present':True},b'GPE2'+struct.pack('>III',len(event),0,0)+event)
-            meta,_,body=self.host.receive()
-            self.assertEqual(meta['type'],'stream',meta)
+            body=bytearray()
+            while True:
+                meta,_,chunk=self.host.receive()
+                self.assertEqual((meta['type'],meta['id'],meta['sequence']),('stream',i,sequence))
+                self.assertLessEqual(len(chunk),credit)
+                sequence+=1
+                body.extend(chunk)
+                self.host.send({'type':'credit','id':i,'bytes':len(chunk),'frames':1})
+                if not meta['more']:break
             self.assertEqual(body,b'GMB1'+bytes([1])+struct.pack('>Q',n)+bytes([0])+frame)
         meta,data,_=self.host.receive()
         self.assertEqual(meta['method'],'host.middleware.body_read')
@@ -1045,6 +1107,11 @@ class Integration(unittest.TestCase):
         for _ in range(2):
             self.host.call('observer.observe',dict(event='request_completed',data=event),stage='observation',timeout_ms=1000)
         return self.host.request('api/passive')['accounts']
+
+    def test_rpc_v9_fragmented_passive_stream(self):
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True))
+        accounts=self.passive_sample('fragmented',credit=32)
+        self.assertEqual(len(accounts),1)
 
     def passive_schedule(self, model='gpt-6.3-astra', role='ordinary'):
         candidate=dict(account_id='acct-test',role=role,session_bound=True,available=True,weight=1,in_flight=0,maximum_concurrency=4)
@@ -1189,12 +1256,12 @@ class Integration(unittest.TestCase):
         head=dict(settings_sources={},request_id=operation,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation=operation,protocol='openai',endpoint=endpoint,
                   transport=transport,provider='openai',model=model,account_id='acct-test',account_relation='unknown',
-                  headers=[dict(name='session-id',value=list(session.encode()))])
+                  headers=[dict(name='session-id',value=header_value(session))])
         i=self.host.start_call('middleware.handle',head,raw({'model':model}),stage='attempt')
         meta,data,body=self.host.receive()
         self.assertEqual(meta.get('method'),'host.middleware.next')
         self.assertEqual((data['body'],data['header_mutations'],body),('preserve',[],b''))
-        headers=[dict(name=k,value=list(b'test')) for k in ('cf-ray','x-oai-request-id')]
+        headers=[dict(name=k,value=header_value('test')) for k in ('cf-ray','x-oai-request-id')]
         framing='json_document' if transport=='http_json' else 'sse_event'
         self.host.send({'type':'result','id':meta['id']},dict(response=operation,protocol='openai',status=200,
                        headers=headers,body=dict(handle='body',framing=framing)))
@@ -1989,8 +2056,8 @@ class Integration(unittest.TestCase):
             self.host.tick();report=self.host.request('api/report?id='+identity)
         self.assertEqual(len(self.host.executions),2) # Warmup + one slow probe; scoring never replays it.
         self.assertEqual(report['status'],'completed');self.assertEqual(len(report['rounds']),1);self.assertEqual(self.host.closes,0)
-    def test_rpc_v7_cooperative_scheduling_and_callback_consumption(self):
-        self.assertEqual(self.host.protocol_version,7)
+    def test_rpc_v9_cooperative_scheduling_and_callback_consumption(self):
+        self.assertEqual(self.host.protocol_version,9)
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();self.host.callback_response_delay=0.05
         self.host.tick(2)
@@ -2002,7 +2069,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),1)
 
     def test_declared_budget_allows_parallel_responses_after_thirty_seconds(self):
-        self.assertEqual(self.host.protocol_version,7)
+        self.assertEqual(self.host.protocol_version,9)
         self.assertEqual(self.host.call_budgets,{'maintenance':180000,'management':170000})
         self.config(lowConfidencePercent=0,degradedPercent=100,maxConcurrency=4)
         ids=['acct-test',*[f'acct-long-{i}' for i in range(3)]]
@@ -3566,6 +3633,4 @@ class Integration(unittest.TestCase):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--binary',type=Path,default=BINARY);args,remaining=parser.parse_known_args();BINARY=args.binary
-    # Host defaults are evaluated at definition time.
-    Host.__init__.__defaults__=(BINARY,None,7)
     unittest.main(argv=[sys.argv[0],*remaining])

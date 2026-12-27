@@ -541,6 +541,12 @@ fn failure_token(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn fault_status(error: &PluginFault) -> Option<u16> {
+    error
+        .http_status
+        .or_else(|| error.response.as_ref().map(|r| r.status))
+}
+
 fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
     let details = error.details.as_ref().unwrap_or(&Value::Null);
     let provider = &details["provider"];
@@ -550,7 +556,7 @@ fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
         retry_after_ms: provider["retry_after_ms"]
             .as_u64()
             .or_else(|| details["retry_after_ms"].as_u64()),
-        http_status: error.http_status,
+        http_status: fault_status(error),
     };
     (failure.classification.is_some()
         || failure.code.is_some()
@@ -592,9 +598,7 @@ fn audio_error(code: Option<&str>, message: &str) -> Option<AudioSignal> {
 }
 
 fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
-    if e.http_status
-        .is_some_and(|status| !matches!(status, 200 | 400 | 422))
-    {
+    if fault_status(e).is_some_and(|status| !matches!(status, 200 | 400 | 422)) {
         return None;
     }
     let details = e.details.as_ref().unwrap_or(&Value::Null);
@@ -605,32 +609,22 @@ fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
     if let Some(signal) = audio_error(code, &e.message) {
         return Some(signal);
     }
-    // CPR 3.68 keeps provider errors as JSON strings, or response bytes.
-    let body = &provider["response"]["body"];
-    let bytes = body.as_array().and_then(|items| {
-        items
-            .iter()
-            .map(|v| u8::try_from(v.as_u64()?).ok())
-            .collect::<Option<Vec<_>>>()
-    });
-    let parsed = bytes.and_then(|data| serde_json::from_slice(&data).ok());
-    for raw in [
-        &provider["raw_upstream_error"],
-        parsed.as_ref().unwrap_or(body),
-    ] {
-        let data = json_field(raw);
+    // RPC v9 carries the raw HTTP response separately from the provider details.
+    let from_json = |data: &Value| {
         let error = data
             .get("error")
             .or_else(|| data.pointer("/response/error"))
-            .unwrap_or(&data);
-        if let Some(signal) = audio_error(
+            .unwrap_or(data);
+        audio_error(
             error["code"].as_str(),
             error["message"].as_str().unwrap_or_default(),
-        ) {
-            return Some(signal);
-        }
-    }
-    None
+        )
+    };
+    from_json(&json_field(&provider["raw_upstream_error"])).or_else(|| {
+        let response = e.response.as_ref()?;
+        let data = serde_json::from_slice(&response.body).ok()?;
+        from_json(&data)
+    })
 }
 
 pub async fn execute(
@@ -869,7 +863,7 @@ pub async fn execute(
             let permanent = matches!(
                 e.code,
                 ErrorCode::InvalidInput | ErrorCode::PermissionDenied
-            ) || matches!(e.http_status, Some(400 | 401 | 403 | 404));
+            ) || matches!(fault_status(&e), Some(400 | 401 | 403 | 404));
             let failure = probe_failure(&e);
             (e.message, permanent, failure)
         }
@@ -1235,11 +1229,17 @@ mod tests {
         error.details = Some(json!({"provider":{"code":"invalid_value"}}));
         assert_eq!(audio_fault(&error), None);
         let bytes = br#"{"error":{"code":"invalid_value","message":"Audio input is not supported by this model."}}"#;
-        error.details = Some(json!({"provider":{"response":{"body":bytes.as_slice()}}}));
-        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
-        error.http_status = Some(403);
-        assert_eq!(audio_fault(&error), None);
         error.http_status = None;
+        error.response = Some(Box::new(gateway_plugin_sdk::FaultResponse {
+            status: 400,
+            content_type: None,
+            headers: vec![],
+            body: bytes.to_vec(),
+        }));
+        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
+        error.response.as_mut().unwrap().status = 403;
+        assert_eq!(audio_fault(&error), None);
+        error.response = None;
         error.details = Some(json!({"provider":{"code":"audio_too_short"}}));
         assert_eq!(audio_fault(&error), Some(AudioSignal::TooShort));
     }

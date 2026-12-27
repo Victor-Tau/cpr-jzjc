@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **提示：**
 > 
-> **v3.7.1** 适配 CPR 3.70.0-rc.3。若启用时提示「middleware v6 不在宿主支持范围内」，请上传新版安装包并更新现有实例。RC1、RC2 请继续使用 [v3.7.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.0)。
+> **[v3.7.2](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.2)** 适配 CPR 3.70.0 正式版。宿主只接受 RPC v9。升级宿主后，请上传新版插件包并更新现有实例。
 > 
 > **26/12/15：** 降智号目前均路由到 **`gpt-5.6-luna`** 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 **`5.6luna`**，模型信号非常强烈。
 
@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.70.0 RC3 至正式版](https://img.shields.io/badge/CPR-3.70.0--rc.3_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases)
+[![CPR 3.70.0 RC4 至正式版](https://img.shields.io/badge/CPR-3.70.0--rc.4_to_3.70.0-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测、音频输入能力检测和主动 `top_p` 检测。
 
@@ -53,8 +53,8 @@
 
 | 项目 | 当前构建版本要求 |
 | --- | --- |
-| 插件版本 | **3.7.1** |
-| CPR 宿主 | **3.70.0-rc.3 至 3.70.0**（正式版待实机验证）。RC1、RC2 请使用 [v3.7.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.0)，3.69 请使用 [v3.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.3.0) |
+| 插件版本 | **3.7.2** |
+| CPR 宿主 | **3.70.0 正式版或 3.70.0-rc.4**（RPC v9）。RC3 请使用 [v3.7.1](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.1)，RC1、RC2 请使用 [v3.7.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.7.0)，3.69 请使用 [v3.3.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.3.0) |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -76,6 +76,8 @@
 评分在插件进程内完成，首次使用时解码参考库，后续任务可复用已解码的检测器。
 
 ### 更新现有实例
+
+**[3.7.2 变更说明](docs/releases/v3.7.2.md)** · CPR 3.70.0 正式版和 RC4 无法加载 RPC v7 插件。在「插件管理」上传 v3.7.2 安装包，更新现有实例并重新启用，即可保留配置、计划、历史和指纹库。
 
 **[3.7.1 变更说明](docs/releases/v3.7.1.md)** · CPR 3.70.0-rc.3 要求 `middleware v7`。请更新原实例后再启用，保留已有配置、计划、历史和指纹库。
 
@@ -101,7 +103,7 @@
 
 **[2.7.0 变更说明](docs/releases/v2.7.0.md)** · 新增 top_p 检测、多方法排序和确认降智前的独立复检。
 
-**[2.6.4 变更说明](docs/releases/v2.6.4.md)** · 适配 CPR 3.69.0-rc.4，清单允许升级至 3.70.0 正式版。
+**[2.6.4 变更说明](docs/releases/v2.6.4.md)** · 适配 CPR 3.69.0-rc.4，不支持 3.70.0 正式版。
 
 **[2.6.2 变更说明](docs/releases/v2.6.2.md)** · 适配 CPR 3.69.0 版本线，优化队列、提示和账户分组的显示。
 
