@@ -34,7 +34,7 @@ export interface Config {
   lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
   schedules?: SchedulePlan[]; reviewScheduleActions?: boolean; skipDetectConfirm?: boolean; manualRestoreOriginal?: boolean;
   schedule: { enabled: boolean; kind: string; intervalMinutes: number; time: string; timezone: string; scope: string; accountIds: string[]; filter: Filter };
-  autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; challengesPerRound: number;
+  autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; adaptiveConcurrency?: boolean; challengesPerRound: number;
 }
 export type DetectionConfig = Pick<Config, 'requestModel' | 'detectionMethod' | 'detectionMethods' | 'confirmationMethod'>
 export interface SchedulePlan {
@@ -46,7 +46,7 @@ export interface ScheduleState {
 }
 export type ScheduleStates = Record<string, ScheduleState>
 export interface Group { id: string; name: string }
-export interface Account { originalGroupIds?: string[]; id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
+export interface Account { scheduleDuty?: string; originalGroupIds?: string[]; id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
 export interface Model { id: string; label: string; family: string }
 export interface Bank { chunks?: number; rawBytes?: number; storedBytes?: number; hash: string; commit: string; builtAt: string; models: Model[]; calibrated?: boolean }
 export interface Banks { capacityBytes?: number; active: Bank; previous: Bank | null; builtin: Bank; engineCommit: string; update: { checkedAt: number | null; lastAttemptAt: number | null; error: string | null; available: Bank | null; added: string[]; removed: string[] } }

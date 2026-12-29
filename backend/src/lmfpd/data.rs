@@ -23,6 +23,8 @@ pub(crate) struct ReferenceData {
     pub models: Vec<Model>,
     pub base_sha256: String,
     pub ranker: Ranker,
+    pub rerank: Option<Vec<Vec<u32>>>,
+    pub transitions: bool,
     /// The calibration output and its temperature, present only when its binding matches this detector.
     pub calibration: Option<(Calibration, f64)>,
 }
@@ -56,7 +58,8 @@ fn strings(value: Option<&Value>) -> Option<Vec<&str>> {
 fn calibration(detector: &Value, model_ids: &[&str]) -> Option<(Calibration, f64)> {
     let head = detector.get("calibration")?;
     let binding = head.get("binding")?;
-    let tau = head.get("tau")?.as_f64()?;
+    let shortlist_tau = if detector["rerank_version"] == 2 { "transition_tau" } else { "rerank_tau" };
+    let tau = head.get(if detector.get("rerank").is_some() { shortlist_tau } else { "tau" })?.as_f64()?;
     let valid = string(head, "schema") == Some("shared-confidence-v2")
         && string(head, "method") == Some("ranking-temperature")
         && tau.is_finite()
@@ -98,6 +101,24 @@ pub(crate) fn decode_data(bank: &[u8], detector: &[u8], bank_name: &str, detecto
     }
     let ranker = decoded.ranker(model_ids.len()).ok_or_else(cannot_read_detector)?;
     let calibration = calibration(header, &model_ids);
+    let rerank = if let Some(value) = header.get("rerank") {
+        let rows = value.as_array().filter(|v| v.len() == model_ids.len()).ok_or_else(cannot_read_detector)?;
+        let mut groups = Vec::with_capacity(rows.len());
+        let mut remaining = detector.len() / 4;
+        for row in rows {
+            let numbers = decoded.vec(row).ok_or_else(cannot_read_detector)?;
+            remaining = remaining.checked_sub(numbers.len()).ok_or_else(cannot_read_detector)?;
+            if numbers.iter().any(|n| !n.is_finite() || n.fract() != 0.0 || !(1.0..=1024.0).contains(n)) {
+                return Err(cannot_read_detector());
+            }
+            let words: Vec<_> = numbers.into_iter().map(|x| x as u32).collect();
+            if !super::rerank::valid_reference(&words) { return Err(cannot_read_detector()); }
+            groups.push(words);
+        }
+        Some(groups)
+    } else {
+        None
+    };
     Ok(ReferenceData {
         built_at: bank.built_at.unwrap_or_default(),
         base_sha256: string(header, "base_sha256").ok_or_else(cannot_read_detector)?.into(),
@@ -107,7 +128,8 @@ pub(crate) fn decode_data(bank: &[u8], detector: &[u8], bank_name: &str, detecto
             .map(|m| Model { id: m.id, display_name: m.display_name, family: m.family, family_name: m.family_name })
             .collect(),
         ranker,
+        rerank,
+        transitions: header["rerank_version"] == 2,
         calibration,
     })
 }
-

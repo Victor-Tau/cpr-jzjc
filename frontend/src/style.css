@@ -157,8 +157,15 @@
 .move-actions :is(.normal,.original):not(:disabled){color:var(--green-text)}
 .move-actions .degraded:not(:disabled){color:var(--red-text)}
 .list-hint{font-size:var(--text-footnote);color:var(--label-3);white-space:nowrap}
-.queue-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-top:12px;padding:6px 6px 6px 12px;border-radius:var(--radius-md);background:var(--accent-tint);color:var(--accent-text);font-size:13px}
-.queue-text{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.queue-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;max-width:100%;padding:2px 6px 2px 10px;border-radius:var(--radius-md);background:var(--accent-tint);color:var(--accent-text);font-size:13px}
+/* Keep the result filter beside a single queue on wide screens. Wrap the
+   queue and actions together when there is only room for the filters. */
+@media(min-width:761px){
+  .list-toolbar:has(.queue-bar) .list-filters{flex-basis:728px}
+  .list-toolbar:has(.queue-bar) .list-filter:is(:nth-child(2),:nth-child(4)){flex-basis:118px;width:118px}
+  .list-toolbar:has(.queue-bar) .list-search{flex-basis:180px}
+}
+.queue-text{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .queue-text>svg{animation:status-pulse 1.6s ease-in-out infinite}
 .queue-parts{color:var(--label-2);font-size:var(--text-footnote)}
 .queue-actions{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
@@ -440,3 +447,9 @@
 @media (pointer: coarse) {
   input:not([type=checkbox], [type=radio], [type=range]), textarea, .settings .control { font-size: 16px; }
 }
+.account-trend{display:flex;align-items:center;max-width:100%;gap:2px}
+.account-trend button{border:0;background:transparent;cursor:pointer;flex:0 1 13px;min-width:7px;padding:5px 0}
+.account-trend button::before{content:"";display:block;height:7px;background:var(--label-3);border-radius:2px}
+.account-trend button.degraded::before{background:var(--red)}
+.account-trend button.no_match::before{background:var(--green)}
+.account-trend button:hover::before{transform:scaleY(1.5)}

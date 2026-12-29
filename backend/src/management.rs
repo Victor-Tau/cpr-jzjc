@@ -92,6 +92,9 @@ pub fn reply(
     let (mut status, value) = match result {
         Ok(value) if method == "GET" => page(value, query)?,
         Ok(value) => (200, value),
+        Err(e) if e.code == gateway_plugin_sdk::ErrorCode::Timeout => {
+            error(504, "host_timeout", &e.message)
+        }
         Err(e) => (400, json!({"error":{"message":e.message}})),
     };
     let mut payload = encode(&value)?;

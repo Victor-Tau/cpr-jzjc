@@ -387,6 +387,160 @@ class Integration(unittest.TestCase):
         cfg=dict(degradedModels=[m['id'] for m in json.loads(self.host.bank)['models']],lowConfidencePercent=0,degradedPercent=0)
         cfg.update(overrides);return self.config(**cfg)
 
+    def test_directory_pages_snapshot_and_live_duty(self):
+        self.config()
+        h=self.host
+        h.additional_accounts=[dict(id=f'a-{i}',name='user',provider='openai',enabled=True,status='normal',groups=[]) for i in range(99)]
+        h.additional_accounts[0]['scheduleDuty']='offDuty'
+        h.additional_accounts[1]['scheduleDuty']='quotaReached'
+        calls=[]
+        original=h.callback
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                query=dict(parse_qsl(p['uri'].split('?')[1]))
+                size,page=int(query['pageSize']),int(query['page'])
+                calls.append((size,page))
+                result,out=original(method,p,body)
+                handle=result['body']['handle']
+                data=json.loads(h.streams[handle][0])['data']
+                data['page']={'total':data.pop('total')}
+                data['items']=data['items'][(page-1)*size:page*size]
+                h.streams[handle]=[raw({'code':200,'data':data})]
+                return result,out
+            return original(method,p,body)
+        h.callback=callback
+        def read(sync,offset=0,refresh=False):
+            return h.request(f'api/accounts?sync={sync}&offset={offset}&limit=50&refresh={int(refresh)}')
+        self.assertEqual(read('first')['nextOffset'],50)
+        self.assertIsNone(read('first',50)['nextOffset'])
+        self.assertEqual(calls,[(50,1),(50,2)])
+        h.additional_accounts[2]['scheduleDuty']='offDuty'
+        self.assertTrue(read('second')['cached'])
+        self.assertEqual(len(calls),2)
+        self.assertEqual(read('partial',refresh=True)['nextOffset'],50)
+        self.assertEqual(len(read('reopen')['accounts']),100)
+        # Snapshot was not used for admission, including a newly off-duty account.
+        submitted=h.request('api/submit',dict(accountIds=['a-0','a-1','a-2','acct-test'],requestId='mixed'))['submitted']
+        self.assertEqual(len(submitted),1)
+        self.assertEqual(h.request('api/report?id='+submitted[0])['accountId'],'acct-test')
+        self.assertEqual(calls,[(50,1),(50,2),(50,1),(100,1)])
+
+    def test_capacity_reservation_replay_and_interrupted_delete(self):
+        self.config()
+        original=self.submit()
+        h=self.host
+        h.close()
+        state=copy.deepcopy(h.state)
+        control=state['control','main']['value']
+        # 2,000 short records below the byte watermark. The oldest ID belongs
+        # to the replay and cannot be evicted to make room for the new job.
+        seed=state['jobs',original]['value']
+        seed.update(status='completed',createdAt=1,finishedAt=2,verdict='no_match')
+        for i in range(1,2000):
+            key=f'j-cap-{i:04d}'
+            job=dict(seed,id=key,accountId=f'prior-{i}',createdAt=i+1,finishedAt=i+2)
+            control['jobIds'].append(key)
+            state['jobs',key]=dict(value=job,version=1,schema_version=1)
+        self.host=h=Host(state=state)
+        self.addCleanup(h.close)
+        h.additional_accounts=[dict(id='new',name='new',provider='openai',enabled=True,status='normal',groups=[])]
+        replay,new=h.request('api/submit',dict(accountIds=['acct-test','new'],requestId='submit-one'))['submitted']
+        self.assertEqual(replay,original)
+        self.assertNotIn(('jobs','j-cap-0001'),h.state)
+        self.assertIn(('jobs',new),h.state)
+        self.assertEqual(len(h.state['control','main']['value']['jobIds']),2000)
+        callback=h.callback
+        deleted=[]
+        def interrupt(method,p,body):
+            if method=='host.state.delete' and p['namespace']=='jobs':
+                if deleted:raise SimulatedFault('interrupted')
+                deleted.append(p['key'])
+            return callback(method,p,body)
+        h.callback=interrupt
+        h.request('api/delete',dict(ids=['j-cap-0002','j-cap-0003']),ok=False)
+        self.assertEqual(deleted,['j-cap-0002'])
+        h.close()
+        self.host=Host(state=copy.deepcopy(h.state))
+        self.addCleanup(self.host.close)
+        self.host.request('api/bootstrap')
+        saved=self.host.state
+        self.assertEqual(set(saved['control','main']['value']['jobIds']),{key for ns,key in saved if ns=='jobs'})
+        self.assertFalse(self.host.executions)
+
+    def test_durable_batch_and_delta_cursor(self):
+        self.config()
+        h=self.host
+        h.additional_accounts=[dict(id='extra',name='extra',provider='openai',enabled=True,status='normal',groups=[])]
+        request=dict(accountIds=['acct-test','extra'],requestId='batch-test')
+        written=[]
+        def fail(key,value):
+            if key[0]=='jobs':
+                written.append(key)
+                return len(written)==2
+            return False
+        h.fail_put=fail
+        h.request('api/submit',request,ok=False)
+        state=copy.deepcopy(h.state)
+        self.assertEqual(len(state['control','main']['value']['inserting']),2)
+        h.close()
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
+        h=self.host
+        h.additional_accounts=[dict(id='extra',name='extra',provider='openai',enabled=True,status='normal',groups=[])]
+        boot=h.request('api/bootstrap')
+        self.assertEqual(len(boot['jobs']),2)
+        self.assertNotIn('inserting',h.state['control','main']['value'])
+        replay=h.request('api/submit',request)['submitted']
+        self.assertEqual(replay,[key[1] for key in written])
+        # A cancellation changes one row. Deletion must invalidate the cursor.
+        h.request('api/config',dict(config=boot['config'],revision=boot['configRevision']))
+        before=h.request('api/progress')['revision']
+        h.request('api/cancel',dict(id=replay[0]))
+        delta=h.request('api/progress?delta=1&since='+before)
+        self.assertTrue(delta['delta'])
+        self.assertEqual([j['id'] for j in delta['jobs']],replay[:1])
+        h.tick()
+        before=h.request('api/progress')['revision']
+        h.request('api/delete',dict(id=replay[0]))
+        full=h.request('api/progress?delta=1&since='+before)
+        self.assertFalse(full.get('delta'))
+        self.assertEqual([j['id'] for j in full['jobs']],replay[1:])
+
+    def test_adaptive_retry_respects_server_delay(self):
+        self.config(adaptiveConcurrency=True,failureRetries=2,retryDelaySeconds=0)
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                raise SimulatedFault('busy',code='upstream',http_status=503,details={
+                    'kind':'upstream_unavailable','code':'server_is_overloaded','retry_after_ms':360000})
+            return original(method,p,body)
+        self.host.callback=callback
+        self.submit()
+        start=int(time.time()*1000)
+        self.host.tick()
+        job=self.host.request('api/progress')['jobs'][0]
+        self.assertGreaterEqual(job['nextAt'],start+360000)
+        self.assertEqual(len(self.host.executions),1)
+
+    def test_shift_change_stops_unsent_retry(self):
+        self.config(failureRetries=4,requestRejectedAction='disable')
+        identity=self.submit()
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                raise SimulatedFault('none',code='upstream',details={'kind':'no_available_provider','code':'no_available_provider'})
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts/quota?'):
+                data={'account':{'id':'acct-test','scheduleDuty':'offDuty'}}
+                return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.host.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['status'],'cancelled')
+        self.assertEqual(len(report['attempts']),1)
+        self.assertIn('非当班',report['message'])
+        self.assertTrue(self.host.enabled)
+
     def test_defaults_and_saved_v13_config_survive_upgrade(self):
         fresh=self.host.request('api/bootstrap')['config']
         self.assertEqual([fresh[k] for k in ['lowConfidencePercent','degradedPercent','confirmationRounds','lowConfidenceRetries','retryDelaySeconds','retentionDays','retentionPerAccount']],[20,90,1,1,10,3,10])

@@ -8,7 +8,7 @@
 | --- | --- |
 | `backend/` | Rust 插件进程、宿主交互、检测调度与状态管理 |
 | `frontend/` | Vue / TypeScript 插件管理页面 |
-| `backend/src/lmfpd/` | lm-detector Rust SDK 评分代码（上游文件，仅调整模块路径） |
+| `backend/src/lmfpd/` | lm-detector Rust SDK 评分代码（上游离线代码、模块路径调整和重排数据校验） |
 | `backend/src/manager/schedules.rs` | 多计划时钟、优先级、去重与立即执行 |
 | `backend/src/engine.rs` | 进程内评分：挑战生成、样本校验、评分结果转换 |
 | `vendor/lmfpd/` | 内置 lm-detector 参考库（`bundle.json`）、检测器（`shared_detector.bin`）、来源与原始许可 |
@@ -51,7 +51,7 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 发布时同步 `plugin.json`、`backend/Cargo.toml` 和 `frontend/package.json` 中的同一个版本，推送 `v<版本>` 标签。工作流检查版本一致性，等待两个构建任务通过，核对两份安装包及摘要后上传 GitHub Release。安装包名称和 manifest 的 `package.target` 区分架构，插件版本不加架构后缀。
 
-升级 CPR SDK 时，打包工具自动跟随 SDK 提交；验证脚本从源码 manifest 读取预期兼容范围。升级 lm-detector 时，用上游 `sdk/rust/src` 中的 `analysis`、`challenge`、`codec`、`error`、`features`、`ranker` 覆盖 `backend/src/lmfpd/`（把 `crate::` 改为 `super::`），同步 `data.rs` 的解码部分，并用 `https://lm.ikale.io/data/` 的 `bundle.json` 与解压后的 `shared_detector.bin` 替换 `vendor/lmfpd/data/`，更新 `SOURCE.json`。
+升级 CPR SDK 时，打包工具自动跟随 SDK 提交；验证脚本从源码 manifest 读取预期兼容范围。升级 lm-detector 时，用上游 `sdk/rust/src` 中的 `analysis`、`challenge`、`codec`、`error`、`features`、`numeric`、`ranker`、`rerank/` 覆盖 `backend/src/lmfpd/`（把 `crate::` 改为 `super::`），同步 `data.rs` 的解码部分，并用 `https://lm.ikale.io/data/` 的 `bundle.json` 与解压后的 `shared_detector.bin` 替换 `vendor/lmfpd/data/`，更新 `SOURCE.json`。从检测器对应的数据提交同步 `sdk/conformance/analyze.json` 至 `vendor/lmfpd/data/conformance.json`，用 Rust 测试对照全部评分字段。
 
 ## 检查与测试
 
@@ -155,6 +155,10 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 
 页面分别请求 `api/bootstrap` 和 `api/accounts`，配置返回后即可编辑。账户列表尚未就绪时，依赖该列表的筛选、匹配预览和执行按钮暂不可用。保存成功后，页面单独刷新进度，进度读取失败可自动重试。
 
+账户页以 `sync` 区分各次同步，`offset` 表示已收到的账户数，`limit` 取 50 或 10。`refresh=1` 绕过完整快照。界面缓存独立于后台读取和被动筛选。保留旧版不带 `limit` 的接口。
+
+批量提交先计算新增任务对 2,000 条记录和 12 MiB 预算的占用，保护活动任务、待处理操作、操作失败记录和本批重放 ID。每批最多 50 条，先在 `control/main.inserting` 保存待写任务，写齐 `jobs` 后提交索引。重启时检查已写入的任务 ID，补齐缺少的记录。清理时先删除任务，最后更新索引。
+
 同一时刻只有一个调度请求可以推进队列。等待模型响应时，调度请求释放共享状态锁，允许读取和保存配置。保存会在宿主校验完成后再次核对 `revision`。已提交任务沿用提交时的检测参数，后续提交使用新参数。模型请求在途时，保存配置跳过逐条删除过期历史，避免占用回执落盘所需的状态锁。后续提交或后台维护按最新保留条数清理。调度恢复后按任务 ID 匹配结果，不能沿用等待前的列表下标。
 
 配置中的 `requestModel` 只指定指纹检测的请求模型。初检列表和复检方法分别由 `detectionMethods`（单方法时为 `detectionMethod`）和 `confirmationMethod` 决定。只有复检使用指纹的任务也会保留提交时的指纹模型和别名。
@@ -172,7 +176,7 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/config` | `{config, revision}` 保存配置，拒绝覆盖冲突版本 |
 | POST | `api/submit` | `{accountIds, requestId}` 幂等提交 |
 | GET | `api/jobs` / `api/report?id=...` | 任务列表及报告 |
-| GET | `api/progress?since=...` | 进度快照；未变化时返回 `changed=false,jobs=null` |
+| GET | `api/progress?since=...&delta=1` | 无变化返回 `jobs=null`。响应带 `delta=true` 时按 ID 更新对应行。重启、增删或顺序变化时返回全量列表 |
 | POST | `api/cancel` | 可选 `{id, source}`；`source` 为 `manual`、`schedule` 或 `error_code`，均省略时取消全部队列 |
 | POST | `api/delete` | `{id}` 或 `{ids}` 删除历史；批量返回 `deleted`、`skipped` |
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |

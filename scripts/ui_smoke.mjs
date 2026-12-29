@@ -995,6 +995,12 @@ try {
   })
   await page.getByRole('button',{name:'停止手动队列',exact:true}).waitFor({timeout:2500})
   assert.equal(await accountTableTop(),tableTopBeforeQueue)
+  assert(await page.locator('.queue-bar').evaluate(bar=>{
+    const toolbar=bar.closest('.list-toolbar')
+    const filter=toolbar.querySelector('[aria-label="检测结果筛选"]')
+    const refresh=[...toolbar.querySelectorAll('button')].find(el=>el.textContent.includes('刷新账户'))
+    return (filter.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING) && (bar.compareDocumentPosition(refresh) & Node.DOCUMENT_POSITION_FOLLOWING)
+  }))
   assert.equal(await nextRunText(),plannedNextRun)
   await page.evaluate(()=>{
     const f=window.__fixture
@@ -1371,6 +1377,7 @@ try {
     const toastBox=await toast.boundingBox()
     assert(toastBox.y>=80&&toastBox.y<=160,`toast not at top: ${JSON.stringify(toastBox)}`)
     assert(Math.abs(toastBox.x+toastBox.width/2-viewport.width/2)<=2,`toast not centred: ${JSON.stringify(toastBox)}`)
+    await toast.waitFor({state:'hidden',timeout:2100})
     await host.evaluate(n=>{n.scrollTop=0})
     await tall.getByRole('button',{name:'参数配置',exact:true}).click()
     await tall.getByRole('button',{name:'手动触发',exact:true}).click()

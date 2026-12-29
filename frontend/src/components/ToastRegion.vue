@@ -1,28 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, watch } from 'vue'
 import { CircleAlert, CircleCheck, X } from '@lucide/vue'
 
-/*
- * Page-level feedback. Errors stay until dismissed; success messages leave on
- * their own after a reading-time delay that pauses while hovered or focused.
- * The live region is always mounted so assistive tech announces new messages.
- */
 const props = defineProps<{ error: string; notice: string }>()
 const emit = defineEmits<{ 'close-error': []; 'close-notice': [] }>()
 
 let timer: ReturnType<typeof setTimeout> | undefined
-const held = ref(false)
-const readingTime = (text: string) => Math.min(12000, 4000 + text.length * 90)
-
-function schedule(delay = readingTime(props.notice)) {
-  clearTimeout(timer)
-  if (props.notice && !held.value) timer = setTimeout(() => emit('close-notice'), delay)
-}
-function hold(on: boolean) {
-  held.value = on
-  if (on) clearTimeout(timer)
-  else schedule(2500)
-}
 // A message that arrives while the previous one is still animating out
 // replaces it at once, so the same text is never on screen twice.
 const leaving = new Set<() => void>()
@@ -33,7 +16,12 @@ function onLeave(el: Element, done: () => void) {
   setTimeout(finish, 400)
 }
 const flushLeaving = () => { for (const finish of [...leaving]) finish() }
-watch(() => props.notice, text => { if (text) flushLeaving(); held.value = false; schedule() })
+watch(() => props.notice, text => {
+  clearTimeout(timer)
+  if (!text) return
+  flushLeaving()
+  timer = setTimeout(() => emit('close-notice'), 1500)
+}, { immediate: true })
 watch(() => props.error, text => { if (text) flushLeaving() })
 onBeforeUnmount(() => clearTimeout(timer))
 </script>
@@ -46,8 +34,7 @@ onBeforeUnmount(() => clearTimeout(timer))
         <span class="toast-text">{{ error }}</span>
         <button type="button" class="toast-close" aria-label="关闭错误提示" @click="emit('close-error')"><X :size="14" aria-hidden="true" /></button>
       </div>
-      <div v-if="notice" :key="`notice:${notice}`" class="toast tone-success" role="status"
-        @pointerenter="hold(true)" @pointerleave="hold(false)" @focusin="hold(true)" @focusout="hold(false)">
+      <div v-if="notice" :key="`notice:${notice}`" class="toast tone-success" role="status">
         <CircleCheck :size="17" aria-hidden="true" />
         <span class="toast-text">{{ notice }}</span>
         <button type="button" class="toast-close" aria-label="关闭提示" @click="emit('close-notice')"><X :size="14" aria-hidden="true" /></button>

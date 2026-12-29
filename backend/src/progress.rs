@@ -19,6 +19,8 @@ struct Snapshot {
     ready: bool,
     epoch: String,
     revision: u64,
+    floor: u64,
+    modified: BTreeMap<String, u64>,
     jobs: Vec<Value>,
     reports: BTreeMap<String, Value>,
     phases: BTreeMap<String, Value>,
@@ -52,6 +54,20 @@ impl Progress {
         reports: impl Iterator<Item = (String, Value)>,
     ) {
         let mut s = self.state.write().unwrap();
+        // Only patch rows while order and membership stay identical. Additions,
+        // removals and reorders invalidate old cursors and force a full list.
+        let next = s.revision + 1;
+        if s.jobs.len() != jobs.len() || jobs.iter().zip(&s.jobs).any(|(a, b)| a["id"] != b["id"]) {
+            s.floor = next;
+            s.modified.clear();
+        } else {
+            for (i, row) in jobs.iter().enumerate() {
+                if s.jobs[i] != *row {
+                    s.modified
+                        .insert(row["id"].as_str().unwrap().to_owned(), next);
+                }
+            }
+        }
         s.jobs = jobs;
         s.banks = banks;
         s.next_due = next_due;
@@ -117,11 +133,21 @@ impl Progress {
             json!({"stage":stage,"stageStartedAt":started,"updatedAt":now(),"detail":detail}),
         );
         s.revision += 1;
+        let revision = s.revision;
+        s.modified.insert(id.to_owned(), revision);
     }
 
-    fn jobs(s: &Snapshot) -> Vec<Value> {
+    fn jobs(s: &Snapshot, after: Option<u64>) -> Vec<Value> {
         s.jobs
             .iter()
+            .filter(|job| {
+                after.is_none_or(|rev| {
+                    job["id"]
+                        .as_str()
+                        .and_then(|id| s.modified.get(id))
+                        .is_some_and(|n| *n > rev)
+                })
+            })
             .map(|job| {
                 let mut job = job.clone();
                 if let Some(p) = job["id"].as_str().and_then(|id| s.phases.get(id)) {
@@ -132,14 +158,22 @@ impl Progress {
             .collect()
     }
 
-    pub fn read(&self, since: Option<&str>, lightweight: bool) -> Option<Value> {
+    pub fn read(&self, since: Option<&str>, lightweight: bool, delta: bool) -> Option<Value> {
         let s = self.state.read().unwrap();
         if !s.ready {
             return None;
         }
         let revision = format!("{}:{}", s.epoch, s.revision);
         let changed = since != Some(revision.as_str());
-        let mut v = json!({"revision":revision,"changed":changed,"jobs":if changed {Some(Self::jobs(&s))}else{None},"nextDue":s.next_due,"scheduleStates":s.schedule_states,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        let after = since
+            .and_then(|r| r.split_once(':'))
+            .filter(|(epoch, _)| delta && *epoch == s.epoch)
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            .filter(|n| *n >= s.floor && *n < s.revision);
+        let mut v = json!({"revision":revision,"changed":changed,"jobs":if changed {Some(Self::jobs(&s,after))}else{None},"nextDue":s.next_due,"scheduleStates":s.schedule_states,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        if after.is_some() {
+            v["delta"] = json!(true);
+        }
         if !lightweight {
             v["banks"] = s.banks.clone();
         }

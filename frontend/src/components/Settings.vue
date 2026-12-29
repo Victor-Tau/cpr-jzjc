@@ -579,6 +579,10 @@ function save() {
       </div>
       <div class="grid">
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
+        <div class="field">
+          <ZSwitch v-model="cfg.adaptiveConcurrency" label="自适应并发与过载退避" />
+          <span class="help">以并行检测数为上限，过载时降低并发，按上游建议延迟重试。关闭时使用固定并发和间隔。</span>
+        </div>
         <div v-for="f in requestNumbers" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">

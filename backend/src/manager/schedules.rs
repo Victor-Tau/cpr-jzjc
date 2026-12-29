@@ -149,6 +149,7 @@ impl Manager {
         for a in rows.iter().filter(|a| {
             a.enabled
                 && a.supported
+                && !a.schedule_blocked()
                 && if s.scope == "ids" {
                     s.account_ids.contains(&a.id)
                 } else {

@@ -1,9 +1,10 @@
-//! Native lm-detector scoring, vendored from the upstream Rust SDK (`sdk/rust`, lmfpd 0.2.0) of
-//! https://github.com/Ikaleio/lm-detector. `analysis`, `challenge`, `codec`, `features` and `ranker` are upstream
+//! Native lm-detector scoring, vendored from the upstream Rust SDK (`sdk/rust`, lmfpd 0.4.0) of
+//! https://github.com/Ikaleio/lm-detector. `analysis`, `challenge`, `codec`, `features`, `numeric`, `rerank` and `ranker` are upstream
 //! files with only their module paths changed; `data` keeps upstream decoding without its network and cache layer.
 //! Only the request/stream code is left out: the plugin sends probes through the CPR host.
 #![allow(dead_code, unused_imports)]
 
+#[allow(clippy::collapsible_if)] // Keep upstream SDK sources in sync.
 #[rustfmt::skip]
 mod analysis;
 #[rustfmt::skip]
@@ -18,6 +19,11 @@ mod error;
 mod features;
 #[rustfmt::skip]
 mod ranker;
+#[rustfmt::skip]
+mod numeric;
+#[allow(clippy::manual_is_multiple_of)]
+#[rustfmt::skip]
+mod rerank;
 
 use serde::{Deserialize, Serialize};
 
@@ -201,4 +207,60 @@ pub fn unpack(packed: &[u8]) -> Option<(&[u8], &[u8])> {
     let length = u32::from_le_bytes(packed.get(..4)?.try_into().ok()?) as usize;
     let bundle = packed.get(4..4usize.checked_add(length)?)?;
     Some((bundle, &packed[4 + length..]))
+}
+
+#[cfg(test)]
+mod conformance {
+    use super::*;
+    use serde_json::Value;
+    #[test]
+    fn upstream_cases_match_the_bundled_detector() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../vendor/lmfpd/data/conformance.json"))
+                .unwrap();
+        let d = Detector::decode(crate::banks::builtin_bytes()).unwrap();
+        assert_eq!(d.built_at(), cases["data"]["built_at"]);
+        assert!(d.data.rerank.is_some() && d.data.transitions);
+        for c in cases["cases"].as_array().unwrap() {
+            let name = &c["name"];
+            let outputs: Vec<Output> = serde_json::from_value(c["outputs"].clone()).unwrap();
+            let out = analysis::analyze_outputs(&outputs, &d.data, c["strict"].as_bool().unwrap())
+                .unwrap();
+            compare(
+                &c["expected"],
+                &serde_json::to_value(out).unwrap(),
+                &name.to_string(),
+            );
+        }
+    }
+
+    // Upstream checks all fields with a relative tolerance for floating-point reductions.
+    fn compare(expected: &Value, actual: &Value, path: &str) {
+        match (expected, actual) {
+            (Value::Number(a), Value::Number(b)) => {
+                let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                assert!(
+                    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0),
+                    "{path}: {a} vs {b}"
+                );
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(
+                    a.keys().collect::<Vec<_>>(),
+                    b.keys().collect::<Vec<_>>(),
+                    "{path}"
+                );
+                for (k, v) in a {
+                    compare(v, &b[k], &format!("{path}.{k}"));
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len(), "{path}");
+                for (i, v) in a.iter().enumerate() {
+                    compare(v, &b[i], &format!("{path}[{i}]"));
+                }
+            }
+            _ => assert_eq!(expected, actual, "{path}"),
+        }
+    }
 }

@@ -1,6 +1,6 @@
 // Node 24 直接运行 TypeScript，验证页面实际使用的请求和分页合并逻辑。
 import assert from 'node:assert/strict'
-import { request } from '../frontend/src/api.ts'
+import { request, api, HostTimeout } from '../frontend/src/api.ts'
 
 const calls = []
 const response = (value, status = 200) => ({ status, body: new TextEncoder().encode(JSON.stringify(value)).buffer })
@@ -48,3 +48,22 @@ await assert.rejects(request('POST', 'api/config', { revision: 1 }), /配置冲�
 assert.equal(calls.length, 1)
 assert.deepEqual(JSON.parse(calls[0].body), { revision: 1 })
 console.log('API pagination: all fields, Unicode, query retention, snapshot restart, retry bound, invalid cursor and POST errors passed.')
+
+// Server timeouts shrink the page without changing the offset. A second
+// timeout can be resumed without replaying a successful page.
+const rows=Array.from({length:71},(_,id)=>({id:String(id)}))
+const cursor={offset:0,limit:50,rows:[],sync:'test',refresh:true}
+const seen=[]
+install(({query})=>{
+  const q=new URLSearchParams(query)
+  const offset=Number(q.get('offset')),size=Number(q.get('limit'))
+  seen.push([offset,size])
+  if(seen.length===2 || seen.length===4) return response({error:{code:'host_timeout',message:'timeout'}},504)
+  return response({accounts:rows.slice(offset,offset+size),nextOffset:offset+size>=rows.length?null:offset+size})
+})
+await assert.rejects(api.accounts(cursor),HostTimeout)
+assert.equal(cursor.offset,60)
+assert.deepEqual((await api.accounts(cursor)).accounts,rows)
+assert.deepEqual(seen,[[0,50],[50,50],[50,10],[60,10],[60,10],[70,10]])
+install(()=>response({accounts:[rows[0],rows[0]],nextOffset:null}))
+await assert.rejects(api.accounts({...cursor,offset:0,rows:[]}),/账户列表发生变化/)

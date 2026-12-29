@@ -1,4 +1,6 @@
+mod accounts;
 mod banks;
+mod dispatch;
 mod domain;
 mod engine;
 mod host;
@@ -113,6 +115,7 @@ fn registration() -> ManagementRegistration {
 // queue owner can release state during model I/O without admitting a second
 // dispatcher, maintenance pass or job mutation.
 struct Runtime {
+    directory: accounts::Directory,
     queue: Mutex<()>,
     state: Mutex<manager::Manager>,
 }
@@ -131,6 +134,19 @@ async fn handle(
 ) -> Result<Value, PluginFault> {
     let h = &call.host;
     let route = (call.request.method.as_str(), call.request.path.as_str());
+    if route == ("GET", "api/accounts") && !query(&call.request, "limit").is_empty() {
+        let param = |key| query(&call.request, key);
+        return runtime
+            .directory
+            .page(
+                h,
+                param("sync"),
+                param("offset").parse().unwrap_or(usize::MAX),
+                param("limit").parse().unwrap_or(0),
+                param("refresh") == "1",
+            )
+            .await;
+    }
     if matches!(route, ("GET", "api/accounts" | "api/passive")) {
         let monitor = {
             let mut m = runtime.state.lock().await;
@@ -230,7 +246,11 @@ async fn handle_locked(
         }
         ("GET", "api/progress") => m
             .progress
-            .read(Some(query(&call.request, "since").as_str()), true)
+            .read(
+                Some(query(&call.request, "since").as_str()),
+                true,
+                query(&call.request, "delta") == "1",
+            )
             .ok_or_else(|| host::fault("进度尚未准备")),
         ("GET", "api/jobs") => Ok(
             json!({"jobs":m.summaries(),"banks":m.bank_status(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"errorTrigger":m.trigger_status()}),
@@ -470,6 +490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let completion = passive.clone();
     let management_reload = manager.reload_flag();
     let manager = Arc::new(Runtime {
+        directory: Default::default(),
         queue: Mutex::new(()),
         state: Mutex::new(manager),
     });
@@ -486,7 +507,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cached = if call.request.method == "GET" {
                     match call.request.path.as_str() {
                         "api/progress" => progress
-                            .read(Some(query(&call.request, "since").as_str()), true)
+                            .read(
+                                Some(query(&call.request, "since").as_str()),
+                                true,
+                                query(&call.request, "delta") == "1",
+                            )
                             .map(|mut value| {
                                 // Computed on every poll, even if only time changed.
                                 value["dispatchReady"] =
@@ -495,7 +520,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }));
                                 value
                             }),
-                        "api/jobs" => progress.read(None, false),
+                        "api/jobs" => progress.read(None, false, false),
                         "api/report" => progress.report(&query(&call.request, "id")),
                         _ => None,
                     }

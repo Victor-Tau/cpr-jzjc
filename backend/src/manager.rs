@@ -1,5 +1,6 @@
 mod origins;
 mod schedules;
+mod storage;
 use crate::progress::Progress;
 use crate::{
     banks::{self, Bank, Update},
@@ -43,6 +44,8 @@ pub struct Control {
     pub config: Config,
     pub config_revision: u64,
     pub job_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inserting: Vec<Job>,
     pub banks: Vec<Bank>,
     pub active_bank: String,
     pub previous_bank: Option<String>,
@@ -97,6 +100,7 @@ impl Default for Control {
             config: Config::default(),
             config_revision: 0,
             job_ids: vec![],
+            inserting: vec![],
             active_bank: b.hash.clone(),
             banks: vec![b],
             previous_bank: None,
@@ -123,6 +127,7 @@ pub struct Manager {
     // reload during a live wave must not mark its pending probes interrupted.
     live_wave: std::sync::Weak<()>,
     pub engine: Engine,
+    dispatch: crate::dispatch::Dispatch,
     pub progress: Arc<Progress>,
     deadline: Option<tokio::time::Instant>,
     request_window: std::time::Duration,
@@ -141,6 +146,7 @@ impl Manager {
             reload_required: Arc::new(AtomicBool::new(false)),
             live_wave: Default::default(),
             engine: Engine::new(),
+            dispatch: Default::default(),
             progress,
             deadline: None,
             request_window: std::time::Duration::ZERO,
@@ -154,13 +160,13 @@ impl Manager {
         self.reload_required.clone()
     }
     pub async fn save(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        self.save_control(host, None).await
+        self.write_control(host).await?;
+        self.passive
+            .configure(self.control.config.passive_settings());
+        self.publish(None);
+        Ok(())
     }
-    async fn save_control(
-        &mut self,
-        host: &HostClient,
-        changed_job: Option<usize>,
-    ) -> Result<(), PluginFault> {
+    async fn write_control(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         match host::state_put(host, "control", "main", &self.control, self.version).await {
             Ok(version) => self.version = Some(version),
             Err(error) => {
@@ -168,9 +174,6 @@ impl Manager {
                 return Err(error);
             }
         }
-        self.passive
-            .configure(self.control.config.passive_settings());
-        self.publish(changed_job);
         Ok(())
     }
     fn publish(&self, index: Option<usize>) {
@@ -281,6 +284,7 @@ impl Manager {
             }
         }
         self.control.job_ids = self.jobs.iter().map(|(j, _)| j.id.clone()).collect();
+        self.finish_batch(host).await?;
         self.migrate_banks(host).await?;
         if let Some(p) = self.control.pending_bank.take()
             && !self.control.banks.iter().any(|b| b.hash == p.hash)
@@ -510,6 +514,11 @@ impl Manager {
         if state.control.config.trigger_paused && !config.trigger_paused {
             state.control.error_trigger.since = Some(now() + TRIGGER_OVERLAP_MS);
         }
+        if state.control.config.adaptive_concurrency != config.adaptive_concurrency
+            || state.control.config.key_id != config.key_id
+        {
+            state.dispatch = Default::default();
+        }
         state.control.config = config;
         state.refresh_schedule_summary();
         if serde_json::to_vec(&state.control).unwrap().len() > host::STATE_LIMIT {
@@ -606,6 +615,8 @@ impl Manager {
             return Err(fault("请先在参数配置页选择计量Key"));
         }
         Self::validate_target_group(host, &cfg, false).await?;
+        let by_id =
+            (ids.len() > 1).then(|| rows.iter().map(|a| (&a.id, a)).collect::<BTreeMap<_, _>>());
         let mut selected = vec![];
         for id in &ids {
             let legacy = format!(
@@ -635,24 +646,20 @@ impl Manager {
             {
                 continue;
             }
-            let a = rows
-                .iter()
-                .find(|a| a.id == *id)
-                .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
+            let a = match &by_id {
+                Some(index) => index.get(id).copied(),
+                None => rows.iter().find(|a| a.id == *id),
+            }
+            .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
+            if a.schedule_blocked() {
+                continue;
+            }
             if !a.supported || !a.enabled {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
             }
             selected.push((existing, Some(a.clone())));
         }
-        self.prune(host).await?;
-        // Each index entry is a fixed-width job ID in a JSON array. Check the
-        // entire selection before creating records that cannot be indexed.
-        let added = selected.iter().filter(|(_, a)| a.is_some()).count();
-        if serde_json::to_vec(&self.control).unwrap().len() + added * 37 > host::STATE_LIMIT {
-            return Err(fault(
-                "计划配置与任务索引超过存储预算，请缩小范围或清理历史记录",
-            ));
-        }
+        let mut incoming = Vec::new();
         let mut submitted = vec![];
         for (id, account) in selected {
             submitted.push(id.clone());
@@ -700,22 +707,9 @@ impl Manager {
                 original_group_ids: None,
                 trigger: None,
             };
-            // A deterministic key makes replay after an interrupted submission idempotent.
-            let old = host::state_get(host, "jobs", &id).await?;
-            if let Some(old) = old {
-                let j =
-                    Job::from_stored(old.value, now()).map_err(|_| fault("已有提交记录损坏"))?;
-                self.jobs.push((j, Some(old.version)));
-            } else {
-                let version = host::state_put(host, "jobs", &id, &job, None).await?;
-                self.jobs.push((job, Some(version)));
-            }
-            self.control.job_ids.push(id);
-            // Publish only after indexing succeeds. Avoid serializing every
-            // historical report again for each account in the submission.
-            self.save_control(host, Some(self.jobs.len() - 1)).await?;
+            incoming.push(job);
         }
-        self.progress.wake_queue();
+        self.insert_jobs(host, incoming, &submitted).await?;
         Ok(submitted)
     }
     pub async fn cancel(
@@ -746,12 +740,8 @@ impl Manager {
         if self.jobs[i].0.active() || self.jobs[i].0.actions_pending() {
             return Err(fault("请先取消活动检测，或等待调度与移组操作结束"));
         }
-        self.control.job_ids.retain(|x| x != id);
-        self.save(host).await?;
-        host::state_delete(host, "jobs", id).await?;
-        self.jobs.remove(i);
-        self.publish(None);
-        Ok(())
+        self.remove_jobs(host, &BTreeSet::from([id.to_owned()]))
+            .await
     }
     pub async fn delete_jobs(
         &mut self,
@@ -759,71 +749,19 @@ impl Manager {
         ids: &[String],
     ) -> Result<Value, PluginFault> {
         let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-        let mut deleted = vec![];
+        let mut deleted = BTreeSet::new();
         let mut skipped = 0;
         for (j, _) in &self.jobs {
             if wanted.contains(j.id.as_str()) {
                 if j.active() || j.actions_pending() {
                     skipped += 1;
                 } else {
-                    deleted.push(j.id.clone());
+                    deleted.insert(j.id.clone());
                 }
             }
         }
-        if deleted.is_empty() {
-            return Ok(json!({"deleted":0,"skipped":skipped}));
-        }
-        self.control.job_ids.retain(|id| !deleted.contains(id));
-        self.save(host).await?;
-        for id in &deleted {
-            host::state_delete(host, "jobs", id).await?;
-        }
-        self.jobs.retain(|(j, _)| !deleted.contains(&j.id));
-        self.publish(None);
+        self.remove_jobs(host, &deleted).await?;
         Ok(json!({"deleted":deleted.len(),"skipped":skipped}))
-    }
-    async fn prune(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        // 每个账户只保留最近 N 条记录（活动任务计入条数但不会被删除）；
-        // 另有总容量上限，存储预算仍是宿主的最终约束。
-        let keep = self.control.config.retention_per_account.max(1) as usize;
-        let mut order: Vec<usize> = (0..self.jobs.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.jobs[i].0.created_at));
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut expired = BTreeSet::new();
-        for &i in &order {
-            let n = seen.entry(self.jobs[i].0.account_id.as_str()).or_insert(0);
-            *n += 1;
-            if *n > keep {
-                expired.insert(i);
-            }
-        }
-        let mut bytes: usize = self
-            .jobs
-            .iter()
-            .map(|(j, _)| serde_json::to_vec(j).unwrap().len())
-            .sum();
-        let mut removed = vec![];
-        // Oldest first so the byte cap also drops the oldest records.
-        for &i in order.iter().rev() {
-            let j = &self.jobs[i].0;
-            if j.active() || j.actions_pending() {
-                continue;
-            }
-            if expired.contains(&i) || bytes > 12 * 1024 * 1024 {
-                bytes = bytes.saturating_sub(serde_json::to_vec(j).unwrap().len());
-                removed.push(j.id.clone());
-            }
-        }
-        if !removed.is_empty() {
-            self.control.job_ids.retain(|id| !removed.contains(id));
-            self.save(host).await?;
-            for id in &removed {
-                host::state_delete(host, "jobs", id).await?;
-            }
-            self.jobs.retain(|(j, _)| !removed.contains(&j.id));
-            self.publish(None);
-        }
-        Ok(())
     }
     async fn gc_banks(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         let builtin = banks::builtin().hash;
@@ -2011,6 +1949,7 @@ impl Manager {
             let Some(account) = account.filter(|a| {
                 a.enabled
                     && a.supported
+                    && !a.schedule_blocked()
                     && match record.origin {
                         TriggerOrigin::Passive(_) => {
                             passive.is_some_and(|p| a.matches_scope(&p.plans, &p.groups))
@@ -2132,7 +2071,7 @@ impl Manager {
             .unwrap_or_default()
     }
     fn concurrency(&self) -> usize {
-        self.control.config.max_concurrency.max(1) as usize
+        self.dispatch.limit(&self.control.config)
     }
     /// Leave room at the end of the callback to persist every result in a
     /// parallel wave before the host cancels the maintenance RPC. Larger waves
@@ -2515,17 +2454,23 @@ impl Manager {
         let Some(outcome) = self.jobs[i].0.pending_outcome.clone() else {
             return Ok(false);
         };
-        if self.progress.is_cancelled(&self.jobs[i].0.id) {
+        let blocked = outcome.diagnostics.kind == "schedule_blocked";
+        if blocked || self.progress.is_cancelled(&self.jobs[i].0.id) {
+            let reason = if blocked {
+                "非当班或班次额度达限，已跳过检测"
+            } else {
+                "管理员取消检测"
+            };
             self.jobs[i].0.attempts.push(Attempt {
                 request_id: outcome.request_id,
                 at: outcome.at,
-                error: Some("管理员取消检测".into()),
+                error: Some(reason.into()),
                 diagnostics: Some(outcome.diagnostics),
             });
             self.jobs[i].0.pending_probe = false;
             self.jobs[i]
                 .0
-                .finish("cancelled", "inconclusive", "管理员取消检测", now());
+                .finish("cancelled", "inconclusive", reason, now());
             return self.save_probe_job(host, i).await.map(|()| false);
         }
         let j = &self.jobs[i].0;
@@ -2561,6 +2506,19 @@ impl Manager {
             }
         } else {
             (None, outcome.error)
+        };
+        let retry_ms = if j.config.adaptive_concurrency {
+            if self.control.config.key_id == j.config.key_id {
+                self.dispatch.observe(
+                    &self.control.config,
+                    &outcome.diagnostics,
+                    error.is_none(),
+                    now(),
+                );
+            }
+            crate::dispatch::retry_ms(&outcome.diagnostics, j.config.retry_delay_seconds, &j.id)
+        } else {
+            u64::from(j.config.retry_delay_seconds) * 1000
         };
         let j = &mut self.jobs[i].0;
         // 请求拒绝也遵循用户配置的重试预算；本地无法持久化的回答仍直接终止。
@@ -2661,7 +2619,7 @@ impl Manager {
                 j.round_attempts,
                 j.config.failure_retries
             );
-            j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
+            j.next_at = now().saturating_add(retry_ms);
             self.progress
                 .phase(&j.id, "waiting_retry", json!({"nextAt":j.next_at}));
             sampled = false;

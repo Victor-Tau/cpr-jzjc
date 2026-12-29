@@ -5,7 +5,7 @@ use super::Sequence;
 use super::features::{hellinger_feature, ordered_block_feature, positional_features};
 
 const POSITIONAL_WEIGHTS: [f64; 4] = [0.6, 0.15, 0.125, 0.125];
-/// 99.5% quantiles over reference three-answer groups; see `SEQUENCE_LIMITS` in `shared/shared-detector.ts`.
+/// Sequence shape gate; see `SEQUENCE_LIMITS` in `shared/shared-detector.ts`.
 const AUTOCORRELATION_LIMIT: f64 = -0.23;
 const SMALL_STEP_SHARE_LIMIT: f64 = 0.05;
 const NEARBY_PAIR_SHARE_LIMIT: f64 = 0.07;
@@ -233,7 +233,7 @@ fn nearby_pair_share(numbers: &[u32]) -> f64 {
     close as f64 / pairs as f64
 }
 
-pub(crate) fn sequence_shape(numbers: &[Vec<u32>]) -> Sequence {
+pub(crate) fn sequence_shape(numbers: &[Vec<u32>], rerank: bool) -> Sequence {
     let (autocorrelations, small_steps): (Vec<f64>, Vec<f64>) = numbers
         .iter()
         .map(|n| {
@@ -257,6 +257,7 @@ pub(crate) fn sequence_shape(numbers: &[Vec<u32>]) -> Sequence {
         small_step_share,
         model_like: autocorrelation <= AUTOCORRELATION_LIMIT
             || small_step_share <= SMALL_STEP_SHARE_LIMIT
-            || median(&numbers.iter().map(|n| nearby_pair_share(n)).collect::<Vec<_>>()) <= NEARBY_PAIR_SHARE_LIMIT,
+            || median(&numbers.iter().map(|n| nearby_pair_share(n)).collect::<Vec<_>>())
+                <= if rerank { 0.08 } else { NEARBY_PAIR_SHARE_LIMIT },
     }
 }

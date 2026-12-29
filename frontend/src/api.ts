@@ -1,5 +1,8 @@
 import type { PassiveStatus, Account, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
 
+export class HostTimeout extends Error {}
+export interface AccountCursor { sync: string; refresh?: boolean; rows: Account[]; offset: number; limit: 50 | 10 }
+
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
   if (!host || host.version !== 2) throw new Error('请从 Codex Proxy RS 的插件页面打开')
@@ -16,6 +19,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
       let value: any
       try { value = JSON.parse(new TextDecoder().decode(reply.body)) } catch { throw new Error('插件响应格式无效') }
       if (reply.status === 409 && value?.error?.code === 'pagination_changed' && method === 'GET') break
+      if (reply.status === 504 && value?.error?.code === 'host_timeout') throw new HostTimeout(value.error.message)
       if (reply.status < 200 || reply.status >= 300) throw new Error(value?.error?.message || `请求失败（HTTP ${reply.status}）`)
       const page = value.pagination
       if (!page) {
@@ -46,18 +50,36 @@ export const api = {
   passive: () => request<PassiveStatus>('GET', 'api/passive'),
   resetPassive: (accountId: string, requestId: string) => request<{ok:boolean}>('POST', 'api/passive/reset', {accountId, requestId}),
   bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
-  accounts: async () => {
-    const accounts: Account[] = []; let offset: number | null = 0
-    while (offset !== null) {
-      const page: { accounts: Account[]; nextOffset: number | null } = await request('GET', `api/accounts?offset=${offset}`)
-      accounts.push(...page.accounts)
-      if (page.nextOffset !== null && page.nextOffset <= offset) throw new Error('账户分页未前进，请刷新')
-      offset = page.nextOffset
+  accounts: async (cursor: AccountCursor, onPage?: (accounts:Account[])=>void, active=()=>true) => {
+    let syncedAt: number | undefined
+    const seen = new Set(cursor.rows.map(row=>row.id))
+    while (active()) {
+      const { offset, limit } = cursor
+      let page: { accounts: Account[]; nextOffset: number | null; syncedAt?: number }
+      try {
+        page = await request('GET', `api/accounts?offset=${offset}&limit=${limit}${cursor.sync ? '&sync='+encodeURIComponent(cursor.sync) : ''}${cursor.refresh && offset === 0 ? '&refresh=1' : ''}`)
+      } catch (err) {
+        if (!(err instanceof HostTimeout) || limit !== 50) throw err
+        // Keep the absolute offset; switch once per load, not once per page.
+        cursor.limit = 10
+        await new Promise(resolve=>setTimeout(resolve, 500))
+        continue
+      }
+      if (!active()) break
+      if (page.nextOffset !== null && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset || page.nextOffset !== offset + page.accounts.length)) throw new Error('账户分页未前进，请刷新')
+      for (const a of page.accounts) {
+        if (seen.has(a.id)) throw new Error('账户列表发生变化，请刷新后重试')
+        seen.add(a.id)
+      }
+      cursor.rows.push(...page.accounts)
+      cursor.offset = cursor.rows.length
+      if (page.nextOffset === null) { syncedAt=page.syncedAt; break }
+      onPage?.(cursor.rows.slice())
     }
-    return { accounts }
+    return { accounts:cursor.rows, syncedAt }
   },
   models: (key: string) => request<{ models: string[] }>('GET', `api/models?keyId=${encodeURIComponent(key)}`),
-  progress: (since?: string) => request<{ revision: string; changed: boolean; dispatchReady?: boolean; jobs: Job[] | null; scheduleStates?: ScheduleStates; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}`}`),
+  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?: boolean; dispatchReady?: boolean; jobs: Job[] | null; scheduleStates?: ScheduleStates; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?delta=1&since=${encodeURIComponent(since)}`}`),
   jobs: () => request<{ jobs: Job[]; banks: Banks; scheduleStates?: ScheduleStates; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', 'api/jobs'),
   report: (id: string) => request<Report>('GET', `api/report?id=${encodeURIComponent(id)}`),
   save: (config: Config, revision: number) => request<{ revision: number; config: Config }>('POST', 'api/config', { config, revision }),

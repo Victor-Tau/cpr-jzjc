@@ -15,7 +15,7 @@ import { normalGroups } from './schedules'
 import Settings from './components/Settings.vue'
 import TriggerDetails from './components/TriggerDetails.vue'
 import ToastRegion from './components/ToastRegion.vue'
-import { api, active, date, percent, status, statusLabels, verdict } from './api'
+import { type AccountCursor, HostTimeout, api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
 import { useVisibleArea } from './visible-area'
 import { detectionMethodLabels, detectionMethodsOf, detectionModel, usesDetectionMethod } from './types'
@@ -77,16 +77,35 @@ const plans = computed(() => [{ value:'',label:'全部订阅' }, ...Array.from(n
 const groups = computed(() => [{ value:'',label:'全部分组' }, {value:'__ungrouped__',label:'未分组'}, ...Array.from(new Map(accounts.value.flatMap(a => a.groups).map(g => [g.id,g])).values()).map(g => ({value:g.id,label:g.name}))])
 const statuses = computed(() => [{value:'',label:'全部账户状态'},{value:'disabled',label:'已停用'},...Array.from(new Set(accounts.value.map(a => a.status))).map(s => ({ value:s,label:statusLabels[s] || s }))])
 const accountTone = (a: Account): Tone => !a.enabled ? 'neutral' : ({ normal:'success', error:'danger', quota_paused:'warning', quota_exhausted:'warning', rate_limited:'warning' } as Record<string,Tone>)[a.status] || 'info'
-const latest = computed(() => { const result = new Map<string, Job>(); for (const job of jobs.value) if (!result.has(job.accountId)) result.set(job.accountId, job); return result })
-const jobOf = (a: Account) => latest.value.get(a.id)
-const canDetect = (a: Account) => !!config.value && a.enabled && a.supported && !processingAccounts.value.has(a.id)
+const duties: Record<string,string> = { onDuty:'当班', offDuty:'非当班', quotaReached:'班次达限' }
+const dutyFilter = ref('')
+const dutyOptions = [{value:'',label:'全部排班'}, ...Object.entries(duties).map(([value,label])=>({value,label})), {value:'none',label:'无排班信息'}]
+const dutyAllowed = (a: Account) => a.scheduleDuty !== 'offDuty' && a.scheduleDuty !== 'quotaReached'
+const accountJobs = computed(() => {
+  const result = new Map<string,Job[]>()
+  for (const job of jobs.value) {
+    const rows = result.get(job.accountId)
+    if (rows) rows.push(job)
+    else result.set(job.accountId, [job])
+  }
+  return result
+})
+const jobOf = (a: Account) => accountJobs.value.get(a.id)?.[0]
+const conclusion = (a: Account) => {
+  const job = jobOf(a)
+  return job && active(job) ? accountJobs.value.get(a.id)?.find(j=>resultCategory(j)!=='other') : job
+}
+const trend = (a: Account) => accountJobs.value.get(a.id)?.filter(j=>!active(j)).slice(0,10).reverse() ?? []
+const trendTitle = (job: Job) => date(job.finishedAt || job.createdAt) + ' · ' + verdict(shownVerdict(job))
+const canDetect = (a: Account) => !!config.value && dutyAllowed(a) && a.enabled && a.supported && !processingAccounts.value.has(a.id)
 const filtered = computed(() => accounts.value.filter(a => {
-  const j = jobOf(a)
+  const j = conclusion(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
+    && (!dutyFilter.value || (a.scheduleDuty || 'none') === dutyFilter.value)
     && (!state.value || (state.value === 'disabled' ? !a.enabled : a.enabled && a.status === state.value))
     && (!group.value || (group.value === '__ungrouped__' ? !a.groups.length : a.groups.some(g => g.id === group.value)))
     && (!search.value.trim() || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
-    && (!queueOnly.value || jobs.value.some(j => j.accountId === a.id && active(j)))
+    && (!queueOnly.value || accountJobs.value.get(a.id)?.some(active))
     && (!resultFilter.value || (a.supported ? resultCategory(j) : 'other') === resultFilter.value)
 }))
 const accountSort = ref<TableSort>()
@@ -134,17 +153,17 @@ const passiveJobs = computed(() => jobs.value.filter(j => j.source === 'passive'
 const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_code' && active(j)).length)
 const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
 const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value], ['被动触发', passiveJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
-const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported).length)
+const detectable = computed(() => accounts.value.filter(a => dutyAllowed(a) && a.enabled && a.supported).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
-const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'degraded').length)
-const noMatchCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'no_match').length)
+const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(conclusion(a)) === 'degraded').length)
+const noMatchCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(conclusion(a)) === 'no_match').length)
 const untestedCount = computed(() => accounts.value.filter(a => a.supported && !jobOf(a)).length)
 const listMode = computed(() => queueOnly.value ? 'queue' : resultFilter.value === 'degraded' ? 'degraded' : resultFilter.value ? '' : 'all')
-const filtersActive = computed(() => !!(search.value.trim() || plan.value || state.value || group.value || resultFilter.value || queueOnly.value))
-function clearFilters() { search.value=''; plan.value=''; state.value=''; group.value=''; resultFilter.value=''; queueOnly.value=false }
+const filtersActive = computed(() => !!(search.value.trim() || dutyFilter.value || plan.value || state.value || group.value || resultFilter.value || queueOnly.value))
+function clearFilters() { dutyFilter.value=''; search.value=''; plan.value=''; state.value=''; group.value=''; resultFilter.value=''; queueOnly.value=false }
 const historyFiltersActive = computed(() => !!(historySearch.value.trim() || historyVerdict.value || historyPlan.value))
 function clearHistoryFilters() { historySearch.value=''; historyVerdict.value=''; historyPlan.value='' }
-const firstLoad = computed(() => accountsLoading.value && !accountsReady.value)
+const firstLoad = computed(() => accountsLoading.value && !accountsReady.value && !accounts.value.length)
 const enabledPlans = computed(() => config.value?.schedules?.filter(p => p.schedule.enabled) ?? [])
 const firstPlan = computed(() => enabledPlans.value.find(p => scheduleStates.value[p.id]?.nextDue === nextDue.value) ?? enabledPlans.value[0])
 const autoEnabled = computed(() => !!enabledPlans.value.length || !!config.value?.schedule.enabled)
@@ -205,7 +224,7 @@ const selectedHistory = computed(() => jobs.value.filter(j => historySelected.va
 const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => historySelected.value.includes(j.id)))
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
-watch([search,plan,state,group,resultFilter,queueOnly,pageSize,accountSort], () => { page.value=1 })
+watch([search,plan,dutyFilter,state,group,resultFilter,queueOnly,pageSize,accountSort], () => { page.value=1 })
 watch([historySearch,historyVerdict,historyPlan,historySize], () => { historyPage.value=1 })
 watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.length/pageSize.value))) })
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
@@ -376,7 +395,10 @@ async function refreshProgress(epoch: number) {
   if (r.dispatchReady) void dispatchQueue()
   if (!r.changed || !r.jobs) return
   const previousActions=new Map(jobs.value.map(j=>[j.id,j]))
-  jobs.value=r.jobs
+  if (r.delta) {
+    const changes = new Map(r.jobs.map(j=>[j.id,j]))
+    jobs.value = jobs.value.map(j=>changes.get(j.id) ?? j)
+  } else jobs.value=r.jobs
   if (r.jobs.some(j=>{
     const prev=previousActions.get(j.id)
     return (j.triggerGroupVerified && !prev?.triggerGroupVerified)
@@ -426,23 +448,35 @@ async function poll() {
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
 // 首屏、手动刷新、任务状态变化和移组核对都只允许最新一次读取更新页面。
-async function loadAccounts(mode: 'refresh' | 'verify' = 'refresh') {
+const pausedSync = ref<AccountCursor>()
+const syncedAt = ref<number>()
+async function loadAccounts(mode: 'initial' | 'refresh' | 'verify' | 'resume' = 'refresh') {
   const epoch = ++accountsEpoch
+  const current = () => !disposed && epoch === accountsEpoch
+  const cursor: AccountCursor = mode === 'resume' && pausedSync.value
+    ? pausedSync.value : { rows:[], offset:0, limit:50, sync:createRequestId(), refresh:mode !== 'initial' }
+  pausedSync.value = undefined
   accountsLoading.value = true
   accountsError.value = ''
   try {
-    const { accounts: rows } = await api.accounts()
-    if (!disposed && epoch === accountsEpoch) {
-      accounts.value = rows
+    const result = await api.accounts(cursor, rows => {
+      if (!accountsReady.value && current()) accounts.value = rows
+    }, current)
+    if (current()) {
+      accounts.value = result.accounts
       accountsReady.value = true
+      syncedAt.value = result.syncedAt
     }
-    return rows
+    return result.accounts
   } catch (e) {
     if (mode === 'verify') throw e
-    if (!disposed && epoch === accountsEpoch) accountsError.value = (e as Error).message
+    if (current()) {
+      if (e instanceof HostTimeout) pausedSync.value = cursor
+      accountsError.value = (e as Error).message
+    }
     return []
   } finally {
-    if (epoch === accountsEpoch) accountsLoading.value = false
+    if (current()) accountsLoading.value = false
   }
 }
 async function action(fn: () => Promise<void>, key = '') { if(busy.value) return; busy.value=true; pending.value=key; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; pending.value=''; schedulePoll(0) } }
@@ -492,7 +526,7 @@ async function submit() {
     confirmOpen.value=false
     selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
     await refreshJobs()
-    notice.value=skipped ? `已提交 ${submitted.length} 个账户，跳过 ${skipped} 个已有任务的账户。` : '检测任务已保存，已请求立即执行。'
+    notice.value=skipped ? `已提交 ${submitted.length} 个账户，跳过 ${skipped} 个已有任务或排班不可用的账户。` : '检测任务已保存，已请求立即执行。'
   }, 'submit')
 }
 async function save(c: Config) {
@@ -645,7 +679,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', visibilityChanged)
   clockTimer = setInterval(() => { clock.value = Date.now() }, 1000)
   void loadConfig()
-  void loadAccounts()
+  void loadAccounts('initial')
 })
 onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
@@ -670,6 +704,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     <p v-if="firstLoad" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户列表…</p>
     <div v-if="accountsError" class="notice review-actions tone-warning" role="alert">
       <span>读取账户列表失败。{{ accountsError }}</span>
+      <ZButton v-if="pausedSync" size="small" @click="loadAccounts('resume')">继续加载（已读取 {{ pausedSync.offset }}）</ZButton>
       <ZButton size="small" @click="loadAccounts()">重试读取账户</ZButton>
     </div>
     <p v-if="progressError" class="notice tone-warning" role="status">任务进度刷新失败，将自动重试。{{ progressError }}</p>
@@ -733,12 +768,22 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       <section class="panel list-panel">
         <div class="list-toolbar">
           <div class="list-filters">
-            <ZInput v-model="search" class="list-search" placeholder="搜索名称、邮箱或账户ID" clearable aria-label="搜索账户"><template #prefix><Search :size="15" /></template></ZInput>
+            <ZInput v-model="search" class="list-search" placeholder="名称、邮箱或 ID" clearable aria-label="搜索账户"><template #prefix><Search :size="15" /></template></ZInput>
             <ZSelect v-model="plan" class="list-filter" :options="plans" aria-label="订阅类型筛选" />
             <ZSelect v-model="state" class="list-filter" :options="statuses" aria-label="账户状态筛选" />
             <ZSelect v-model="group" class="list-filter" :options="groups" aria-label="账户分组筛选" />
+            <ZSelect v-if="dutyFilter || accounts.some(a=>a.scheduleDuty)" v-model="dutyFilter" class="list-filter" :options="dutyOptions" aria-label="排班筛选" />
             <ZSelect v-model="resultFilter" class="list-filter" :options="resultOptions" aria-label="检测结果筛选" @change="queueOnly=false" />
           </div>
+          <Transition name="ui-reveal"><div v-if="activeJobs" class="queue-bar" role="region" aria-label="检测队列">
+            <span class="queue-text"><Activity :size="15" aria-hidden="true" /><span>队列中 <b class="tabular">{{ activeJobs }}</b> 个检测任务</span><span class="queue-parts">{{ queueBreakdown }}</span></span>
+            <span class="queue-actions">
+              <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
+              <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
+              <ZButton v-if="passiveJobs" size="small" :disabled="busy" :loading="pending==='cancel:passive'" @click="cancel(undefined,'passive')"><template #icon><Square :size="12" /></template>停止被动触发队列</ZButton>
+              <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
+            </span>
+          </div></Transition>
           <div class="list-actions">
             <Transition name="ui-reveal"><div v-if="selectedAccounts.length > 1" class="move-actions" role="group" aria-label="批量移组">
               <ZButton v-for="option in moveOptions" :key="option.group" size="small" :class="option.group"
@@ -751,6 +796,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div>
         <div class="selection-bar" :class="{ 'has-selection': selectedAccounts.length }">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
+          <small v-if="accountsLoading && !firstLoad" class="cell-sub">同步中…</small>
+          <small v-else-if="syncedAt" class="cell-sub" :title="date(syncedAt)">上次同步 {{ new Date(syncedAt).toLocaleTimeString() }}</small>
           <span class="selection-count">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
           <ZButton v-if="selected.length" size="small" variant="text" :disabled="busy" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
@@ -772,7 +819,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
               <span v-if="!row.groups.length" class="cell-empty">未分组</span>
             </div>
           </template>
-          <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span></template>
+          <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span>
+            <div v-if="row.scheduleDuty" class="cell-sub">{{ duties[row.scheduleDuty] || '排班未知' }}</div>
+          </template>
           <template #result="{row}">
             <span v-if="!row.supported" class="cell-empty">暂不支持此提供方</span>
             <div v-else-if="jobOf(row)" class="cell-stack">
@@ -781,6 +830,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
                 <span v-if="(jobOf(row)!.detectionMethod ?? 'fingerprint') !== 'fingerprint' || (jobOf(row)!.detectionMethods?.length ?? 0) > 1" class="cell-method">{{ (jobOf(row)!.detectionMethods ?? [jobOf(row)!.detectionMethod ?? 'fingerprint']).map(m => detectionMethodLabels[m]).join(' → ') }}</span>
                 <span v-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
+              <span v-if="active(jobOf(row)!) && conclusion(row)" class="cell-sub">上次结论 · {{ verdict(conclusion(row)!.verdict) }}</span>
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
             </div>
             <span v-else class="cell-empty">尚未检测</span>
@@ -788,6 +838,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #time="{row}">
             <div v-if="jobOf(row)" class="cell-stack">
               <time class="cell-time tabular" :title="date(jobOf(row)!.finishedAt || jobOf(row)!.createdAt)">{{ when(jobOf(row)!.finishedAt || jobOf(row)!.createdAt) }}</time>
+              <div v-if="trend(row).length > 1" class="account-trend" role="group" aria-label="最近检测记录，右侧最新">
+                <button v-for="item in trend(row)" :key="item.id" type="button" :class="resultCategory(item)" :disabled="busy" :title="trendTitle(item)" :aria-label="trendTitle(item)" @click.stop="openReport(item.id)" />
+              </div>
               <span class="detection-source" :class="`src-${jobOf(row)!.source}`" :title="sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name)">{{ sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name) }}</span>
             </div>
             <span v-else class="cell-empty">—</span>
@@ -803,15 +856,6 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </template>
         </ZTable>
         <div class="list-footer"><ZPagination v-model:current-page="page" v-model:page-size="pageSize" :total="filtered.length" :page-sizes="[10,20,50,100]" /></div>
-        <Transition name="ui-reveal"><div v-if="activeJobs" class="queue-bar" role="region" aria-label="检测队列">
-          <span class="queue-text"><Activity :size="15" aria-hidden="true" /><span>队列中 <b class="tabular">{{ activeJobs }}</b> 个检测任务</span><span class="queue-parts">{{ queueBreakdown }}</span></span>
-          <span class="queue-actions">
-            <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
-            <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
-            <ZButton v-if="passiveJobs" size="small" :disabled="busy" :loading="pending==='cancel:passive'" @click="cancel(undefined,'passive')"><template #icon><Square :size="12" /></template>停止被动触发队列</ZButton>
-            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
-          </span>
-        </div></Transition>
       </section>
     </div>
 
