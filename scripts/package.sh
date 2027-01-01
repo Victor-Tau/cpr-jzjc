@@ -30,6 +30,8 @@ else
   echo "cargo-zigbuild is required, or set CPR_NATIVE_BUILD=1 on a native target host" >&2
   exit 2
 fi
-cpr-plugin package --manifest plugin.json --binary "backend/target/$target/release/modeltrace-health" --target "$target" --resource-map web=frontend/dist --output-dir dist
+inputs=(--manifest plugin.json --binary "backend/target/$target/release/modeltrace-health" --target "$target" --resource-map web=frontend/dist)
+cpr-plugin check "${inputs[@]}" --json
+cpr-plugin package "${inputs[@]}" --output-dir dist
 task_version="$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')"
 python3 scripts/verify_artifact.py "dist/personal.modeltrace-health-${task_version}-${target}.tar.gz" "$target"

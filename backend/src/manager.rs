@@ -1575,6 +1575,14 @@ impl Manager {
                 if self.remaining() < std::time::Duration::from_secs(6) {
                     break;
                 }
+                // Older packages could schedule a disable on an ambiguous rejection.
+                if !self.jobs[i].0.can_disable() {
+                    let job = &mut self.jobs[i].0;
+                    job.disable_state = "cancelled".into();
+                    job.message = "旧版拒绝记录无法确认账户认证失效，已取消停用".into();
+                    self.save_job(host, i).await?;
+                    continue;
+                }
                 self.disable_before(
                     host,
                     i,
@@ -1687,19 +1695,44 @@ impl Manager {
     async fn probe_ready<'a>(
         mut state: MutexGuard<'a, Self>,
         host: &HostClient,
-        ready: Vec<usize>,
+        mut ready: Vec<usize>,
         visited: &mut BTreeSet<String>,
     ) -> Result<(MutexGuard<'a, Self>, bool), PluginFault> {
-        let limit = state.concurrency().min(ready.len());
-        let reserve = state.effective_reserve(Self::finish_reserve(limit));
+        let mut limit = state.concurrency().min(ready.len());
+        let adaptive = state.control.config.adaptive_concurrency && limit > 1;
+        // Refresh between bounded batches while still allowing slot refills.
+        // At most 32 accounts + 32 Keys, below the SDK limit of 200 IDs.
+        if adaptive {
+            ready.truncate(2 * limit);
+        }
         let manager = MutexGuard::mutex(&state);
         let live = Arc::new(());
         state.live_wave = Arc::downgrade(&live);
         // A reload can rebuild the jobs vector while the lock is released.
-        let candidates: Vec<_> = ready
-            .into_iter()
-            .map(|i| state.jobs[i].0.id.clone())
-            .collect();
+        let candidates: Vec<_> = ready.iter().map(|&i| state.jobs[i].0.id.clone()).collect();
+        if adaptive {
+            let mut query = gateway_plugin_sdk::call::queues::QueueQuery::default();
+            for i in ready {
+                let job = &state.jobs[i].0;
+                if !query.account_ids.contains(&job.account_id) {
+                    query.account_ids.push(job.account_id.clone());
+                }
+                if !query.client_key_ids.contains(&job.config.key_id) {
+                    query.client_key_ids.push(job.config.key_id.clone());
+                }
+            }
+            drop(state);
+            if let Ok(Ok(snapshot)) =
+                tokio::time::timeout(Duration::from_millis(350), host.queues().snapshot(query))
+                    .await
+            {
+                limit = crate::dispatch::queue_limit(limit, &snapshot);
+            }
+            state = manager.lock().await;
+            state.load(host).await?;
+            limit = limit.min(state.concurrency());
+        }
+        let reserve = state.effective_reserve(Self::finish_reserve(limit));
         let mut candidates = candidates.into_iter();
         let mut probes = JoinSet::new();
         let mut deferred = false;
@@ -2607,7 +2640,9 @@ impl Manager {
                 .attempts
                 .last()
                 .and_then(|a| a.diagnostics.as_ref())
-                .is_some_and(|d| d.kind == "request_rejected")
+                .is_some_and(|d| {
+                    matches!(d.kind.as_str(), "request_rejected" | "account_auth_failed")
+                })
             {
                 j.message.push_str("；保留账户调度，等待下次自动检测");
             }

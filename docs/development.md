@@ -39,6 +39,12 @@ pnpm --dir frontend install --frozen-lockfile
 
 Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml` 固定。SDK 的确切提交见 `backend/Cargo.toml`，lm-detector 来源与内置数据摘要见 `vendor/lmfpd/SOURCE.json`。包使用 `trustedProcess`，管理页面应从 CPR 中打开，以获得宿主提供的桥接接口。
 
+## CPR 接口
+
+v3.9.0 固定 [CPR 3.72.0-rc.2](https://github.com/zyycn/codex-proxy-rs/commit/3ba32a0be4d941e073207a4a6a8064304f83c9de)。scheduler v6 返回空规则委托。RPC v9 的分片协商与重组由官方 SDK 负责，协议模拟器同时覆盖开启与关闭分片的会话。状态、账户、Key、模型流和 HTTP 回调使用 SDK 类型化接口。
+
+打包脚本对两种架构使用相同输入先执行 `cpr-plugin check --json`，再执行 `package`。静态检查不验证运行时注册或 ELF 架构，另由 `scripts/verify_artifact.py` 验证。升级脚本用各自清单的 scheduler 和 middleware 版本启动新旧进程。
+
 ## 自动构建与发布
 
 [GitHub Actions 工作流](../.github/workflows/build.yml) 在每次 PR、主分支更新和手动触发时，以独立原生 runner 验证 x86_64、ARM64。两个任务都在 Python 3.11.17 / Debian 12 容器内运行，避免原生链接引入高于 glibc 2.36 的依赖。

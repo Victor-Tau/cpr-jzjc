@@ -181,15 +181,14 @@ async fn handle(
     }
 
     if route == ("GET", "api/models") {
-        let models: gateway_plugin_sdk::call::host::ModelListResult = host::meta(
-            h,
-            "host.models.list",
-            json!({
-                "client_key_id":query(&call.request, "keyId"), "protocol":"openai",
-                "client_version":concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"))
-            }),
-        )
-        .await?;
+        let models = h
+            .models()
+            .list(gateway_plugin_sdk::call::host::ModelListRequest {
+                client_key_id: query(&call.request, "keyId"),
+                protocol: "openai".into(),
+                client_version: concat!("modeltrace-health/", env!("CARGO_PKG_VERSION")).into(),
+            })
+            .await?;
         return Ok(json!({"models": models.models}));
     }
 
@@ -585,7 +584,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // observations can only enqueue tests, never exclude candidates.
         .on(methods::SCHEDULE_ACCOUNT, |_| async {
             Ok(TypedReply::new(
-                gateway_plugin_sdk::call::policy::AccountScheduleDecision::Delegate,
+                gateway_plugin_sdk::call::policy::AccountScheduleDecision::Delegate {
+                    rules: vec![],
+                },
             ))
         })?
         .on(methods::OBSERVE, move |call| {

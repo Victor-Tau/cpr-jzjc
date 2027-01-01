@@ -1,5 +1,24 @@
 //! Adaptive request window and backoff, adapted from manyou116/cpr-jzjc.
 use crate::domain::{Config, ProbeDiagnostics};
+use gateway_plugin_sdk::call::queues::QueueSnapshot;
+
+/// A snapshot is advisory, never an admission decision. Account pools and
+/// Key counts can describe the same traffic, so do not sum them.
+pub fn queue_limit(limit: usize, snapshot: &QueueSnapshot) -> usize {
+    let mut high_load = false;
+    for counts in snapshot.client_keys.iter().map(|key| key.counts).chain(
+        snapshot
+            .accounts
+            .iter()
+            .flat_map(|a| [a.ordinary, a.reserved]),
+    ) {
+        if counts.waiting.is_some_and(|n| n > 0) {
+            return 1;
+        }
+        high_load |= counts.in_flight.is_some_and(|n| n >= limit);
+    }
+    if high_load { (limit / 2).max(1) } else { limit }
+}
 
 #[derive(Default)]
 pub struct Dispatch {
@@ -44,19 +63,21 @@ impl Dispatch {
 }
 
 fn congested(d: &ProbeDiagnostics) -> bool {
-    matches!(d.kind.as_str(), "request_timeout" | "host_budget_timeout")
-        || d.failure.as_ref().is_some_and(|f| {
-            matches!(f.http_status, Some(429 | 503))
-                || matches!(
-                    f.code.as_deref(),
-                    Some("server_is_overloaded" | "rate_limit_exceeded" | "rate_limit")
-                )
-                || matches!(
-                    f.classification.as_deref(),
-                    Some("rate_limited" | "upstream_capacity_unavailable")
-                )
-                || f.retry_after_ms.is_some()
-        })
+    matches!(
+        d.kind.as_str(),
+        "request_timeout" | "host_budget_timeout" | "key_limited" | "queue_busy"
+    ) || d.failure.as_ref().is_some_and(|f| {
+        matches!(f.http_status, Some(429 | 503))
+            || matches!(
+                f.code.as_deref(),
+                Some("server_is_overloaded" | "rate_limit_exceeded" | "rate_limit")
+            )
+            || matches!(
+                f.classification.as_deref(),
+                Some("rate_limited" | "upstream_capacity_unavailable")
+            )
+            || f.retry_after_ms.is_some()
+    })
 }
 
 pub fn retry_ms(d: &ProbeDiagnostics, base: u32, id: &str) -> u64 {

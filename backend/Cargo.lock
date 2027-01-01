@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=e110812fe1b6726459ce709ec11e7cb4f59c9643#e110812fe1b6726459ce709ec11e7cb4f59c9643"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=3ba32a0be4d941e073207a4a6a8064304f83c9de#3ba32a0be4d941e073207a4a6a8064304f83c9de"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "modeltrace-health"
-version = "3.8.0"
+version = "3.9.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

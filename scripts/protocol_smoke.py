@@ -68,7 +68,7 @@ def model_reply(count=330):
     return ','.join(str((i*137)%177+1 if i%2==0 else 178+(i*89)%178) for i in range(count))
 
 class Host:
-    def __init__(self, binary=None, state=None, protocol_version=9):
+    def __init__(self, binary=None, state=None, protocol_version=9, call_chunk_bytes=0):
         if binary is None:binary=BINARY
         self.protocol_version=protocol_version
         self.send_lock=threading.Lock();self.timers=[]
@@ -83,6 +83,10 @@ class Host:
         self.groups=[{'id':'group-test','name':'测试组'},{'id':'group-degraded','name':'降智隔离组'}]
         self.memberships=['group-test'];self.move_calls=0;self.fail_move=False;self.ignore_move=False;self.updates=[]
         env=os.environ.copy()
+        self.chunk_bytes=call_chunk_bytes
+        self.hold_continuations=False
+        env.pop('CPR_RPC_CALL_CHUNK_V1',None)
+        if self.chunk_bytes:env['CPR_RPC_CALL_CHUNK_V1']=str(self.chunk_bytes)
         command=[str(binary)]
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
@@ -92,13 +96,15 @@ class Host:
         if 'observer' in declared:
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
         if 'scheduler' in declared:
-            contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
+            contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':declared['scheduler']['version'],'stages':['scheduling']}
         if 'middleware' in declared:
             # Upgrade tests start both the old and the new package with their own contract.
             middleware=declared['middleware']
             contributes['middleware']={'id':'personal.modeltrace-health.middleware',
                                        'version':middleware['version'],'stages':middleware['stages']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
+        if self.chunk_bytes:
+            assert self.read_exact(8)==b'CMX1'+struct.pack('>I',self.chunk_bytes)
         ready,_,_=self.receive();assert ready['type']=='ready',ready
         if protocol_version==9:
             assert ready['protocol_version']==9 and ready['incarnation']=='test-run',ready
@@ -130,18 +136,26 @@ class Host:
         head=raw(meta)
         assert 0<len(head)<=65536
         with self.send_lock:
-            self.process.stdin.write(struct.pack('>IQ',len(head),len(context)+len(encoded)+len(payload))+head+context+encoded+payload)
+            size=self.chunk_bytes if meta['type']=='call' and self.chunk_bytes else max(1,len(payload))
+            # The header still advertises the complete call. Only the payload is split.
+            prefix=struct.pack('>IQ',len(head),len(context)+len(encoded)+len(payload))
+            self.process.stdin.write(prefix+head+context+encoded+payload[:size])
+            if not self.hold_continuations:
+                for offset in range(size,len(payload),size):
+                    self.process.stdin.write(struct.pack('>IQ',0,meta['id'])+payload[offset:offset+size])
             self.process.stdin.flush()
 
+    def read_exact(self,n):
+        out=b''
+        while len(out)<n:
+            if not select.select([self.process.stdout],[],[],max(35,getattr(self,'receive_timeout',35)))[0]:raise AssertionError('Plugin RPC timed out')
+            chunk=os.read(self.process.stdout.fileno(),n-len(out))
+            if not chunk:raise AssertionError('Plugin stopped: '+self.process.stderr.read().decode()[:1000])
+            out+=chunk
+        return out
+
     def receive(self):
-        def read(n):
-            out=b''
-            while len(out)<n:
-                if not select.select([self.process.stdout],[],[],max(35,getattr(self,'receive_timeout',35)))[0]:raise AssertionError('Plugin RPC timed out')
-                chunk=os.read(self.process.stdout.fileno(),n-len(out))
-                if not chunk:raise AssertionError('Plugin stopped: '+self.process.stderr.read().decode()[:1000])
-                out+=chunk
-            return out
+        read=self.read_exact
         while True:
             a,b=struct.unpack('>IQ',read(12))
             assert 0<a<=65536
@@ -266,6 +280,11 @@ class Host:
             self.state[key]={'value':copy.deepcopy(p['value']),'version':version,'schema_version':1};return {'version':version},b''
         if method=='host.state.delete':
             key=(p['namespace'],p['key']);assert self.state[key]['version']==p['expected_version'];del self.state[key];return {'deleted':True},b''
+        if method=='host.data.access.check':
+            q=json.loads(body)
+            assert p=={} and q['upstream_model'] is None and len(q['account_ids'])==1
+            return {},raw(dict(schema_version=1,client_key_id=q['client_key_id'],
+                               accounts=[dict(account_id=a,allowed=True) for a in q['account_ids']]))
         if method=='host.keys.list':return {'keys':[{'id':'key-test','name':'体检计量','enabled':True}],'next_cursor':None},b''
         if method=='host.models.list':return {'models':['gpt-6.1-sol','gpt-5.6-luna']},b''
         if method=='host.auth.get_runtime':
@@ -324,7 +343,10 @@ class Host:
             self.executions.append((p,json.loads(body)))
             assert p['account_id'] in ['acct-test',*[a['id'] for a in self.additional_accounts]] and p['client_key_id']=='key-test'
             assert p['model']==json.loads(body)['model']
-            if self.fail_model:raise SimulatedFault('401 authentication failure secret-do-not-display')
+            if self.fail_model:
+                raise SimulatedFault('401 authentication failure secret-do-not-display',code='upstream',
+                    send_state='sent',http_status=401,details={'kind':'upstream_unavailable',
+                    'provider':{'kind':'unauthorized','code':'token_revoked'}})
             return {'request_id':f'request-{len(self.executions)}','stream':'model-stream'},b''
         if method=='host.model.stream_read':
             if self.model_read_delay:time.sleep(self.model_read_delay)
@@ -505,6 +527,105 @@ class Integration(unittest.TestCase):
         full=h.request('api/progress?delta=1&since='+before)
         self.assertFalse(full.get('delta'))
         self.assertEqual([j['id'] for j in full['jobs']],replay[1:])
+
+    def test_preflight_denied_or_mismatched_never_sends_or_disables(self):
+        h=self.host
+        original=h.callback
+        for case in ['denied','wrong-account','wrong-key','unavailable']:
+            with self.subTest(case=case):
+                self.config(failureRetries=4 if case=='denied' else 0,requestRejectedAction='disable',autoDisable=True)
+                def callback(method,p,body):
+                    if method!='host.data.access.check':return original(method,p,body)
+                    self.assertEqual(json.loads(body),dict(client_key_id='key-test',account_ids=['acct-test'],upstream_model=None))
+                    if case=='unavailable':raise SimulatedFault('secret-do-not-display')
+                    return {},raw(dict(schema_version=1,client_key_id='other' if case=='wrong-key' else 'key-test',
+                        accounts=[dict(account_id='other' if case=='wrong-account' else 'acct-test',allowed=case!='denied')]))
+                h.callback=callback
+                job=h.request('api/submit',{'accountIds':['acct-test'],'requestId':case})['submitted'][0]
+                h.tick()
+                report=h.request('api/report?id='+job)
+                self.assertEqual((report['status'],report['verdict']),('failed','inconclusive'))
+                self.assertEqual(report['attempts'][0]['diagnostics']['kind'],
+                                 'key_access_denied' if case=='denied' else 'key_check_failed')
+                self.assertFalse(h.executions or h.updates)
+                self.assertNotIn('secret-do-not-display',json.dumps(report))
+
+    def test_upgrade_cancels_ambiguous_pending_disable(self):
+        self.config(failureRetries=0,requestRejectedAction='disable')
+        identity=self.submit()
+        self.host.fail_model=True
+        self.host.fail_disable=True
+        self.host.tick()
+        self.host.close()
+        state=copy.deepcopy(self.host.state)
+        job=state['jobs',identity]['value']
+        job.update(disableState='pending',disableError=None)
+        job['attempts'][-1]['diagnostics']['kind']='request_rejected'
+        self.host=Host(state=state)
+        self.addCleanup(self.host.close)
+        self.host.tick()
+        self.assertEqual(self.host.request('api/report?id='+identity)['disableState'],'cancelled')
+        self.host.request('api/retry-disable',{'id':identity},ok=False)
+        self.assertFalse(self.host.updates or self.host.executions)
+        self.assertTrue(self.host.enabled)
+
+    def test_host_rejections_do_not_disable(self):
+        self.config(failureRetries=0,requestRejectedAction='disable',autoDisable=True)
+        h=self.host
+        original=h.callback
+        for index,(details,status,kind) in enumerate([
+                ({'kind':'unauthorized'},401,'request_rejected'),
+                ({'kind':'invalid_request'},400,'request_rejected'),
+                ({'kind':'no_available_provider','diagnostic':{'code':'account_policy_filtered'}},403,'policy_denied'),
+                ({'kind':'upstream_unavailable','diagnostic':{'code':'account_policy_unavailable'}},503,'policy_unavailable'),
+                ({'kind':'budget_exhausted'},403,'budget_exhausted'),
+                ({'kind':'key_concurrency_limited'},429,'key_limited'),
+                ({'kind':'account_pool_quota_exhausted'},429,'quota_exhausted'),
+                ({'kind':'upstream_unavailable','provider':{'kind':'unauthorized','code':'token_revoked'}},401,'request_rejected'),
+                ({},None,'upstream_failure')]):
+            def callback(method,p,body):
+                if method=='host.model.execute_stream':
+                    raise SimulatedFault('401 authentication failure token_revoked secret-do-not-display',
+                                         http_status=status,details=details)
+                return original(method,p,body)
+            h.callback=callback
+            job=h.request('api/submit',{'accountIds':['acct-test'],'requestId':f'reject-{index}'})['submitted'][0]
+            h.tick()
+            report=h.request('api/report?id='+job)
+            self.assertEqual(report['attempts'][0]['diagnostics']['kind'],kind)
+            self.assertEqual(report['disableState'],'none')
+            self.assertNotIn('secret-do-not-display',json.dumps(report))
+            self.assertFalse(h.updates)
+
+    def test_adaptive_queue_pressure_and_fallback(self):
+        h=self.host
+        ids=['acct-test','acct-two']
+        h.additional_accounts=[dict(id=ids[1],name='two',provider='openai',enabled=True,status='normal',groups=[])]
+        original=h.callback
+        h.model_response_delay=0.15
+        for case in ['key','reserved','in-flight','unknown','unavailable','fixed']:
+            self.config(adaptiveConcurrency=case!='fixed',maxConcurrency=2,lowConfidencePercent=0,degradedPercent=100)
+            queries=[]
+            pending=[]
+            def callback(method,p,body):
+                if method=='host.http.dispatch' and p['uri']=='/api/admin/queues':
+                    queries.append(json.loads(body))
+                    if case=='unavailable':raise SimulatedFault('queues unavailable')
+                    unknown=dict(waiting=None,inFlight=None)
+                    data=dict(accounts=[dict(accountId=i,ordinary=unknown,
+                        reserved=dict(waiting=int(case=='reserved'),inFlight=None)) for i in ids],
+                        clientKeys=[dict(clientKeyId='key-test',waiting=int(case=='key'),inFlight=2 if case=='in-flight' else None)])
+                    return dict(status=200,version='HTTP/1.1',headers=[],response=None,session=False,
+                        body=dict(kind='handle',handle=h.stream(raw(dict(code=200,message='OK',data=data))))),b''
+                if method=='host.model.execute_stream':
+                    pending.append(sum(v['value'].get('pendingProbe',False) for (ns,_),v in h.state.items() if ns=='jobs'))
+                return original(method,p,body)
+            h.callback=callback
+            h.request('api/submit',{'accountIds':ids,'requestId':case})
+            h.tick()
+            self.assertEqual(queries,[] if case=='fixed' else [dict(accountIds=ids,clientKeyIds=['key-test'])])
+            self.assertEqual(len(pending),2)
+            self.assertEqual(max(pending),1 if case in ['key','reserved','in-flight'] else 2,case)
 
     def test_adaptive_retry_respects_server_delay(self):
         self.config(adaptiveConcurrency=True,failureRetries=2,retryDelaySeconds=0)
@@ -1205,10 +1326,18 @@ class Integration(unittest.TestCase):
 
     def passive_sample(self,req,top=0.98,transport='websocket',model='gpt-6.3-astra',
                        headers=None,explicit=False,outcome='succeeded',account='acct-test',status=200,skip=False,
-                       completed_operation='generate',account_relation='unknown',credit=256*1024):
+                       completed_operation='generate',account_relation='unknown',credit=256*1024,split=None):
         # Run the actual SDK continuation and stream with source facts and credit.
         request={'model':'client-alias','input':'PRIVATE_PROMPT'}
         if explicit: request['top_p']=0.98
+        if split:
+            request['input']=''
+            offset=raw(request).index(split)
+            request['input']='x'*(self.host.chunk_bytes-offset-2)
+            boundary=self.host.chunk_bytes
+            self.assertEqual(raw(request)[boundary-2:boundary-2+len(split)],split)
+        elif self.host.chunk_bytes:
+            request['input']='x'*1048576
         head=dict(settings_sources={},request_id=req,client_key_id='key-test',account_group_ids=[],
                   mount='attempt',attempt_index=1,operation='generate',protocol='openai',endpoint='/v1/responses',
                   transport='http_sse',provider='openai',model='client-alias',account_id=account,
@@ -1262,6 +1391,35 @@ class Integration(unittest.TestCase):
             self.host.call('observer.observe',dict(event='request_completed',data=event),stage='observation',timeout_ms=1000)
         return self.host.request('api/passive')['accounts']
 
+    def test_chunked_call_interleaves_scheduler_and_cancellation(self):
+        h=Host(call_chunk_bytes=131072)
+        self.addCleanup(h.close)
+        h.hold_continuations=True
+        call=h.start_call('management.handle',dict(method='POST',path='api/config/preview',query='',
+                          content_type='application/json',headers=[]),b' '*1048576)
+        decision=h.call('policy.schedule_account',dict(request_id='small',attempt_index=1,
+                        provider='openai',model='test',candidates=[]),stage='scheduling',timeout_ms=1000)
+        self.assertEqual(decision,({'decision':'delegate','rules':[]},b''))
+        h.send({'type':'cancel','id':call})
+        meta,_,_=h.receive()
+        self.assertEqual((meta['type'],meta['id']),('cancelled',call))
+
+    def test_chunked_call_top_p_on_both_transports(self):
+        self.host=Host(call_chunk_bytes=131072)
+        self.addCleanup(self.host.close)
+        rule=dict(model='custom-model',safety='off',httpTopP=0.98,wsTopP=0.98)
+        self.config(triggerErrorCodes=[],passive=dict(enabled=True,rules=[rule]))
+        for transport in ['http_sse','websocket']:
+            for token in [b'top_p',b'0.98']:
+                got=self.passive_sample(transport+token.decode(),model='custom-model',transport=transport,
+                                        explicit=True,split=token,credit=32)
+                self.assertEqual(got,[])
+        # The simulated completed always carries 1.0. The first created wins.
+        for transport in ['http_sse','websocket']:
+            for top in [0.98,1.0]:
+                got=self.passive_sample(transport+str(top),top=top,model='custom-model',transport=transport,credit=32)
+                self.assertEqual(got[0]['matched'],top==0.98)
+
     def test_rpc_v9_fragmented_passive_stream(self):
         self.config(triggerErrorCodes=[],passive=dict(enabled=True))
         accounts=self.passive_sample('fragmented',credit=32)
@@ -1283,7 +1441,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(a['signals']['responseModel'],'response-alias')
         self.assertFalse({'degraded','lastDegraded','restricted','consecutive'} & a.keys())
         self.assertFalse(sample('next',1.0)[0]['matched'])
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertEqual(self.passive_schedule(),{'decision':'delegate','rules':[]})
         self.assertFalse(self.host.executions or self.host.updates)
         self.host.tick(2)
         jobs=self.host.request('api/jobs')['jobs']
@@ -1301,7 +1459,7 @@ class Integration(unittest.TestCase):
         sample('another')
         self.host.tick()
         self.assertEqual(len(self.host.executions),1)
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertEqual(self.passive_schedule(),{'decision':'delegate','rules':[]})
         self.host.close()
         self.host=Host(state=self.host.state);self.addCleanup(self.host.close)
         self.host.tick()
@@ -1587,7 +1745,7 @@ class Integration(unittest.TestCase):
                   lastDegraded=True,degraded=True,restricted=True,consecutive=5)
         state['passive','slots-0']=dict(value={'acct-test':slot},version=1,schema_version=1)
         self.host=Host(state=state);self.addCleanup(self.host.close)
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertEqual(self.passive_schedule(),{'decision':'delegate','rules':[]})
         passive=self.host.request('api/bootstrap')['config']['passive']
         self.assertFalse(passive['enabled'])
         self.assertEqual(passive['rules'][0]['safety'],'off')
@@ -1599,7 +1757,7 @@ class Integration(unittest.TestCase):
         self.config(passive=dict(passive,enabled=True))
         self.host.tick()
         self.assertFalse(self.host.executions or self.host.updates)
-        self.assertEqual(self.passive_schedule()['decision'],'delegate')
+        self.assertEqual(self.passive_schedule(),{'decision':'delegate','rules':[]})
 
     def test_passive_uses_active_verdict_and_independent_queue(self):
         self.config(triggerErrorCodes=[503],moveBeforeDetection=False,pendingGroupId='group-degraded',
@@ -3683,14 +3841,8 @@ class Integration(unittest.TestCase):
         self.assertNotIn('pendingOutcome',report);self.assertEqual(self.host.disable_calls,0)
 
     def test_revoked_token_is_actionable_with_zero_retries(self):
-        self.config(autoDisable=True,failureRetries=0);identity=self.submit();original=self.host.callback;self.host.fail_model=True
-        def callback(method,p,body):
-            try:return original(method,p,body)
-            except SimulatedFault:
-                if method=='host.model.execute_stream':
-                    raise SimulatedFault('OpenAI upstream failure: kind=unauthorized, status=401, code=token_revoked')
-                raise
-        self.host.callback=callback;self.host.tick(3)
+        self.config(autoDisable=True,failureRetries=0);identity=self.submit();self.host.fail_model=True
+        self.host.tick(3)
         report=self.host.request('api/report?id='+identity)
         self.assertEqual(report['status'],'failed');self.assertIn('刷新凭据或重新授权',report['message'])
         self.assertEqual(len(self.host.executions),1);self.assertEqual(self.host.disable_calls,0)

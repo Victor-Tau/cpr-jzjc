@@ -254,7 +254,8 @@ pub async fn remove(host: &HostClient, bank: &Bank) -> Result<(), PluginFault> {
 }
 async fn fetch(host: &HostClient, url: &str, limit: usize) -> Result<Vec<u8>, PluginFault> {
     let r = host
-        .http(
+        .http()
+        .send(
             HttpRequest {
                 method: "GET".into(),
                 url: url.into(),

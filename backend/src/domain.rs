@@ -1183,7 +1183,7 @@ impl Job {
                 && self.attempts.last().is_some_and(|a| {
                     a.diagnostics
                         .as_ref()
-                        .is_some_and(|d| d.kind == "request_rejected")
+                        .is_some_and(|d| d.kind == "account_auth_failed")
                 }))
     }
     pub fn actions_pending(&self) -> bool {

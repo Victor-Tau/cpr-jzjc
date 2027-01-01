@@ -356,7 +356,7 @@ const snapshot = computed(() => {
     ['检测顺序', methodNames(c)], ['确认复检', c.confirmationMethod ? detectionMethodLabels[c.confirmationMethod] : '不要求'],
     ['请求模型', checkModels(c)],
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
-    ['单次请求超时', `${c.timeoutSeconds} 秒`], ['请求被拒绝后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
+    ['单次请求超时', `${c.timeoutSeconds} 秒`], ['上游账户认证失效且重试耗尽后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
   ] as [string, string | number][]
   if (usesDetectionMethod(c, 'audio')) {
     common.push(['音频样本', 'demo.wav · 10 ms'])

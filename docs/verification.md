@@ -1,3 +1,14 @@
+# v3.9.0 本地验证
+
+使用 [CPR 3.72.0-rc.2 的 SDK 和 CLI](https://github.com/zyycn/codex-proxy-rs/commit/3ba32a0be4d941e073207a4a6a8064304f83c9de)。测试使用实际插件进程、模拟宿主与模拟模型响应，未在生产 CPR 上安装。
+
+- Rust 43 项单元测试、1 项宿主兼容测试、格式检查和 Clippy 通过。清单只接受 3.72.0-rc.2，RPC v9、middleware v7、scheduler v6。
+- x86_64 共通过 192 项 RPC 用例。ARM64 在 QEMU 下通过 9 项专项回归，覆盖分片、调度、主动与被动 `top_p`、队列、Key 预检和停用保护。
+- 协商 128 KiB 分片，测试大请求与短调度请求交错、分片中途取消，以及显式 `top_p` 字段名或数值跨片。模拟 SSE 和 WebSocket 的上游观测，构造 created 与 completed 数值不同的响应，确认被动采样取首个有效值，主动检测优先取 completed。
+- 两个架构均通过 `cpr-plugin check`、安装包摘要、ELF 架构、资源、注册和进程内评分验证。分别使用已发布的 v3.8.0 同架构安装包与本地 v3.9.0 包共享模拟宿主状态，验证设置、计划、下一次执行时间、历史、指纹库和提交幂等性。升级未重复发送模型请求。
+- 预检未授权、回包身份不符或服务异常均未执行模型请求。模拟 Key、调度策略、额度等错误，以及旧版待执行的一般拒绝停用操作，均未停用账户。
+- 前端类型检查、构建、API 测试和 Chromium 界面回归通过。
+
 # v3.8.0 本地验证
 
 本次核对了 CPR [3.70.1 RC1](https://github.com/zyycn/codex-proxy-rs/commit/08c84d05c1aa424c8d2649482c2e0d66c70cc8ad) 和 [RC2](https://github.com/zyycn/codex-proxy-rs/commit/033213444a6cec04f6e0046dc710c39e4f5a55f1) 的 SDK 变更，两版协议均为 RPC v9。SDK 和打包工具沿用 CPR 3.70.0 正式版。清单使用单个 SemVer 范围，数字 RC 序号小于上界中的字母标识符。范围也能匹配部分更早的 3.70.1 预发布标识，仅对 RC 系列声明支持，排除 3.70.1 正式版。

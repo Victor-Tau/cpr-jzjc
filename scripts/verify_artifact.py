@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory(prefix='modeltrace-package-check-') as director
     manifest=json.loads((root/'plugin.json').read_text())
     for field in ('publisher', 'name', 'version', 'engines', 'main', 'runtime', 'state'):
         assert manifest[field] == source_manifest[field], f'Manifest field differs from source: {field}'
+    assert manifest['contributes']['scheduler']['version'] == source_manifest['contributes']['scheduler']['version'] == 6
     middleware=manifest['contributes']['middleware']
     for field in ('version', 'stages'):
         assert middleware[field] == source_manifest['contributes']['middleware'][field], f'Middleware {field} differs from source'

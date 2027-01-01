@@ -8,6 +8,7 @@
 
 | 插件版本 | CPR 宿主范围 |
 | --- | --- |
+| 3.9.0 | 3.72.0-rc.2（RPC v9，middleware v7，scheduler v6） |
 | 3.8.0 | 3.70.0-rc.4、3.70.0、3.70.1-rc.N（RPC v9，middleware v7） |
 | 3.7.2 | >=3.70.0-rc.4、<=3.70.0（RPC v9，middleware v7） |
 | 3.7.1 | 清单声明 >=3.70.0-rc.3、<=3.70.0，实际使用 RPC v7，仅适用 RC3 |
@@ -72,6 +73,15 @@
 | 1.3.0–1.5.0 | >=3.29.1、<3.30.0 |
 
 升级时通过宿主更新现有插件实例，可保留兼容 schema 下的配置、计划、历史与指纹库。版本中特有的数据保留变化在对应条目注明。
+
+## [3.9.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.9.0)
+
+- 固定 CPR 3.72.0-rc.2 官方 SDK 和 CLI。scheduler v6 继续委托宿主，RPC v9 自动协商请求分片。
+- 状态、账户、Key、模型流和 HTTP 改用类型化接口。打包前执行官方静态检查。
+- 自适应并发增加实时队列快照，每次主动请求前核验计量 Key 对目标账户的授权。
+- 区分账户凭据、Key、策略、额度和队列错误。旧版含糊拒绝记录不会继续触发停用。
+
+[详细说明](docs/releases/v3.9.0.md)
 
 ## [3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)
 

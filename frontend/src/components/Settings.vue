@@ -250,7 +250,7 @@ const requestNumbers: NumberField[] = [
 ]
 const ruleNumbers: NumberField[] = [
   { key: 'confirmationRounds', label: '连续确认轮数', min: 1, max: 5, help: '每种方法独立计算连续命中轮数（1–5）。' },
-  { key: 'failureRetries', label: '失败后重试（次）', min: 0, max: 99, step: 1, help: '每轮采样失败后额外重试 0–99 次，默认 4；0 表示只请求一次。认证、权限、参数拒绝也计入。' },
+  { key: 'failureRetries', label: '失败后重试（次）', min: 0, max: 99, step: 1, help: '每轮采样失败后额外重试 0–99 次，默认 4；0 表示只请求一次。计量 Key 明确无权访问、策略拒绝或额度耗尽时直接结束。' },
   { key: 'retentionPerAccount', label: '每账号保留检测记录数', min: 1, max: 100, help: '每个账户保留最近 1–100 条。检测期间调低上限后，下次提交或后台维护时清理旧记录。' },
   { key: 'retryDelaySeconds', label: '复测与失败重试间隔（秒）', min: 0, max: 3600, help: '最短间隔为 0–3600 秒。设为 0 时，时间预算充足即可连续执行。' },
 ]
@@ -581,7 +581,7 @@ function save() {
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
         <div class="field">
           <ZSwitch v-model="cfg.adaptiveConcurrency" label="自适应并发与过载退避" />
-          <span class="help">以并行检测数为上限，过载时降低并发，按上游建议延迟重试。关闭时使用固定并发和间隔。</span>
+          <span class="help">读取账户和计量 Key 的实时队列。出现等待时串行检测，负载高时降低并发。快照不可用时沿用过载退避。关闭时使用固定并发和间隔。</span>
         </div>
         <div v-for="f in requestNumbers" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
@@ -707,7 +707,7 @@ function save() {
           <div class="field span-all">
             <span class="field-label">请求被拒绝后的处理</span>
             <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
-            <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
+            <span class="help">仅在宿主明确报告上游账户凭据失效且重试耗尽时生效。计量 Key、策略、额度或参数错误不会停用账户。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
           </div>
         </div>
       </details>

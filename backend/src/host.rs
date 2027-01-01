@@ -10,7 +10,7 @@ use gateway_plugin_sdk::{
     },
     client::{HostClient, HttpBody, HttpFrame, HttpRequest as DispatchRequest},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -23,34 +23,12 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-pub async fn meta<I: Serialize, O: DeserializeOwned>(
-    host: &HostClient,
-    method: &str,
-    input: I,
-) -> Result<O, PluginFault> {
-    let r = host
-        .call(
-            method,
-            serde_json::to_value(input).map_err(|_| fault("请求编码失败"))?,
-            vec![],
-        )
-        .await
-        .map_err(|e| e.into_plugin_fault())?;
-    if !r.payload.is_empty() {
-        return Err(fault("宿主元数据格式无效"));
-    }
-    serde_json::from_value(r.result).map_err(|_| fault("宿主返回格式无效"))
-}
 pub async fn runtime(host: &HostClient, id: &str) -> Result<AuthRuntimeAccount, PluginFault> {
-    let r = host
-        .call(
-            "host.auth.get_runtime",
-            json!({}),
-            serde_json::to_vec(&json!({"account_id":id})).unwrap(),
-        )
+    host.accounts()
+        .get_runtime(AuthGetRequest {
+            account_id: id.into(),
+        })
         .await
-        .map_err(|e| e.into_plugin_fault())?;
-    serde_json::from_slice(&r.payload).map_err(|_| fault("账户运行状态读取失败"))
 }
 pub fn identity(a: &AuthRuntimeAccount) -> Identity {
     Identity {
@@ -64,15 +42,13 @@ pub async fn state_get(
     ns: &str,
     key: &str,
 ) -> Result<Option<StateRecord>, PluginFault> {
-    let r: StateGetResult = meta(
-        host,
-        "host.state.get",
-        StateGetRequest {
+    let r = host
+        .state()
+        .get(StateGetRequest {
             namespace: ns.into(),
             key: key.into(),
-        },
-    )
-    .await?;
+        })
+        .await?;
     Ok(r.record)
 }
 pub const STATE_LIMIT: usize = 250_000;
@@ -87,31 +63,27 @@ pub async fn state_put<T: Serialize>(
     if serde_json::to_vec(&value).unwrap().len() > STATE_LIMIT {
         return Err(fault("单条状态超过存储上限"));
     }
-    let r: StatePutResult = meta(
-        host,
-        "host.state.put",
-        StatePutRequest {
+    let r = host
+        .state()
+        .put(StatePutRequest {
             namespace: ns.into(),
             key: key.into(),
             value,
             expected_version: version,
-        },
-    )
-    .await?;
+        })
+        .await?;
     Ok(r.version)
 }
 pub async fn state_delete(host: &HostClient, ns: &str, key: &str) -> Result<(), PluginFault> {
     if let Some(r) = state_get(host, ns, key).await? {
-        let _: StateDeleteResult = meta(
-            host,
-            "host.state.delete",
-            StateDeleteRequest {
+        let _ = host
+            .state()
+            .delete(StateDeleteRequest {
                 namespace: ns.into(),
                 key: key.into(),
                 expected_version: r.version,
-            },
-        )
-        .await?;
+            })
+            .await?;
     }
     Ok(())
 }
@@ -125,7 +97,8 @@ pub async fn admin(
         .map(|v| HttpBody::from_bytes(serde_json::to_vec(&v).unwrap()))
         .unwrap_or_else(HttpBody::empty);
     let mut r = host
-        .dispatch_http(DispatchRequest {
+        .admin()
+        .dispatch(DispatchRequest {
             settings: Value::Null,
             method: method.into(),
             uri: uri.into(),
@@ -526,7 +499,8 @@ pub async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
     let mut seen = BTreeSet::new();
     loop {
         let p = host
-            .list_keys(KeyListRequest { cursor, limit: 100 })
+            .keys()
+            .list(KeyListRequest { cursor, limit: 100 })
             .await?;
         keys.extend(p.keys.into_iter().filter(|k| k.enabled));
         cursor = p.next_cursor;
@@ -574,7 +548,15 @@ fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
     let provider = &details["provider"];
     let failure = ProbeFailure {
         classification: failure_token(&details["kind"]),
-        code: failure_token(&provider["code"]).or_else(|| failure_token(&details["code"])),
+        code: failure_token(&details["diagnostic"]["code"])
+            .filter(|c| {
+                matches!(
+                    c.as_str(),
+                    "account_policy_filtered" | "account_policy_unavailable"
+                )
+            })
+            .or_else(|| failure_token(&provider["code"]))
+            .or_else(|| failure_token(&details["code"])),
         retry_after_ms: provider["retry_after_ms"]
             .as_u64()
             .or_else(|| details["retry_after_ms"].as_u64()),
@@ -585,6 +567,109 @@ fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
         || failure.retry_after_ms.is_some()
         || failure.http_status.is_some())
     .then_some(failure)
+}
+
+// Return only controlled messages. A gateway 401 can refer to the metering Key.
+// Only specific upstream credential evidence may enable the opt-in disable action.
+fn classify_error(e: &PluginFault, preflight: bool) -> (&'static str, &'static str, bool) {
+    let d = e.details.as_ref().unwrap_or(&Value::Null);
+    let kind = d["kind"].as_str().unwrap_or_default();
+    let provider = &d["provider"];
+    if preflight {
+        return if e.code == ErrorCode::PermissionDenied || kind == "policy_denied" {
+            (
+                "key_access_denied",
+                "计量 Key 未获授权，请检查 Key 状态和账户分组",
+                true,
+            )
+        } else {
+            (
+                "key_check_failed",
+                "计量 Key 权限预检失败，未发送模型请求",
+                false,
+            )
+        };
+    }
+    let code = provider["code"]
+        .as_str()
+        .or_else(|| d["code"].as_str())
+        .unwrap_or_default();
+    for token in [
+        kind,
+        d["diagnostic"]["code"].as_str().unwrap_or_default(),
+        code,
+    ] {
+        match token {
+            "account_policy_filtered" | "policy_denied" => {
+                return (
+                    "policy_denied",
+                    "宿主策略拒绝请求，请检查调度规则和分组权限",
+                    true,
+                );
+            }
+            "account_policy_unavailable" => {
+                return ("policy_unavailable", "宿主调度策略暂不可用", false);
+            }
+            "budget_exhausted" => return ("budget_exhausted", "计量 Key 预算已用尽", true),
+            "quota_exhausted" | "account_pool_quota_exhausted" | "insufficient_quota" => {
+                return ("quota_exhausted", "可用额度不足", true);
+            }
+            "key_rate_limited" | "key_concurrency_limited" => {
+                return ("key_limited", "计量 Key 限流或并发已满", false);
+            }
+            "account_capacity_unavailable"
+            | "middleware_capacity_unavailable"
+            | "concurrency_queue_full"
+            | "concurrency_queue_timeout" => {
+                return ("queue_busy", "宿主队列繁忙或等待超时", false);
+            }
+            "model_not_found" | "invalid_request" | "unsupported" => {
+                return ("request_rejected", "请检查模型名称、权限和请求参数", false);
+            }
+            _ => {}
+        }
+    }
+    if kind == "upstream_unavailable"
+        && provider["kind"] == "unauthorized"
+        && fault_status(e) == Some(401)
+        && e.send_state == gateway_plugin_sdk::SendState::Sent
+        && (provider["code"] == "token_revoked" || provider["credential_recovery_required"] == true)
+    {
+        return (
+            "account_auth_failed",
+            "上游账户认证失效，请在宿主刷新凭据或重新授权",
+            false,
+        );
+    }
+    if code == "server_is_overloaded" {
+        return (
+            "upstream_failure",
+            "Our servers are currently overloaded. Please try again later.",
+            false,
+        );
+    }
+    if kind == "rate_limited" || fault_status(e) == Some(429) || code == "rate_limit_exceeded" {
+        return ("upstream_failure", "上游限流", false);
+    }
+    if e.code == ErrorCode::Timeout {
+        return ("request_timeout", "模型请求超时", false);
+    }
+    if matches!(
+        e.code,
+        ErrorCode::PermissionDenied | ErrorCode::InvalidInput | ErrorCode::Unsupported
+    ) || matches!(fault_status(e), Some(400 | 401 | 403 | 404 | 422))
+    {
+        return (
+            "request_rejected",
+            "请求被拒绝，请检查计量 Key、模型参数及上游权限",
+            false,
+        );
+    }
+    (
+        "upstream_failure",
+        "模型请求失败或未完整结束，请检查宿主请求记录",
+        false,
+    )
 }
 
 /// Pin every probe to its submitted account. The host resolves credentials and
@@ -683,7 +768,33 @@ pub async fn execute(
             .as_millis()
             .min(u128::from(u64::MAX)) as u64
     });
+    let mut preflight = true;
     let request = async {
+        // 请求使用公开模型名，可能是别名。只有宿主执行时知道实际的上游模型。
+        let access = host
+            .keys()
+            .check_access(gateway_plugin_sdk::call::data::AccessQuery {
+                client_key_id: cfg.key_id.clone(),
+                account_ids: vec![job.account_id.clone()],
+                upstream_model: None,
+            })
+            .await?;
+        let [row] = access.accounts.as_slice() else {
+            return Err(fault("权限预检响应不完整"));
+        };
+        if access.schema_version != 1
+            || access.client_key_id != cfg.key_id
+            || row.account_id != job.account_id
+        {
+            return Err(fault("权限预检身份不匹配"));
+        }
+        if !row.allowed {
+            return Err(PluginFault::new(
+                ErrorCode::PermissionDenied,
+                "计量 Key 无权访问该账户",
+            ));
+        }
+        preflight = false;
         let body = if method == DetectionMethod::Audio {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             let wav = STANDARD.encode(include_bytes!("../../demo.wav"));
@@ -716,40 +827,19 @@ pub async fn execute(
             }
             body
         };
-        let r = host
-            .call(
-                "host.model.execute_stream",
-                serde_json::to_value(model_execute_request(&job.account_id, &cfg.key_id, model))
-                    .unwrap(),
+        let opened = host
+            .models()
+            .execute_stream(
+                model_execute_request(&job.account_id, &cfg.key_id, model),
                 serde_json::to_vec(&body).unwrap(),
             )
-            .await
-            .map_err(|e| e.into_plugin_fault())?;
-        let result: ModelStreamResult =
-            serde_json::from_value(r.result).map_err(|_| fault("宿主模型流格式无效"))?;
-        request_id = Some(result.request_id);
+            .await?;
+        request_id = Some(opened.request_id().to_owned());
         progress.phase(&job.id, "waiting_response", json!({"requestId":request_id}));
-        stream = Some(result.stream.clone());
+        let reader = stream.insert(opened);
         let mut last_update = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
-        loop {
-            let r = host
-                .call(
-                    "host.model.stream_read",
-                    json!({"stream":result.stream,"maximum_bytes":262144}),
-                    vec![],
-                )
-                .await
-                .map_err(|e| e.into_plugin_fault())?;
-            let state: ModelStreamReadResult =
-                serde_json::from_value(r.result).map_err(|_| fault("流状态格式无效"))?;
-            let batch = if r.payload.is_empty() && state.events == 0 {
-                ModelEventBatch::default()
-            } else {
-                ModelEventBatch::decode(&r.payload).map_err(|_| fault("流事件格式无效"))?
-            };
-            if batch.events.len() != state.events as usize {
-                return Err(fault("流事件数量不一致"));
-            }
+        // 即使已收到 completed 也读到宿主 EOF，让宿主完成结算。
+        while let Some(batch) = reader.read(262144).await? {
             for e in batch.events {
                 if let Some(w) = e.wire {
                     if w.protocol != "openai" {
@@ -760,7 +850,9 @@ pub async fn execute(
                     }
                 }
             }
-            if last_update.elapsed() >= std::time::Duration::from_millis(250) || state.end {
+            if last_update.elapsed() >= std::time::Duration::from_millis(250)
+                || response.terminal.is_some()
+            {
                 progress.phase(
                     &job.id,
                     "receiving",
@@ -768,13 +860,6 @@ pub async fn execute(
                         "outputBytes":response.output_bytes(),"reasoningBytes":response.reasoning_bytes()}),
                 );
                 last_update = tokio::time::Instant::now();
-            }
-            if state.end {
-                stream = None;
-            }
-            // 终止事件不是宿主 EOF；继续读取让会话完成终结，避免成功请求被 close 成取消。
-            if state.end {
-                break;
             }
         }
         Ok::<(), PluginFault>(())
@@ -792,12 +877,8 @@ pub async fn execute(
         ()=progress.cancelled(&job.id)=>Ok(Err(fault("管理员取消检测"))),
         result=bounded=>result,
     };
-    if let Some(s) = stream {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            host.call("host.model.stream_close", json!({"stream":s}), vec![]),
-        )
-        .await;
+    if let Some(mut s) = stream {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), s.close()).await;
     }
     // EOF 收尾超时不能覆盖此前已经收到的确定终止原因。
     let timed_out = result.is_err() && response.terminal.is_none();
@@ -828,7 +909,7 @@ pub async fn execute(
         ),
         failure: None,
     };
-    if method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
+    if !preflight && method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
         let signal = match &result {
             Ok(Err(e)) => response.audio.or_else(|| audio_fault(e)),
             Ok(Ok(())) if kind == "completed" => response.text().and_then(|text| {
@@ -881,16 +962,15 @@ pub async fn execute(
         });
     }
     let mut schedule_blocked = false;
-    let (message, typed_permanent, failure) = match result {
+    let (message, mut kind, permanent, failure) = match result {
         Ok(Err(e)) => {
-            let permanent = matches!(
-                e.code,
-                ErrorCode::InvalidInput | ErrorCode::PermissionDenied
-            ) || matches!(fault_status(&e), Some(400 | 401 | 403 | 404));
             let failure = probe_failure(&e);
+            let (kind, message, permanent) = classify_error(&e, preflight);
             // A queued account may have crossed a shift boundary. Only a local
             // refusal plus a live, matching account can establish this condition.
-            if e.send_state == gateway_plugin_sdk::SendState::NotSent
+            if !preflight
+                && kind == "upstream_failure"
+                && e.send_state == gateway_plugin_sdk::SendState::NotSent
                 && failure.as_ref().is_some_and(|f| {
                     f.classification.as_deref() == Some("no_available_provider")
                         || f.code.as_deref() == Some("no_available_provider")
@@ -910,42 +990,24 @@ pub async fn execute(
                         && matches!(a["scheduleDuty"].as_str(), Some("offDuty" | "quotaReached"));
                 }
             }
-            (e.message, permanent, failure)
+            (message, kind, permanent, failure)
         }
-        Ok(Ok(())) => ("模型回答为空或缺少有效正文".into(), false, None),
-        _ => ("模型请求超时".into(), false, None),
+        Ok(Ok(())) if method == DetectionMethod::Audio => {
+            ("未收到明确的音频检测信号", "upstream_failure", false, None)
+        }
+        Ok(Ok(())) => (
+            "模型回答为空或缺少有效正文",
+            "upstream_failure",
+            false,
+            None,
+        ),
+        _ => ("模型请求超时", "request_timeout", false, None),
     };
-    let lower = message.to_lowercase();
-    let permanent = typed_permanent
-        || [
-            "401",
-            "403",
-            "auth",
-            "credential",
-            "permission",
-            "unauthorized",
-            "invalid",
-            "unsupported",
-            "无效",
-            "不存在",
-            "停用",
-            "参数",
-            "不支持",
-        ]
-        .iter()
-        .any(|s| lower.contains(s));
-    // Keep raw host faults, provider bodies and headers out of user-visible records.
-    let kind = if schedule_blocked {
-        "schedule_blocked"
+    if schedule_blocked {
+        kind = "schedule_blocked";
     } else if timed_out && host_limited {
-        "host_budget_timeout"
-    } else if timed_out {
-        "request_timeout"
-    } else if permanent {
-        "request_rejected"
-    } else {
-        "upstream_failure"
-    };
+        kind = "host_budget_timeout";
+    }
     Err(Box::new(ExecutionError {
         request_id,
         message: if schedule_blocked {
@@ -957,32 +1019,8 @@ pub async fn execute(
                 response.output_bytes() as f64 / 1024.0,
                 response.received_bytes as f64 / 1024.0
             )
-        } else if permanent {
-            if lower.contains("token_revoked") || lower.contains("kind=unauthorized") {
-                "上游账户认证失效，请在宿主刷新凭据或重新授权".into()
-            } else {
-                "账户认证、Key权限或模型参数被拒绝，请检查宿主日志".into()
-            }
-        } else if failure.as_ref().and_then(|f| f.code.as_deref()) == Some("server_is_overloaded") {
-            "Our servers are currently overloaded. Please try again later.".into()
-        } else if lower.contains("429") || lower.contains("rate_limit") {
-            "上游限流".into()
-        } else if lower.contains("超时") {
-            "模型请求超时".into()
-        } else if failure.as_ref().is_some_and(|f| f.classification.is_some()) {
-            message
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(240)
-                .collect()
-        } else if message == "模型回答为空或缺少有效正文" {
-            if method == DetectionMethod::Audio {
-                "未收到明确的音频检测信号".into()
-            } else {
-                message
-            }
         } else {
-            "模型请求失败或未完整结束，请检查宿主请求记录".into()
+            message.into()
         },
         permanent,
         diagnostics: crate::domain::ProbeDiagnostics {

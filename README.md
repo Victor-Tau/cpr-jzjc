@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **提示：**
 > 
-> **[v3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)** 支持 CPR 3.70.0 RC4、正式版和 3.70.1 RC（RPC v9）。升级宿主后，请上传新版插件包并更新现有实例。
+> **[v3.9.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.9.0)** 仅适配 CPR 3.72.0-rc.2。CPR 3.70.0 RC4、正式版和 3.70.1 RC 请使用 [v3.8.0](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v3.8.0)。
 > 
 > **26/12/15：** 降智号目前均路由到 **`gpt-5.6-luna`** 模型，代号为 `gpt-x-xx-degrade2-luna-1p-codexswic-ev3`。降智账号指纹检测结果一定为 **`5.6luna`**，模型信号非常强烈。
 
@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.70.0 RC4 至 3.70.1 RC](https://img.shields.io/badge/CPR-3.70.0--rc.4_to_3.70.1_RC-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)
+[![CPR 3.72.0-rc.2](https://img.shields.io/badge/CPR-3.72.0--rc.2-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.72.0-rc.2)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测、音频输入能力检测和主动 `top_p` 检测。
 
@@ -53,8 +53,8 @@
 
 | 项目 | 当前构建版本要求 |
 | --- | --- |
-| 插件版本 | **3.8.0** |
-| CPR 宿主 | **3.70.0-rc.4、3.70.0 正式版、3.70.1-rc.N**（RPC v9） |
+| 插件版本 | **3.9.0** |
+| CPR 宿主 | **3.72.0-rc.2**（RPC v9、scheduler v6） |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -65,6 +65,7 @@
 
 上传对应架构的插件包，更新现有实例并重新启用，即可保留配置、计划、历史和指纹库。检测请求计入所选计量 Key 的用量。
 
+- **[3.9.0](docs/releases/v3.9.0.md)** 支持 RPC 分片和实时队列感知，新增计量 Key 权限预检，收紧请求失败后的账户停用条件。
 - **[3.8.0](docs/releases/v3.8.0.md)** 支持 CPR 3.70.1 RC，优化账户加载、排班筛选和批量任务管理，检测队列移至账户列表上方。
 - **[3.7.2](docs/releases/v3.7.2.md)** 适配 CPR 3.70.0 正式版的 RPC v9。
 
