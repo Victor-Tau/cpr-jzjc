@@ -966,6 +966,42 @@ pub async fn execute(
         Ok(Err(e)) => {
             let failure = probe_failure(&e);
             let (kind, message, permanent) = classify_error(&e, preflight);
+            // A new callback may resolve a fresh host configuration. Never
+            // repeat an ambiguous attempt or override a policy denial.
+            let (kind, message, permanent) = if !preflight
+                && !permanent
+                && e.details
+                    .as_ref()
+                    .is_some_and(|d| d["kind"] == "runtime_configuration_unavailable")
+            {
+                let not_sent = e.code == ErrorCode::Fault
+                    && e.send_state == gateway_plugin_sdk::SendState::NotSent
+                    && request_id.is_none()
+                    && e.http_status.is_none()
+                    && e.response.is_none()
+                    && e.details.as_ref().is_some_and(|d| {
+                        d.get("provider").is_none()
+                            && d.get("engine").is_none()
+                            // CPR serializes an absent gateway diagnostic as null.
+                            && d["diagnostic"].is_null()
+                    })
+                    && response.received_bytes == 0;
+                if not_sent {
+                    (
+                        "configuration_not_sent",
+                        "宿主配置暂不可用，模型请求未发出",
+                        false,
+                    )
+                } else {
+                    (
+                        "configuration_unavailable",
+                        "宿主配置不可用，停止自动重试",
+                        true,
+                    )
+                }
+            } else {
+                (kind, message, permanent)
+            };
             // A queued account may have crossed a shift boundary. Only a local
             // refusal plus a live, matching account can establish this condition.
             if !preflight

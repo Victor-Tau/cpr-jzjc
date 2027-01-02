@@ -158,6 +158,10 @@ impl Progress {
             .collect()
     }
 
+    pub fn ready(&self) -> bool {
+        self.state.read().unwrap().ready
+    }
+
     pub fn read(&self, since: Option<&str>, lightweight: bool, delta: bool) -> Option<Value> {
         let s = self.state.read().unwrap();
         if !s.ready {

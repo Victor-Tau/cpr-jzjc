@@ -9,6 +9,7 @@ mod management;
 mod manager;
 mod passive;
 mod progress;
+mod writer;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -118,6 +119,8 @@ struct Runtime {
     directory: accounts::Directory,
     queue: Mutex<()>,
     state: Mutex<manager::Manager>,
+    reader: Mutex<manager::Manager>,
+    writer: writer::Writer,
 }
 
 fn query(request: &ManagementRequest, key: &str) -> String {
@@ -149,9 +152,9 @@ async fn handle(
     }
     if matches!(route, ("GET", "api/accounts" | "api/passive")) {
         let monitor = {
-            let mut m = runtime.state.lock().await;
-            m.load(h).await?;
-            m.passive.clone()
+            let monitor = runtime.state.lock().await.passive.clone();
+            monitor.warm(h).await?;
+            monitor
         };
         if route.1 == "api/passive" {
             if query(&call.request, "pageOffset").is_empty() {
@@ -173,11 +176,43 @@ async fn handle(
     if route == ("GET", "api/bootstrap") {
         let keys = host::keys(h).await?;
         let groups = host::groups(h).await?;
-        let mut m = runtime.state.lock().await;
-        m.load(h).await?;
-        return Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":keys,"groups":groups,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
-        );
+        let snapshot = |m: &manager::Manager| {
+            json!({
+                "config": m.control.config,
+                "configRevision": m.control.config_revision,
+                "banks": m.bank_status(),
+                "keys": keys,
+                "groups": groups,
+                "jobs": m.summaries(),
+                "scheduleStates": m.control.schedule_states,
+                "nextDue": m.control.next_due,
+                "scheduleError": m.control.schedule_error,
+                "lastScheduleAt": m.control.last_schedule_at,
+                "errorTrigger": m.trigger_status(),
+            })
+        };
+        let mut reader = runtime.reader.lock().await;
+        let view = runtime.writer.view(h).await?;
+        reader.observe(h, view.version).await?;
+        // A journal or a missing row may belong to a live writer. Only
+        // recover under both locks and a lease, re-reading durable state.
+        if reader.needs_repair()
+            && !view.busy
+            && let Ok(_owner) = runtime.queue.try_lock()
+            && let Ok(mut state) = runtime.state.try_lock()
+            && let Some(token) = runtime.writer.try_claim(h, &state.reload_flag()).await?
+        {
+            let mut guard = ReloadOnCancel {
+                flag: state.reload_flag(),
+                armed: true,
+            };
+            state.loaded = false;
+            let result = state.load(h).await.map(|()| snapshot(&state));
+            let result = runtime.writer.release(h, token, result).await;
+            guard.armed = result.is_err();
+            return result;
+        }
+        return Ok(snapshot(&reader));
     }
 
     if route == ("GET", "api/models") {
@@ -449,7 +484,12 @@ async fn run_queue(
         };
         m.instance_id = instance_id.to_owned();
         let progress = m.progress.clone();
-        let result = manager::Manager::tick(m, host, budget, window, maintenance && first).await;
+        let token = manager.writer.claim(host, &guard.flag).await?;
+        let result = async {
+            manager::Manager::tick(m, host, remaining()?, window, maintenance && first).await
+        }
+        .await;
+        let result = manager.writer.release(host, token, result).await;
         // An error or cancellation must recover from durable state on the next call.
         guard.armed = result.is_err();
         let Some(delay) = result? else { return Ok(()) };
@@ -492,6 +532,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directory: Default::default(),
         queue: Mutex::new(()),
         state: Mutex::new(manager),
+        reader: Mutex::new(manager::Manager::new(Arc::new(progress::Progress::new()))),
+        writer: writer::Writer::default(),
     });
     let background = manager.clone();
     let shutdown = manager.clone();
@@ -503,76 +545,108 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async move {
                 let method = call.request.method.clone();
                 let request_query = call.request.query.clone();
-                let cached = if call.request.method == "GET" {
-                    match call.request.path.as_str() {
-                        "api/progress" => progress
-                            .read(
-                                Some(query(&call.request, "since").as_str()),
+                let path = call.request.path.as_str();
+                let host = call.host.clone();
+                if method == "GET" && matches!(path, "api/progress" | "api/jobs" | "api/report") {
+                    let result = async {
+                        let view = manager.writer.view(&host).await?;
+                        let (snapshot, ready) = if view.local
+                            && !reload_signal.load(Ordering::SeqCst)
+                            && progress.ready()
+                        {
+                            (
+                                progress.clone(),
+                                manager.queue.try_lock().is_ok_and(|_owner| {
+                                    manager.state.try_lock().is_ok_and(|m| m.has_due_jobs())
+                                }),
+                            )
+                        } else {
+                            let mut m = manager.reader.lock().await;
+                            m.observe(&host, view.version).await?;
+                            (m.progress.clone(), m.has_due_jobs())
+                        };
+                        let mut value = match path {
+                            "api/jobs" => snapshot.read(None, false, false),
+                            "api/report" => snapshot.report(&query(&call.request, "id")),
+                            _ => snapshot.read(
+                                Some(&query(&call.request, "since")),
                                 true,
                                 query(&call.request, "delta") == "1",
-                            )
-                            .map(|mut value| {
-                                // Computed on every poll, even if only time changed.
-                                value["dispatchReady"] =
-                                    json!(manager.queue.try_lock().is_ok_and(|_owner| {
-                                        manager.state.try_lock().is_ok_and(|m| m.has_due_jobs())
-                                    }));
-                                value
-                            }),
-                        "api/jobs" => progress.read(None, false, false),
-                        "api/report" => progress.report(&query(&call.request, "id")),
-                        _ => None,
+                            ),
+                        }
+                        .ok_or_else(|| host::fault("报告不存在"))?;
+                        if path == "api/progress" {
+                            value["dispatchReady"] = json!(ready && !view.busy);
+                        }
+                        Ok(value)
+                    }
+                    .await;
+                    return management::reply(result, &method, &request_query);
+                }
+                // The lease callbacks can outlast the probe that was running
+                // when the user clicked. Take the snapshot before any await.
+                let mut busy_on_arrival = if matches!(path, "api/submit" | "api/schedules/run") {
+                    progress.busy_accounts()
+                } else {
+                    Default::default()
+                };
+                let lease = if method == "POST" && path != "api/dispatch" {
+                    match manager.writer.claim(&host, &reload_signal).await {
+                        Ok(token) => Some(token),
+                        Err(e) => return management::reply(Err(e), &method, &request_query),
                     }
                 } else {
                     None
                 };
-                let result = if let Some(value) = cached {
-                    Ok(value)
-                } else if method == "POST" && call.request.path == "api/dispatch" {
-                    run_queue(&manager, &call.host, &call.context.instance_id, false)
-                        .await
-                        .map(|()| json!({"ok":true}))
-                } else if call.request.method == "POST" && call.request.path == "api/cancel" {
-                    match serde_json::from_slice::<Value>(&call.payload) {
-                        Ok(body) => match cancel_source(&body).and_then(|source| {
-                            progress.cancel(body["id"].as_str(), source)?;
-                            Ok(source)
-                        }) {
-                            Ok(source) => {
-                                if let Ok(_owner) = manager.queue.try_lock()
-                                    && let Ok(mut m) = manager.state.try_lock()
-                                {
-                                    let mut guard = ReloadOnCancel {
-                                        flag: reload_signal.clone(),
-                                        armed: true,
-                                    };
-                                    let result = m
-                                        .cancel(&call.host, body["id"].as_str(), source)
-                                        .await
-                                        .map(|()| json!({"ok":true}));
-                                    guard.armed = false;
-                                    if result.is_err() {
-                                        m.loaded = false;
-                                    }
-                                    result
-                                } else {
-                                    Ok(json!({"ok":true}))
-                                }
-                            }
-                            Err(error) => Err(error),
-                        },
-                        Err(_) => Err(host::fault("请求JSON格式无效")),
+                let result = async {
+                    if lease.is_some() && reload_signal.load(Ordering::SeqCst) {
+                        // A peer may have completed jobs since our last local snapshot.
+                        busy_on_arrival.clear();
+                        manager.state.lock().await.load(&host).await?;
                     }
-                } else {
-                    let busy_on_arrival = if matches!(
-                        call.request.path.as_str(),
-                        "api/submit" | "api/schedules/run"
-                    ) {
-                        progress.busy_accounts()
+                    if method == "POST" && call.request.path == "api/dispatch" {
+                        run_queue(&manager, &call.host, &call.context.instance_id, false)
+                            .await
+                            .map(|()| json!({"ok":true}))
+                    } else if call.request.method == "POST" && call.request.path == "api/cancel" {
+                        match serde_json::from_slice::<Value>(&call.payload) {
+                            Ok(body) => match cancel_source(&body).and_then(|source| {
+                                progress.cancel(body["id"].as_str(), source)?;
+                                Ok(source)
+                            }) {
+                                Ok(source) => {
+                                    if let Ok(_owner) = manager.queue.try_lock()
+                                        && let Ok(mut m) = manager.state.try_lock()
+                                    {
+                                        let mut guard = ReloadOnCancel {
+                                            flag: reload_signal.clone(),
+                                            armed: true,
+                                        };
+                                        let result = m
+                                            .cancel(&call.host, body["id"].as_str(), source)
+                                            .await
+                                            .map(|()| json!({"ok":true}));
+                                        guard.armed = false;
+                                        if result.is_err() {
+                                            m.loaded = false;
+                                        }
+                                        result
+                                    } else {
+                                        Ok(json!({"ok":true}))
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            },
+                            Err(_) => Err(host::fault("请求JSON格式无效")),
+                        }
                     } else {
-                        Default::default()
-                    };
-                    handle(&manager, call, &busy_on_arrival).await
+                        handle(&manager, call, &busy_on_arrival).await
+                    }
+                }
+                .await;
+                let result = match lease {
+                    Some(token) => manager.writer.release(&host, token, result).await,
+                    None => result,
                 };
                 management::reply(result, &method, &request_query)
             }
