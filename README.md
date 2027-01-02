@@ -34,16 +34,18 @@
 
 ## 界面预览
 
-以下截图使用模拟账户和模型响应，展示插件交互与报告形式。
+以下截图来自 v3.9.0，使用模拟账户、请求记录和模型响应。
 
-![账户检测：筛选、批量选择、定时状态与检测结果](docs/screenshots/accounts.png)
+![账户检测页面展示排班筛选、批量移组、手动与定时检测队列，以及各账户最近十次检测趋势](docs/screenshots/accounts.png)
 
 <details>
 <summary>查看请求观测与检测报告</summary>
 
-![请求观测与信号详情](docs/screenshots/requests.png)
+示例中，首个账户的 WebSocket 请求因 `top_p = 0.98` 触发复测。指纹检测结果为「未降智」。
 
-![检测报告：每轮候选模型概率与请求记录](docs/screenshots/report.png)
+![请求观测页面展开首个账户的请求详情，显示请求计数、协议和命中信号](docs/screenshots/requests.png)
+
+![检测报告展示被动触发来源、指纹检测结论、候选模型置信度和降智判定阈值](docs/screenshots/report.png)
 
 </details>
 
