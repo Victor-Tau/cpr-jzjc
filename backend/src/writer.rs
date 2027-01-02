@@ -21,12 +21,28 @@ struct Lease {
 #[derive(Default)]
 pub struct Writer(Mutex<Lease>);
 
+pub struct View {
+    pub local: bool,
+    pub busy: bool,
+    pub version: Option<u64>,
+}
+
 impl Writer {
     pub async fn claim(
         &self,
         host: &HostClient,
         reload: &AtomicBool,
     ) -> Result<Arc<()>, PluginFault> {
+        self.try_claim(host, reload)
+            .await?
+            .ok_or_else(|| fault("其他进程正在处理此队列，本次未提交"))
+    }
+
+    pub async fn try_claim(
+        &self,
+        host: &HostClient,
+        reload: &AtomicBool,
+    ) -> Result<Option<Arc<()>>, PluginFault> {
         let mut lease = self.0.lock().await;
         let row = state_get(host, "control", KEY).await?;
         let version = row.as_ref().map(|r| r.version);
@@ -36,7 +52,7 @@ impl Writer {
             .ok_or_else(|| fault("队列占用记录无效"))?;
         let local = lease.holders.upgrade();
         if (local.is_some() || deadline > now()) && version != lease.version {
-            return Err(fault("其他进程正在处理此队列，本次未提交"));
+            return Ok(None);
         }
         let budget = host
             .remaining_budget()
@@ -51,7 +67,7 @@ impl Writer {
             holders: Arc::downgrade(&token),
             version: Some(next),
         };
-        Ok(token)
+        Ok(Some(token))
     }
 
     pub async fn release<T>(
@@ -79,11 +95,16 @@ impl Writer {
     }
 
     // A foreign writer may change jobs without changing control/main.
-    pub async fn view(&self, host: &HostClient) -> Result<(bool, bool), PluginFault> {
+    pub async fn view(&self, host: &HostClient) -> Result<View, PluginFault> {
         let lease = self.0.lock().await;
         let row = state_get(host, "control", KEY).await?;
-        let local = lease.version.is_some() && row.as_ref().map(|r| r.version) == lease.version;
+        let version = row.as_ref().map(|r| r.version);
+        let local = version.is_some() && version == lease.version;
         let busy = row.is_some_and(|r| r.value["until"].as_u64().is_some_and(|v| v > now()));
-        Ok((local, busy))
+        Ok(View {
+            local,
+            busy,
+            version,
+        })
     }
 }

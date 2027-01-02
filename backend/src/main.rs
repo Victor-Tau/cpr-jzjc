@@ -176,11 +176,43 @@ async fn handle(
     if route == ("GET", "api/bootstrap") {
         let keys = host::keys(h).await?;
         let groups = host::groups(h).await?;
-        let mut m = runtime.reader.lock().await;
-        m.observe(h).await?;
-        return Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":keys,"groups":groups,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
-        );
+        let snapshot = |m: &manager::Manager| {
+            json!({
+                "config": m.control.config,
+                "configRevision": m.control.config_revision,
+                "banks": m.bank_status(),
+                "keys": keys,
+                "groups": groups,
+                "jobs": m.summaries(),
+                "scheduleStates": m.control.schedule_states,
+                "nextDue": m.control.next_due,
+                "scheduleError": m.control.schedule_error,
+                "lastScheduleAt": m.control.last_schedule_at,
+                "errorTrigger": m.trigger_status(),
+            })
+        };
+        let mut reader = runtime.reader.lock().await;
+        let view = runtime.writer.view(h).await?;
+        reader.observe(h, view.version).await?;
+        // A journal or a missing row may belong to a live writer. Only
+        // recover under both locks and a lease, re-reading durable state.
+        if reader.needs_repair()
+            && !view.busy
+            && let Ok(_owner) = runtime.queue.try_lock()
+            && let Ok(mut state) = runtime.state.try_lock()
+            && let Some(token) = runtime.writer.try_claim(h, &state.reload_flag()).await?
+        {
+            let mut guard = ReloadOnCancel {
+                flag: state.reload_flag(),
+                armed: true,
+            };
+            state.loaded = false;
+            let result = state.load(h).await.map(|()| snapshot(&state));
+            let result = runtime.writer.release(h, token, result).await;
+            guard.armed = result.is_err();
+            return result;
+        }
+        return Ok(snapshot(&reader));
     }
 
     if route == ("GET", "api/models") {
@@ -517,20 +549,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let host = call.host.clone();
                 if method == "GET" && matches!(path, "api/progress" | "api/jobs" | "api/report") {
                     let result = async {
-                        let (local, busy) = manager.writer.view(&host).await?;
-                        let (snapshot, ready) =
-                            if local && !reload_signal.load(Ordering::SeqCst) && progress.ready() {
-                                (
-                                    progress.clone(),
-                                    manager.queue.try_lock().is_ok_and(|_owner| {
-                                        manager.state.try_lock().is_ok_and(|m| m.has_due_jobs())
-                                    }),
-                                )
-                            } else {
-                                let mut m = manager.reader.lock().await;
-                                m.observe(&host).await?;
-                                (m.progress.clone(), m.has_due_jobs())
-                            };
+                        let view = manager.writer.view(&host).await?;
+                        let (snapshot, ready) = if view.local
+                            && !reload_signal.load(Ordering::SeqCst)
+                            && progress.ready()
+                        {
+                            (
+                                progress.clone(),
+                                manager.queue.try_lock().is_ok_and(|_owner| {
+                                    manager.state.try_lock().is_ok_and(|m| m.has_due_jobs())
+                                }),
+                            )
+                        } else {
+                            let mut m = manager.reader.lock().await;
+                            m.observe(&host, view.version).await?;
+                            (m.progress.clone(), m.has_due_jobs())
+                        };
                         let mut value = match path {
                             "api/jobs" => snapshot.read(None, false, false),
                             "api/report" => snapshot.report(&query(&call.request, "id")),
@@ -542,13 +576,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         .ok_or_else(|| host::fault("报告不存在"))?;
                         if path == "api/progress" {
-                            value["dispatchReady"] = json!(ready && !busy);
+                            value["dispatchReady"] = json!(ready && !view.busy);
                         }
                         Ok(value)
                     }
                     .await;
                     return management::reply(result, &method, &request_query);
                 }
+                // The lease callbacks can outlast the probe that was running
+                // when the user clicked. Take the snapshot before any await.
+                let mut busy_on_arrival = if matches!(path, "api/submit" | "api/schedules/run") {
+                    progress.busy_accounts()
+                } else {
+                    Default::default()
+                };
                 let lease = if method == "POST" && path != "api/dispatch" {
                     match manager.writer.claim(&host, &reload_signal).await {
                         Ok(token) => Some(token),
@@ -559,6 +600,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let result = async {
                     if lease.is_some() && reload_signal.load(Ordering::SeqCst) {
+                        // A peer may have completed jobs since our last local snapshot.
+                        busy_on_arrival.clear();
                         manager.state.lock().await.load(&host).await?;
                     }
                     if method == "POST" && call.request.path == "api/dispatch" {
@@ -597,14 +640,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Err(_) => Err(host::fault("请求JSON格式无效")),
                         }
                     } else {
-                        let busy_on_arrival = if matches!(
-                            call.request.path.as_str(),
-                            "api/submit" | "api/schedules/run"
-                        ) {
-                            progress.busy_accounts()
-                        } else {
-                            Default::default()
-                        };
                         handle(&manager, call, &busy_on_arrival).await
                     }
                 }

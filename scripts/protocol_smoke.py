@@ -819,10 +819,13 @@ class Integration(unittest.TestCase):
                 report=self.host.request('api/report?id='+identity)
                 self.assertEqual(report['disableState'],'failed' if failure=='disable' else 'disabled')
                 self.assertEqual(report['groupState'],'failed' if failure=='move' else 'moved')
+                field='disableState' if failure=='disable' else 'groupState'
+                self.assertEqual(self.host.request('api/bootstrap')['jobs'][0][field],'failed')
                 setattr(self.host,'fail_'+failure,False)
                 self.host.request('api/retry-'+('disable' if failure=='disable' else 'group'),{'id':identity})
                 report=self.host.request('api/report?id='+identity)
                 self.assertEqual(report['disableState'],'disabled');self.assertEqual(report['groupState'],'moved');self.assertEqual(len(self.host.executions),1)
+                self.assertEqual(self.host.request('api/bootstrap')['jobs'][0][field],report[field])
 
     def test_move_verification_retry_is_idempotent_and_uses_snapshot(self):
         self.confirmed_config(autoMoveGroup=True,targetGroupId='group-degraded');identity=self.submit()
@@ -879,7 +882,7 @@ class Integration(unittest.TestCase):
         if report['status']=='running':self.host.tick()
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed');self.assertEqual(len(self.host.executions),1)
 
-    def configuration_fault(self, state):
+    def configuration_fault(self, state, *, retry=False, **details):
         self.config(detectionMethod='audio',failureRetries=1,adaptiveConcurrency=False)
         identity=self.submit()
         original=self.host.callback
@@ -888,17 +891,31 @@ class Integration(unittest.TestCase):
             if method=='host.model.execute_stream':
                 calls.append(method)
                 raise SimulatedFault('configuration unavailable',code='fault',send_state=state,
-                                     details={'kind':'runtime_configuration_unavailable'})
+                                     details=dict(kind='runtime_configuration_unavailable',**details))
             return original(method,p,body)
         self.host.callback=callback
         self.host.tick(budget_ms=180000)
         self.assertEqual(len(calls),1)
         self.host.tick(budget_ms=180000)
-        self.assertEqual(len(calls),2 if state=='not_sent' else 1)
-        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'failed')
+        self.assertEqual(len(calls),2 if retry else 1)
+        report=self.host.request('api/report?id='+identity)
+        self.assertEqual(report['status'],'failed')
+        return report['attempts'][0]['diagnostics']['kind']
 
     def test_configuration_fault_not_sent(self):
-        self.configuration_fault('not_sent')
+        self.configuration_fault('not_sent',retry=True)
+
+    def test_configuration_fault_gateway_null_diagnostic(self):
+        # The gateway serializes absent optional fields as JSON null.
+        self.configuration_fault('not_sent',retry=True,type=None,code=None,
+                                 retry_after_ms=None,diagnostic=None)
+
+    def test_configuration_fault_with_diagnostic_is_terminal(self):
+        self.configuration_fault('not_sent',diagnostic={'code':'upstream_failure'})
+
+    def test_configuration_fault_policy_denial_is_terminal(self):
+        kind=self.configuration_fault('not_sent',code='policy_denied',diagnostic=None)
+        self.assertEqual(kind,'policy_denied')
 
     def test_configuration_fault_ambiguous(self):
         self.configuration_fault('ambiguous')
@@ -3603,6 +3620,90 @@ class Integration(unittest.TestCase):
         self.host.fail_put=None;self.host.tick()
         report=self.host.request('api/report?id='+identity);self.assertEqual(report['status'],'interrupted');self.assertEqual(len(self.host.executions),1)
 
+    def test_busy_click_before_slow_lease_read(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100,schedules=[self.plan('now','group-test')])
+        self.submit()
+        h=self.host
+        revision=h.request('api/bootstrap')['configRevision']
+        original=h.callback
+        clicks=[]
+        delayed=False
+        def callback(method,p,body):
+            nonlocal delayed
+            if method=='host.model.stream_read' and not clicks:
+                for path,payload in [
+                    ('api/submit',dict(accountIds=['acct-test'],requestId='new')),
+                    ('api/schedules/run',dict(id='now',requestId='run',revision=revision)),
+                ]:
+                    clicks.append(h.start_call('management.handle',dict(method='POST',path=path,
+                        query='',content_type='application/json',headers=[]),raw(payload)))
+                h.callback_response_delay=0.05
+            if method=='host.state.get' and p['key']=='queue-writer-v1' and clicks and not delayed:
+                # Let the original probe complete while the clicks wait on the lease.
+                delayed=True
+                h.callback_response_delay=0.45
+            return original(method,p,body)
+        h.callback=callback
+        h.tick()
+        self.assertTrue(delayed)
+        results=[]
+        for click in clicks:
+            status,body=h.finish_call(click,'management.handle')
+            self.assertEqual(status['status'],200)
+            results.append(json.loads(body))
+        self.assertEqual(results[0]['submitted'],[])
+        self.assertEqual((results[1]['busy'],results[1]['submitted']),(1,0))
+        h.tick()
+        self.assertEqual(len(h.executions),1)
+
+    def test_cached_peer_skips_deleted_row_then_repairs_index_on_bootstrap(self):
+        self.config()
+        identity=self.submit()
+        self.host.request('api/cancel',dict(id=identity))
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        self.assertEqual(peer.request('api/jobs')['jobs'][0]['status'],'cancelled')
+        self.host.fail_put=lambda key,value:key==('control','main')
+        self.host.request('api/delete',dict(id=identity),ok=False)
+        before=copy.deepcopy(self.host.state)
+        self.assertNotIn(('jobs',identity),before)
+        self.assertEqual(before['control','main']['value']['jobIds'],[identity])
+        self.assertEqual(peer.request('api/jobs')['jobs'],[])
+        self.assertEqual(self.host.state,before)
+        self.assertEqual(peer.request('api/bootstrap')['jobs'],[])
+        self.assertEqual(self.host.state['control','main']['value']['jobIds'],[])
+        self.assertFalse(peer.executions)
+
+    def test_peer_bootstrap_leaves_live_submission_journal_alone(self):
+        self.config()
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        original=self.host.callback
+        observed=[]
+        def callback(method,p,body):
+            result=original(method,p,body)
+            if method=='host.state.put' and p['key']=='main' and p['value'].get('inserting'):
+                before=copy.deepcopy(self.host.state)
+                observed.append(peer.request('api/bootstrap')['jobs'])
+                self.assertEqual(self.host.state,before)
+            return result
+        self.host.callback=callback
+        identity=self.submit()
+        self.assertEqual(observed,[[]])
+        self.assertEqual(peer.request('api/bootstrap')['jobs'][0]['id'],identity)
+        self.assertFalse(peer.executions)
+
+    def test_peer_can_resubmit_after_another_writer_completed_job(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100)
+        first=self.submit()
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        peer.tick(2)
+        self.assertEqual(self.host.request('api/report?id='+first)['status'],'completed')
+        submitted=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='again'))['submitted']
+        self.assertEqual(len(submitted),1)
+        self.assertNotIn(first,submitted)
+
     def test_cached_progress_sees_peer_submission(self):
         self.config()
         first=self.host.request('api/progress')
@@ -3799,6 +3900,12 @@ class Integration(unittest.TestCase):
                 report=self.host.request('api/report?id='+identity)
                 self.assertEqual(report['status'],'running');self.assertNotIn('pendingOutcome',report)
                 self.assertNotIn('pendingOutcome',self.host.request('api/progress')['jobs'][0])
+                # A crash leaves a lease indistinguishable from a live peer.
+                before=copy.deepcopy(self.host.state)
+                with self.assertRaisesRegex(AssertionError,'其他进程'):
+                    self.host.tick()
+                self.assertEqual(self.host.state,before)
+                self.host.state['control','queue-writer-v1']['value']['until']=1
                 self.host.tick(2);report=self.host.request('api/report?id='+identity)
                 self.assertEqual(report['status'],'completed');self.assertEqual(len(report['attempts']),1)
                 self.assertEqual(len(report['rounds']),1);self.assertEqual(len(self.host.executions),0)

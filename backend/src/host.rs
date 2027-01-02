@@ -969,6 +969,7 @@ pub async fn execute(
             // A new callback may resolve a fresh host configuration. Never
             // repeat an ambiguous attempt or override a policy denial.
             let (kind, message, permanent) = if !preflight
+                && !permanent
                 && e.details
                     .as_ref()
                     .is_some_and(|d| d["kind"] == "runtime_configuration_unavailable")
@@ -981,10 +982,10 @@ pub async fn execute(
                     && e.details.as_ref().is_some_and(|d| {
                         d.get("provider").is_none()
                             && d.get("engine").is_none()
-                            && d.get("diagnostic").is_none()
+                            // CPR serializes an absent gateway diagnostic as null.
+                            && d["diagnostic"].is_null()
                     })
-                    && response.received_bytes == 0
-                    && !permanent;
+                    && response.received_bytes == 0;
                 if not_sent {
                     (
                         "configuration_not_sent",

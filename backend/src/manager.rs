@@ -120,6 +120,7 @@ pub struct Manager {
     pub control: Control,
     pub passive: Arc<crate::passive::Monitor>,
     version: Option<u64>,
+    observed_writer: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
     reload_required: Arc<AtomicBool>,
@@ -141,6 +142,7 @@ impl Manager {
             control: Control::default(),
             passive: Arc::default(),
             version: None,
+            observed_writer: None,
             jobs: vec![],
             loaded: false,
             reload_required: Arc::new(AtomicBool::new(false)),
@@ -235,7 +237,11 @@ impl Manager {
 
     // A peer's in-flight probe is not a crash. Only the queue writer may
     // recover it. Read-only requests must not migrate or persist anything.
-    pub async fn observe(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+    pub async fn observe(
+        &mut self,
+        host: &HostClient,
+        writer: Option<u64>,
+    ) -> Result<(), PluginFault> {
         let previous = self.version;
         self.read_control(host).await?;
         let changed = !self.loaded || previous != self.version;
@@ -245,21 +251,26 @@ impl Manager {
             .into_iter()
             .map(|row| (row.0.id.clone(), row))
             .collect();
-        let mut dirty = changed || cached.len() != self.control.job_ids.len();
+        let mut dirty = changed;
         for id in &self.control.job_ids {
             let old = cached.remove(id);
             let old_version = old.as_ref().and_then(|x| x.1);
             if let Some((j, version)) = old
                 && !j.active()
                 && !j.actions_pending()
+                && j.disable_state != "failed"
+                && j.group_state != "failed"
+                // A deletion can stop before the writer updates the index.
+                && self.observed_writer == writer
                 && !changed
             {
                 self.jobs.push((j, version));
                 continue;
             }
-            let row = host::state_get(host, "jobs", id)
-                .await?
-                .ok_or_else(|| fault("任务索引正在更新，请刷新进度"))?;
+            let Some(row) = host::state_get(host, "jobs", id).await? else {
+                dirty |= old_version.is_some();
+                continue;
+            };
             dirty |= old_version != Some(row.version);
             let job = Job::from_stored(row.value, now()).map_err(|_| fault("历史任务格式错误"))?;
             self.jobs.push((job, Some(row.version)));
@@ -267,9 +278,17 @@ impl Manager {
         if dirty {
             self.publish(None);
         }
+        self.observed_writer = writer;
         self.loaded = true;
         Ok(())
     }
+
+    pub fn needs_repair(&self) -> bool {
+        self.jobs.len() != self.control.job_ids.len()
+            || !self.control.inserting.is_empty()
+            || self.control.pending_bank.is_some()
+    }
+
     pub async fn load(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         // A cancelled RPC future drops the tick without running its error path.
         // The RPC layer raises this flag so the next call re-reads persisted
