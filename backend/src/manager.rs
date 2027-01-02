@@ -216,17 +216,7 @@ impl Manager {
             }
         }
     }
-    pub async fn load(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        // A cancelled RPC future drops the tick without running its error path.
-        // The RPC layer raises this flag so the next call re-reads persisted
-        // state instead of trusting in-memory mutations that never reached the
-        // host.
-        if !self.reload_required.swap(false, Ordering::SeqCst) && self.loaded {
-            return Ok(());
-        }
-        self.loaded = false;
-        self.jobs.clear();
-        self.passive.load(host).await?;
+    async fn read_control(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
                 Config::strip_legacy_mode(config);
@@ -240,6 +230,58 @@ impl Manager {
             self.control = Control::default();
             self.version = None;
         }
+        Ok(())
+    }
+
+    // A peer's in-flight probe is not a crash. Only the queue writer may
+    // recover it. Read-only requests must not migrate or persist anything.
+    pub async fn observe(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        let previous = self.version;
+        self.read_control(host).await?;
+        let changed = !self.loaded || previous != self.version;
+        self.loaded = false;
+        self.load_schedules();
+        let mut cached: BTreeMap<_, _> = std::mem::take(&mut self.jobs)
+            .into_iter()
+            .map(|row| (row.0.id.clone(), row))
+            .collect();
+        let mut dirty = changed || cached.len() != self.control.job_ids.len();
+        for id in &self.control.job_ids {
+            let old = cached.remove(id);
+            let old_version = old.as_ref().and_then(|x| x.1);
+            if let Some((j, version)) = old
+                && !j.active()
+                && !j.actions_pending()
+                && !changed
+            {
+                self.jobs.push((j, version));
+                continue;
+            }
+            let row = host::state_get(host, "jobs", id)
+                .await?
+                .ok_or_else(|| fault("任务索引正在更新，请刷新进度"))?;
+            dirty |= old_version != Some(row.version);
+            let job = Job::from_stored(row.value, now()).map_err(|_| fault("历史任务格式错误"))?;
+            self.jobs.push((job, Some(row.version)));
+        }
+        if dirty {
+            self.publish(None);
+        }
+        self.loaded = true;
+        Ok(())
+    }
+    pub async fn load(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        // A cancelled RPC future drops the tick without running its error path.
+        // The RPC layer raises this flag so the next call re-reads persisted
+        // state instead of trusting in-memory mutations that never reached the
+        // host.
+        if !self.reload_required.swap(false, Ordering::SeqCst) && self.loaded {
+            return Ok(());
+        }
+        self.loaded = false;
+        self.jobs.clear();
+        self.passive.load(host).await?;
+        self.read_control(host).await?;
         self.passive
             .configure(self.control.config.passive_settings());
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
@@ -1793,6 +1835,17 @@ impl Manager {
                     .position(|(j, _)| j.id == id && j.pending_probe && j.active())
                     .ok_or_else(|| fault("探针任务返回了未知任务"))?;
                 state.record_probe(host, index, outcome).await?;
+                // Drain the current wave. Spend remaining retries only on a
+                // fresh callback, never against the same rejected snapshot.
+                deferred |= state.jobs[index]
+                    .0
+                    .pending_outcome
+                    .as_ref()
+                    .is_some_and(|o| {
+                        o.diagnostics.kind == "configuration_not_sent"
+                            && !o.permanent
+                            && o.attempt <= state.jobs[index].0.config.failure_retries
+                    });
                 received.push(id);
             }
             let mut sampled = vec![];

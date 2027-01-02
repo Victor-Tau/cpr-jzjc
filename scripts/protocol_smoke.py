@@ -879,6 +879,33 @@ class Integration(unittest.TestCase):
         if report['status']=='running':self.host.tick()
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed');self.assertEqual(len(self.host.executions),1)
 
+    def configuration_fault(self, state):
+        self.config(detectionMethod='audio',failureRetries=1,adaptiveConcurrency=False)
+        identity=self.submit()
+        original=self.host.callback
+        calls=[]
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                calls.append(method)
+                raise SimulatedFault('configuration unavailable',code='fault',send_state=state,
+                                     details={'kind':'runtime_configuration_unavailable'})
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick(budget_ms=180000)
+        self.assertEqual(len(calls),1)
+        self.host.tick(budget_ms=180000)
+        self.assertEqual(len(calls),2 if state=='not_sent' else 1)
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'failed')
+
+    def test_configuration_fault_not_sent(self):
+        self.configuration_fault('not_sent')
+
+    def test_configuration_fault_ambiguous(self):
+        self.configuration_fault('ambiguous')
+
+    def test_configuration_fault_sent(self):
+        self.configuration_fault('sent')
+
     def test_host_budget_timeouts_use_configured_retries_with_diagnostics(self):
         self.config(failureRetries=1);identity=self.submit();original=self.host.callback;seen=set()
         def callback(method,p,body):
@@ -3575,6 +3602,51 @@ class Integration(unittest.TestCase):
         with self.assertRaises(AssertionError):self.host.tick()
         self.host.fail_put=None;self.host.tick()
         report=self.host.request('api/report?id='+identity);self.assertEqual(report['status'],'interrupted');self.assertEqual(len(self.host.executions),1)
+
+    def test_cached_progress_sees_peer_submission(self):
+        self.config()
+        first=self.host.request('api/progress')
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        ids=peer.request('api/submit',{'accountIds':['acct-test'],'requestId':'peer'})['submitted']
+        delta=self.host.request('api/progress?delta=1&since='+first['revision'])
+        self.assertTrue(delta['changed'])
+        self.assertEqual([j['id'] for j in delta['jobs']],ids)
+        self.host.tick()
+        self.assertEqual(peer.request('api/jobs')['jobs'][0]['status'],'completed')
+
+    def test_peer_progress_and_maintenance(self):
+        self.config()
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        before=copy.deepcopy(self.host.state)
+        self.assertEqual(peer.request('api/progress')['jobs'],[])
+        self.assertEqual(self.host.state,before)
+        identity=self.submit()
+        self.assertEqual([j['id'] for j in peer.request('api/jobs')['jobs']],[identity])
+        peer.tick()
+        self.assertEqual(self.host.request('api/report?id='+identity)['status'],'completed')
+        self.assertEqual(self.submit(),identity)
+        self.host.tick()
+        self.assertFalse(self.host.executions)
+
+    def test_peer_cannot_recover_live_probe(self):
+        self.config()
+        identity=self.submit()
+        peer=Host(state=self.host.state)
+        self.addCleanup(peer.close)
+        original=self.host.callback
+        seen=[]
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and not seen:
+                seen.append(peer.request('api/report?id='+identity)['status'])
+                peer.request('api/submit',{'accountIds':['acct-test'],'requestId':'peer'},ok=False)
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.tick()
+        self.assertEqual(seen,['running'])
+        self.assertEqual(peer.request('api/report?id='+identity)['status'],'completed')
+        self.assertFalse(peer.executions)
 
     def test_progress_and_cancel_do_not_wait_for_probe_lock(self):
         self.config();identity=self.submit();original=self.host.callback;observed=[]
